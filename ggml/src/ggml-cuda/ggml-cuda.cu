@@ -4310,7 +4310,7 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
 // Two small f32 mat-vecs of the same input as one launch (the DeltaNet alpha and beta projections, 5120 x 48 each):
 // one block per output row of either matrix, so 2 x 48 blocks instead of two launches of 48 that leave most CUs idle.
 template <int T>
-static __global__ void mul_mat_vec_f32_pair(const float * __restrict__ wa, const float * __restrict__ wb, int na, int k,
+static __global__ void __launch_bounds__(1024) mul_mat_vec_f32_pair(const float * __restrict__ wa, const float * __restrict__ wb, int na, int k,
                                             const float * __restrict__ x, int64_t ldx, float * __restrict__ ya,
                                             int64_t ldya, float * __restrict__ yb, int64_t ldyb) {
     const int row = blockIdx.x;
@@ -4389,7 +4389,12 @@ static int ggml_cuda_try_mmv_f32_pair(ggml_backend_cuda_context & ctx, const ggm
     float * yb = (float *) b->data;
     const dim3 grid(na + nb);
     cudaStream_t stream = ctx.stream();
-    constexpr int pt = 256;
+    // threads per block, env RQ_MMV_PAIR_THREADS (256, 512 or 1024): 512 hides more of the loads' latency (MI50,
+    // Qwen3.8-27B, 8-token forward: 40.2 -> 39.9 ms against 256; 1024 40.1)
+    static const int pt = [] {
+        const int v = getenv("RQ_MMV_PAIR_THREADS") ? atoi(getenv("RQ_MMV_PAIR_THREADS")) : 512;
+        return v == 256 || v == 1024 ? v : 512;
+    }();
     switch (x->ne[1]) {
         case 1: mul_mat_vec_f32_pair<1><<<grid, pt, 0, stream>>>(wa, wb, na, k, xd, ldx, ya, lda, yb, ldb); break;
         case 2: mul_mat_vec_f32_pair<2><<<grid, pt, 0, stream>>>(wa, wb, na, k, xd, ldx, ya, lda, yb, ldb); break;
@@ -5350,6 +5355,39 @@ static bool ggml_cuda_moe_weighted_reduction_enabled() {
     return enabled;
 }
 
+// ruquant experiment, RQ_SKIP_OPS=ADD,MUL,...: don't run nodes of these ops at all (their outputs are garbage), to
+// measure what fusing them away could save at most
+static bool ggml_cuda_rq_skip_op(const ggml_tensor * node) {
+    static const std::string ops = [] {
+        const char * e = getenv("RQ_SKIP_OPS");
+        return e && *e ? "," + std::string(e) + "," : std::string();
+    }();
+    return !ops.empty() && ops.find("," + std::string(ggml_op_name(node->op)) + ",") != std::string::npos;
+}
+
+// ruquant: RQ_FUSE_LOG=1 prints at exit how often each of ruquant's fusions below ran
+static struct rq_fuse_counts {
+    std::atomic<long> add_norm{0}, gdn_gates{0}, norm_gate{0}, l2_pair{0};
+    ~rq_fuse_counts() {
+        if (getenv("RQ_FUSE_LOG")) {
+            fprintf(stderr, "ruquant fusions: add_norm %ld, gdn_gates %ld, norm_gate %ld, l2_pair %ld\n", add_norm.load(),
+                    gdn_gates.load(), norm_gate.load(), l2_pair.load());
+        }
+    }
+} rq_fuse_count;
+
+// node i and the compute nodes after it, views and no-ops skipped: up to n indices into idx, returns how many
+static int ggml_cuda_rq_compute_nodes(const ggml_cgraph * cgraph, int i, int * idx, int n) {
+    int k = 0;
+    idx[k++] = i;
+    for (int j = i + 1; j < cgraph->n_nodes && k < n; ++j) {
+        if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+            idx[k++] = j;
+        }
+    }
+    return k;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
@@ -5380,6 +5418,67 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         if (n > 1) {
             ggml_cuda_mul_mat_rq_w4a4_fused(*cuda_ctx, src0s, dsts, n, node->src[1]);
             return last - i;
+        }
+    }
+
+    // ruquant: the residual ADD, then RMS_NORM and its weight MUL, in one launch; the ADD's sum stays an output (env
+    // RQ_FUSE_ADD_NORM=0 keeps two launches)
+    static const bool fuse_add_norm = !(getenv("RQ_FUSE_ADD_NORM") && atoi(getenv("RQ_FUSE_ADD_NORM")) == 0);
+    if (fuse_add_norm && node->op == GGML_OP_ADD &&
+            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, { i, i + 2 }) &&
+            ggml_cuda_add_rms_norm_mul_supported(node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+        ggml_cuda_op_add_rms_norm_mul_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        rq_fuse_count.add_norm++;
+        return 2;
+    }
+
+    // ruquant: the gated DeltaNet's gates, ADD (dt), SOFTPLUS, MUL (a), then SIGMOID (beta), with views between, in one
+    // launch (env RQ_FUSE_GDN_GATES=0 keeps four)
+    static const bool fuse_gates = !(getenv("RQ_FUSE_GDN_GATES") && atoi(getenv("RQ_FUSE_GDN_GATES")) == 0);
+    if (fuse_gates && node->op == GGML_OP_ADD) {
+        int idx[4];
+        const int k = ggml_cuda_rq_compute_nodes(cgraph, i, idx, 4);
+        const ggml_op gate_ops[4] = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_UNARY };
+        const int     gate_out[2] = { idx[2], idx[3] };
+        if (k == 4 && ggml_can_fuse_subgraph_ext(cgraph, idx, 4, gate_ops, gate_out, 2) &&
+                ggml_cuda_gdn_gates_supported(node, cgraph->nodes[idx[1]], cgraph->nodes[idx[2]], cgraph->nodes[idx[3]])) {
+            ggml_cuda_op_gdn_gates_fused(*cuda_ctx, node, cgraph->nodes[idx[2]], cgraph->nodes[idx[3]]);
+            rq_fuse_count.gdn_gates++;
+            return idx[3] - i;
+        }
+    }
+
+    // ruquant: the gated DeltaNet's l2 norms of q and k, RMS_NORM and SCALE twice with views between, in one launch
+    // (env RQ_FUSE_L2_PAIR=0 keeps two)
+    static const bool fuse_l2_pair = !(getenv("RQ_FUSE_L2_PAIR") && atoi(getenv("RQ_FUSE_L2_PAIR")) == 0);
+    if (fuse_l2_pair && node->op == GGML_OP_RMS_NORM) {
+        int idx[4];
+        const int k = ggml_cuda_rq_compute_nodes(cgraph, i, idx, 4);
+        const ggml_op l2_ops[4] = { GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE };
+        const int     l2_out[2] = { idx[1], idx[3] };
+        if (k == 4 && ggml_can_fuse_subgraph_ext(cgraph, idx, 4, l2_ops, l2_out, 2) &&
+                ggml_cuda_rms_norm_scale_pair_supported(node, cgraph->nodes[idx[1]], cgraph->nodes[idx[2]], cgraph->nodes[idx[3]])) {
+            ggml_cuda_op_rms_norm_scale_pair_fused(*cuda_ctx, node, cgraph->nodes[idx[1]], cgraph->nodes[idx[2]],
+                                                  cgraph->nodes[idx[3]]);
+            rq_fuse_count.l2_pair++;
+            return idx[3] - i;
+        }
+    }
+
+    // ruquant: the gated DeltaNet's output norm, RMS_NORM, MUL (weight), then UNARY silu of the gate and MUL, with views
+    // between, in one launch (env RQ_FUSE_NORM_GATE=0 keeps two)
+    static const bool fuse_norm_gate = !(getenv("RQ_FUSE_NORM_GATE") && atoi(getenv("RQ_FUSE_NORM_GATE")) == 0);
+    if (fuse_norm_gate && node->op == GGML_OP_RMS_NORM) {
+        int idx[4];
+        const int k = ggml_cuda_rq_compute_nodes(cgraph, i, idx, 4);
+        const ggml_op ng_ops[4] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
+        const int     ng_out[1] = { idx[3] };
+        if (k == 4 && ggml_can_fuse_subgraph_ext(cgraph, idx, 4, ng_ops, ng_out, 1) &&
+                ggml_cuda_rms_norm_mul_silu_gate_supported(node, cgraph->nodes[idx[1]], cgraph->nodes[idx[2]], cgraph->nodes[idx[3]])) {
+            ggml_cuda_op_rms_norm_mul_silu_gate_fused(*cuda_ctx, node, cgraph->nodes[idx[1]], cgraph->nodes[idx[2]],
+                                                     cgraph->nodes[idx[3]]);
+            rq_fuse_count.norm_gate++;
+            return idx[3] - i;
         }
     }
 
@@ -6395,6 +6494,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    continue;
+                }
+
+                if (ggml_cuda_rq_skip_op(node)) {
                     continue;
                 }
 

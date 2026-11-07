@@ -301,6 +301,69 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_softplus>(ctx, dst);
 }
+
+// ruquant: the gated DeltaNet's gates, four launches in one: g = softplus(alpha + dt) * a (dt and a per head) and
+// beta = sigmoid(b), each value with the unfused ops' arithmetic (op_add, op_softplus, op_mul, op_sigmoid). A thread
+// reads its element of alpha and b before it writes g and beta, so g and beta may sit on alpha or b in place.
+static __global__ void gdn_gates_f32(const float * alpha, const float * __restrict__ dt,
+                                     const float * __restrict__ a, float * g, const float * b,
+                                     float * beta, const int nh, const int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    const int h = i % nh;
+    const float x = alpha[i], y = b[i];
+    g[i]    = __fmul_rn(op_softplus(__fadd_rn(x, dt[h])), a[h]);
+    beta[i] = op_sigmoid(y);
+}
+
+static bool gdn_gates_vec(const ggml_tensor * t, int64_t nh) { // one value per head
+    return t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) && t->ne[0] == nh && ggml_nrows(t) == 1;
+}
+
+bool ggml_cuda_gdn_gates_supported(const ggml_tensor * add, const ggml_tensor * softplus, const ggml_tensor * mul,
+                                   const ggml_tensor * sigmoid) {
+    if (add->op != GGML_OP_ADD || softplus->op != GGML_OP_UNARY || ggml_get_unary_op(softplus) != GGML_UNARY_OP_SOFTPLUS ||
+        mul->op != GGML_OP_MUL || sigmoid->op != GGML_OP_UNARY || ggml_get_unary_op(sigmoid) != GGML_UNARY_OP_SIGMOID ||
+        softplus->src[0] != add || mul->src[0] != softplus) {
+        return false;
+    }
+    const ggml_tensor * alpha = add->src[0], * b = sigmoid->src[0];
+    const int64_t nh = alpha->ne[0], n = ggml_nelements(alpha);
+    // the head runs along ne[0] of alpha and g; beta is elementwise and comes reshaped to [1, heads, tokens, seqs]
+    for (const ggml_tensor * t : { alpha, (const ggml_tensor *) add, softplus, mul, b, sigmoid }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || ggml_nelements(t) != n) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : { (const ggml_tensor *) add, softplus, mul }) {
+        if (t->ne[0] != nh) {
+            return false;
+        }
+    }
+    if (!gdn_gates_vec(add->src[1], nh) || !gdn_gates_vec(mul->src[1], nh) || n > INT_MAX) {
+        return false;
+    }
+    // elementwise, a thread per element: g and beta exactly on alpha or b (the allocator reuses alpha's buffer once
+    // the ADD has read it) or apart from them; apart from each other and from dt and a
+    auto apart = [](const ggml_tensor * x, const ggml_tensor * y) {
+        const char * x0 = (const char *) x->data, * y0 = (const char *) y->data;
+        return x0 + ggml_nbytes(x) <= y0 || y0 + ggml_nbytes(y) <= x0;
+    };
+    auto same_or_apart = [&](const ggml_tensor * x, const ggml_tensor * y) { return x->data == y->data || apart(x, y); };
+    return same_or_apart(mul, alpha) && same_or_apart(mul, b) && same_or_apart(sigmoid, alpha) && same_or_apart(sigmoid, b) &&
+           apart(mul, sigmoid) && apart(mul, add->src[1]) && apart(mul, mul->src[1]) && apart(sigmoid, add->src[1]) &&
+           apart(sigmoid, mul->src[1]);
+}
+
+void ggml_cuda_op_gdn_gates_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * mul, ggml_tensor * sigmoid) {
+    const ggml_tensor * alpha = add->src[0];
+    const int n = (int) ggml_nelements(alpha), nh = (int) alpha->ne[0];
+    gdn_gates_f32<<<(n + 255) / 256, 256, 0, ctx.stream()>>>((const float *) alpha->data, (const float *) add->src[1]->data,
+        (const float *) mul->src[1]->data, (float *) mul->data, (const float *) sigmoid->src[0]->data, (float *) sigmoid->data,
+        nh, n);
+}
 /* gated ops */
 
 template <float (*op)(float), typename T>

@@ -3934,6 +3934,163 @@ struct test_add_add : public test_case {
 };
 
 // GGML_OP_ADD + GGML_OP_RMS_NORM (fused operation)
+// ruquant: a layer's residual ADD, then RMS_NORM times its weight, and the sum used again by a later ADD (the
+// residual stream), as in the Qwen3.5 / 3.8 graph: out = rms_norm(a + b) * w + (a + b)
+struct test_add_rms_norm_mul_residual : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "ADD_RMS_NORM_MUL";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, eps);
+    }
+
+    test_add_rms_norm_mul_residual(std::array<int64_t, 4> ne = {5120, 8, 1, 1}, float eps = 1e-6f) : ne(ne), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * b = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(w, "w");
+        ggml_tensor * r = ggml_add(ctx, a, b);
+        ggml_set_name(r, "r");
+        ggml_tensor * y = ggml_mul(ctx, ggml_rms_norm(ctx, r, eps), w);
+        ggml_set_name(y, "y");
+        ggml_tensor * out = ggml_add(ctx, y, r);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
+// ruquant: the gated DeltaNet's gates as the Qwen3.5 / 3.8 graph builds them: g = softplus(alpha + dt) * a and
+// beta = sigmoid(b), each reshaped to [1, H, T, 1]; out = g + beta checks both
+struct test_gdn_gates : public test_case {
+    const int64_t nh, nt;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDN_GATES";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(nh, nt);
+    }
+
+    test_gdn_gates(int64_t nh = 48, int64_t nt = 8) : nh(nh), nt(nt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * alpha = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nt);
+        ggml_tensor * b     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh, nt);
+        ggml_tensor * dt    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh);
+        ggml_tensor * a     = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh);
+        ggml_set_name(alpha, "alpha");
+        ggml_set_name(b, "b");
+        ggml_set_name(dt, "dt");
+        ggml_set_name(a, "a");
+        ggml_tensor * g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt)), a);
+        g = ggml_reshape_4d(ctx, g, 1, nh, nt, 1);
+        ggml_tensor * beta = ggml_sigmoid(ctx, ggml_reshape_4d(ctx, b, 1, nh, nt, 1));
+        ggml_tensor * out = ggml_add(ctx, g, beta);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -30.f, 30.f); // past softplus' x > 20 branch and sigmoid's saturation
+        }
+    }
+};
+
+// ruquant: the gated DeltaNet's output norm as the Qwen3.5 / 3.8 graph builds it: rms_norm(x) * w * silu(z), z a
+// [head size * heads, tokens] projection reshaped to x's [head size, heads, tokens, 1]
+struct test_rms_norm_mul_silu_gate : public test_case {
+    const std::array<int64_t, 4> ne;
+    const float eps;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "RMS_NORM_MUL_SILU_GATE";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, eps);
+    }
+
+    test_rms_norm_mul_silu_gate(std::array<int64_t, 4> ne = {128, 48, 8, 1}, float eps = 1e-6f) : ne(ne), eps(eps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_tensor * w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ne[0]);
+        ggml_tensor * z = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0] * ne[1], ne[2] * ne[3]);
+        ggml_set_name(x, "x");
+        ggml_set_name(w, "w");
+        ggml_set_name(z, "z");
+        ggml_tensor * normalized = ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w);
+        ggml_tensor * gate = ggml_silu(ctx, ggml_reshape_4d(ctx, z, ne[0], ne[1], ne[2], ne[3]));
+        ggml_tensor * out = ggml_mul(ctx, normalized, gate);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -10.f, 10.f);
+        }
+    }
+};
+
+// ruquant: the gated DeltaNet's l2 norms of q and k, views of one convolution output [2 * head * k heads + head * v
+// heads, tokens], each scale(rms_norm(x, eps / head), 1 / sqrt(head)); out = q + k checks both
+struct test_l2_norm_pair : public test_case {
+    const int64_t hd, nkh, nvh, nt;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "L2_NORM_PAIR";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(hd, nkh, nvh, nt);
+    }
+
+    test_l2_norm_pair(int64_t hd = 128, int64_t nkh = 16, int64_t nvh = 48, int64_t nt = 8) : hd(hd), nkh(nkh), nvh(nvh), nt(nt) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * conv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * hd * nkh + hd * nvh, nt);
+        ggml_set_name(conv, "conv");
+        ggml_tensor * q = ggml_view_4d(ctx, conv, hd, nkh, nt, 1, hd * sizeof(float), conv->nb[1], conv->nb[1] * nt, 0);
+        ggml_tensor * k = ggml_view_4d(ctx, conv, hd, nkh, nt, 1, hd * sizeof(float), conv->nb[1], conv->nb[1] * nt,
+                                       hd * nkh * sizeof(float));
+        const float eps = 1e-6f;
+        q = ggml_scale(ctx, ggml_rms_norm(ctx, q, eps / hd), 1.0f / sqrtf((float) hd));
+        k = ggml_scale(ctx, ggml_rms_norm(ctx, k, eps / hd), 1.0f / sqrtf((float) hd));
+        ggml_tensor * out = ggml_add(ctx, q, k);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_add_rms_norm : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne;
@@ -10510,6 +10667,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_rms_norm_mul_add(GGML_TYPE_F32, {n, 1, 1, 1}, 1e-6f, false, multi_add));
         }
         test_cases.emplace_back(new test_add_rms_norm(GGML_TYPE_F32, {n, 1, 1, 1}, 1e-6f, false));
+    }
+    // ruquant's fused residual ADD + RMS_NORM + MUL (1024 to 8192 columns); 1000 and 8200 stay unfused
+    for (int64_t n : {1000, 1024, 2560, 5120, 8192, 8200}) {
+        for (int64_t t : {1, 8, 16, 33}) {
+            test_cases.emplace_back(new test_add_rms_norm_mul_residual({n, t, 1, 1}, 1e-6f));
+        }
+    }
+    // ruquant's fused DeltaNet gates (48 heads on one GPU, 12 on one GPU of TP4)
+    for (int64_t nh : {12, 48}) {
+        for (int64_t t : {1, 8, 16, 512}) {
+            test_cases.emplace_back(new test_gdn_gates(nh, t));
+        }
+        // and its output norm (head size 128)
+        for (int64_t t : {1, 8, 16, 512}) {
+            test_cases.emplace_back(new test_rms_norm_mul_silu_gate({128, nh, t, 1}, 1e-6f));
+        }
+    }
+    test_cases.emplace_back(new test_rms_norm_mul_silu_gate({2048, 4, 8, 1}, 1e-6f)); // the 1024-thread blocks
+    for (int64_t t : {1, 8, 16, 512}) {
+        test_cases.emplace_back(new test_l2_norm_pair(128, 16, 48, t)); // one GPU
+        test_cases.emplace_back(new test_l2_norm_pair(128, 4, 12, t));  // one GPU of TP4
     }
     for (uint32_t n : {64, 1025}) {
         test_cases.emplace_back(new test_add_add(GGML_TYPE_F32, GGML_TYPE_F32, { n, 5, 4, 3 }, false, false));

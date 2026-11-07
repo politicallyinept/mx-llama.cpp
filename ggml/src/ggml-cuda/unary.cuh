@@ -65,6 +65,12 @@ void ggml_cuda_op_expm1(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_softplus(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+// ruquant: the gated DeltaNet's ADD (dt), SOFTPLUS, MUL (a) and SIGMOID (beta) in one launch
+bool ggml_cuda_gdn_gates_supported(const ggml_tensor * add, const ggml_tensor * softplus, const ggml_tensor * mul,
+                                   const ggml_tensor * sigmoid);
+
+void ggml_cuda_op_gdn_gates_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * mul, ggml_tensor * sigmoid);
+
 void ggml_cuda_op_elu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
 void ggml_cuda_op_floor(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

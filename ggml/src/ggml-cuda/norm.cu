@@ -1,4 +1,5 @@
 #include "norm.cuh"
+#include "unary.cuh"
 #include <cstdint>
 
 template <int block_size, bool clamped = false>
@@ -522,6 +523,235 @@ static void rms_norm_mul_f32_cuda(const float *  x,
     } else {
         launch(std::false_type{});
     }
+}
+
+// ruquant: the residual add in front of an RMS norm and its weight, one launch instead of two: r = a + b (the residual
+// stream, written out) and y = r / rms(r) * w. The same column order per thread and block reduction as rms_norm_f32
+// with 1024 threads, so r and y are bit-identical to ADD then the fused RMS_NORM + MUL. A block's row of a and b is
+// read before its r and y are written, so r and y may be a or b in place.
+static constexpr int ADD_RMS_NORM_NV = 8; // columns per thread: ncols <= 8192
+
+static __global__ void __launch_bounds__(1024) add_rms_norm_mul_f32(const float * a, const float * b, float * r,
+        const float * __restrict__ w, float * y, const int ncols, const int64_t sa, const int64_t sb, const int64_t sr,
+        const int64_t sy, const float eps) {
+    extern __shared__ float s_sum[];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    a += row * sa;
+    b += row * sb;
+    r += row * sr;
+    y += row * sy;
+    float v[ADD_RMS_NORM_NV];
+    float tmp = 0.0f;
+#pragma unroll
+    for (int j = 0; j < ADD_RMS_NORM_NV; ++j) {
+        const int col = tid + j * 1024;
+        if (col < ncols) {
+            v[j] = a[col] + b[col];
+            r[col] = v[j];
+            tmp += v[j] * v[j];
+        }
+    }
+    tmp = block_reduce<block_reduce_method::SUM, 1024>(tmp, s_sum);
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+#pragma unroll
+    for (int j = 0; j < ADD_RMS_NORM_NV; ++j) {
+        const int col = tid + j * 1024;
+        if (col < ncols) {
+            y[col] = scale * v[j] * w[col];
+        }
+    }
+}
+
+// a tensor whose rows are contiguous floats, in two dimensions (rows along ne[1], ne[2] and ne[3] one)
+static bool add_rms_norm_flat(const ggml_tensor * t) {
+    return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float) && t->ne[2] == 1 && t->ne[3] == 1;
+}
+
+// either the same rows (in place) or no common byte
+static bool add_rms_norm_same_or_apart(const ggml_tensor * x, const ggml_tensor * y) {
+    const char * x0 = (const char *) x->data, * x1 = x0 + ggml_nbytes(x);
+    const char * y0 = (const char *) y->data, * y1 = y0 + ggml_nbytes(y);
+    return (x0 == y0 && x->nb[1] == y->nb[1]) || x1 <= y0 || y1 <= x0;
+}
+
+bool ggml_cuda_add_rms_norm_mul_supported(const ggml_tensor * add, const ggml_tensor * rms_norm, const ggml_tensor * mul) {
+    if (rms_norm->src[0] != add || (mul->src[0] != rms_norm && mul->src[1] != rms_norm)) {
+        return false;
+    }
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * a = add->src[0], * b = add->src[1];
+    const int64_t ncols = add->ne[0];
+    if (!add_rms_norm_flat(add) || !add_rms_norm_flat(a) || !add_rms_norm_flat(b) || !add_rms_norm_flat(mul) ||
+        !add_rms_norm_flat(rms_norm) || !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) ||
+        !ggml_are_same_shape(mul, add) || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != ncols ||
+        ggml_nrows(w) != 1 || ncols < 1024 || ncols > 1024 * ADD_RMS_NORM_NV) {
+        return false;
+    }
+    // outputs r (add) and y (mul): in place over a or b or apart from them, apart from each other and from w
+    return add_rms_norm_same_or_apart(add, a) && add_rms_norm_same_or_apart(add, b) && add_rms_norm_same_or_apart(mul, a) &&
+           add_rms_norm_same_or_apart(mul, b) && add_rms_norm_same_or_apart(add, w) && add_rms_norm_same_or_apart(mul, w) &&
+           (add->data != mul->data && add_rms_norm_same_or_apart(add, mul));
+}
+
+void ggml_cuda_op_add_rms_norm_mul_fused(ggml_backend_cuda_context & ctx, ggml_tensor * add, ggml_tensor * rms_norm,
+                                        ggml_tensor * mul) {
+    const ggml_tensor * w = mul->src[0] == rms_norm ? mul->src[1] : mul->src[0];
+    const ggml_tensor * a = add->src[0], * b = add->src[1];
+    float eps;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    const int64_t nrows = add->ne[1];
+    add_rms_norm_mul_f32<<<nrows, 1024, 32 * sizeof(float), ctx.stream()>>>(
+        (const float *) a->data, (const float *) b->data, (float *) add->data, (const float *) w->data, (float *) mul->data,
+        (int) add->ne[0], a->nb[1] / sizeof(float), b->nb[1] / sizeof(float), add->nb[1] / sizeof(float),
+        mul->nb[1] / sizeof(float), eps);
+}
+
+// ruquant: the gated DeltaNet's output norm, RMS_NORM times its weight, then times silu(z): y = silu(z) * (x / rms(x)
+// * w), one launch instead of two (the fused RMS_NORM + MUL, then the fused UNARY + MUL). The block size, column order
+// and reduction of rms_norm_f32 and the gated op's product order, so y is bit-identical. Each thread reads its own
+// columns of x and z before writing them in y, so y may be x or z in place.
+template <int block_size>
+static __global__ void rms_norm_mul_silu_gate_f32(const float * x, const float * __restrict__ w, const float * z, float * y,
+        const int ncols, const int64_t sx, const int64_t sz, const int64_t sy, const float eps) {
+    extern __shared__ float s_sum[];
+    const int row = blockIdx.x, tid = threadIdx.x;
+    x += row * sx;
+    z += row * sz;
+    y += row * sy;
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += block_size) {
+        const float xi = x[col];
+        tmp += xi * xi;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+    for (int col = tid; col < ncols; col += block_size) {
+        y[col] = ggml_cuda_op_silu_single(z[col]) * (scale * x[col] * w[col]);
+    }
+}
+
+bool ggml_cuda_rms_norm_mul_silu_gate_supported(const ggml_tensor * rms_norm, const ggml_tensor * mul_w,
+                                               const ggml_tensor * silu, const ggml_tensor * mul_gate) {
+    if (mul_w->src[0] != rms_norm && mul_w->src[1] != rms_norm) {
+        return false;
+    }
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
+        !((mul_gate->src[0] == mul_w && mul_gate->src[1] == silu) || (mul_gate->src[0] == silu && mul_gate->src[1] == mul_w))) {
+        return false;
+    }
+    const ggml_tensor * x = rms_norm->src[0], * z = silu->src[0];
+    const ggml_tensor * w = mul_w->src[0] == rms_norm ? mul_w->src[1] : mul_w->src[0];
+    for (const ggml_tensor * t : { x, z, rms_norm, mul_w, silu, mul_gate }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, x)) {
+            return false;
+        }
+    }
+    if (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || w->ne[0] != x->ne[0] || ggml_nrows(w) != 1 ||
+        ggml_nrows(x) > INT_MAX) {
+        return false;
+    }
+    return add_rms_norm_same_or_apart(mul_gate, x) && add_rms_norm_same_or_apart(mul_gate, z) &&
+           add_rms_norm_same_or_apart(mul_gate, w);
+}
+
+void ggml_cuda_op_rms_norm_mul_silu_gate_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul_w,
+                                              ggml_tensor * silu, ggml_tensor * mul_gate) {
+    const ggml_tensor * x = rms_norm->src[0], * z = silu->src[0];
+    const ggml_tensor * w = mul_w->src[0] == rms_norm ? mul_w->src[1] : mul_w->src[0];
+    float eps;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    const int ncols = (int) x->ne[0];
+    const int nrows = (int) ggml_nrows(x);
+    // the block sizes of rms_norm_f32_cuda
+    if (ncols < 1024) {
+        rms_norm_mul_silu_gate_f32<256><<<nrows, 256, 32 * sizeof(float), ctx.stream()>>>((const float *) x->data,
+            (const float *) w->data, (const float *) z->data, (float *) mul_gate->data, ncols, ncols, ncols, ncols, eps);
+    } else {
+        rms_norm_mul_silu_gate_f32<1024><<<nrows, 1024, 32 * sizeof(float), ctx.stream()>>>((const float *) x->data,
+            (const float *) w->data, (const float *) z->data, (float *) mul_gate->data, ncols, ncols, ncols, ncols, eps);
+    }
+}
+
+// ruquant: two RMS_NORM + SCALE pairs of the same shape (the gated DeltaNet's l2 norms of q and k), one launch:
+// grid.y runs over both tensors' channels. The body of rms_norm_f32<256, false, false, true>, so bit-identical.
+struct rms_norm_scale_pair_args {
+    const float * x[2];
+    float *       dst[2];
+    int64_t       stride_row[2], stride_channel[2], stride_sample[2];
+};
+
+static __global__ void __launch_bounds__(256) rms_norm_scale_pair_f32(const rms_norm_scale_pair_args args, const int ncols,
+        const int nchannels, const float eps, const float scale_out) {
+    extern __shared__ float s_sum[];
+    const int nrows = gridDim.x, row = blockIdx.x, tid = threadIdx.x;
+    const int which = blockIdx.y >= nchannels, channel = blockIdx.y - which * nchannels, sample = blockIdx.z;
+    const float * xc   = args.x[which] + sample * args.stride_sample[which] + channel * args.stride_channel[which] +
+                         row * args.stride_row[which];
+    float *       dstc = args.dst[which] + ((sample * nchannels + channel) * nrows + row) * ncols;
+    float tmp = 0.0f;
+    for (int col = tid; col < ncols; col += 256) {
+        const float xi = xc[col];
+        tmp += xi * xi;
+    }
+    tmp = block_reduce<block_reduce_method::SUM, 256>(tmp, s_sum);
+    const float mean  = tmp / ncols;
+    const float scale = rsqrtf(mean + eps);
+    for (int col = tid; col < ncols; col += 256) {
+        dstc[col] = scale_out * (scale * xc[col]);
+    }
+}
+
+bool ggml_cuda_rms_norm_scale_pair_supported(const ggml_tensor * norm0, const ggml_tensor * scale0, const ggml_tensor * norm1,
+                                            const ggml_tensor * scale1) {
+    if (scale0->src[0] != norm0 || scale1->src[0] != norm1 || !ggml_are_same_shape(norm0, norm1) ||
+        memcmp(norm0->op_params, norm1->op_params, sizeof(float)) != 0 ||
+        memcmp(scale0->op_params, scale1->op_params, 2 * sizeof(float)) != 0 || ((const float *) scale0->op_params)[1] != 0.0f) {
+        return false;
+    }
+    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ norm0->src[0], norm1->src[0], scale0, scale1 }) {
+        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
+            return false;
+        }
+    }
+    const ggml_tensor * x0 = norm0->src[0];
+    if (!ggml_is_contiguous(scale0) || !ggml_is_contiguous(scale1) || x0->ne[0] >= 1024 || x0->ne[1] > INT_MAX ||
+        x0->ne[2] > UINT16_MAX / 2 || x0->ne[3] > UINT16_MAX) {
+        return false;
+    }
+    // the outputs apart from both inputs and each other (a block's row is read twice, after other blocks may write)
+    for (const ggml_tensor * d : { scale0, scale1 }) {
+        for (const ggml_tensor * s : std::initializer_list<const ggml_tensor *>{ norm0->src[0], norm1->src[0] }) {
+            const char * d0 = (const char *) d->data, * s0 = (const char *) s->data;
+            if (!(d0 + ggml_nbytes(d) <= s0 || s0 + ggml_nbytes(s) <= d0)) {
+                return false;
+            }
+        }
+    }
+    const char * a0 = (const char *) scale0->data, * b0 = (const char *) scale1->data;
+    return a0 + ggml_nbytes(scale0) <= b0 || b0 + ggml_nbytes(scale1) <= a0;
+}
+
+void ggml_cuda_op_rms_norm_scale_pair_fused(ggml_backend_cuda_context & ctx, ggml_tensor * norm0, ggml_tensor * scale0,
+                                           ggml_tensor * norm1, ggml_tensor * scale1) {
+    rms_norm_scale_pair_args args;
+    const ggml_tensor * xs[2] = { norm0->src[0], norm1->src[0] };
+    ggml_tensor * ds[2] = { scale0, scale1 };
+    for (int i = 0; i < 2; ++i) {
+        args.x[i]              = (const float *) xs[i]->data;
+        args.dst[i]            = (float *) ds[i]->data;
+        args.stride_row[i]     = xs[i]->nb[1] / sizeof(float);
+        args.stride_channel[i] = xs[i]->nb[2] / sizeof(float);
+        args.stride_sample[i]  = xs[i]->nb[3] / sizeof(float);
+    }
+    float eps, scale_out;
+    memcpy(&eps, norm0->op_params, sizeof(float));
+    memcpy(&scale_out, scale0->op_params, sizeof(float));
+    const ggml_tensor * x0 = xs[0];
+    const dim3 grid(x0->ne[1], 2 * x0->ne[2], x0->ne[3]);
+    rms_norm_scale_pair_f32<<<grid, 256, 32 * sizeof(float), ctx.stream()>>>(args, (int) x0->ne[0], (int) x0->ne[2], eps,
+                                                                              scale_out);
 }
 
 static void rms_norm_back_f32_cuda(const float * grad, const float * xf, float * dst, const int ncols, const int nrows, const float eps, cudaStream_t stream) {
