@@ -170,6 +170,125 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
     }
 }
 
+// ruquant: the Q8_0 narrow mat-vec of 4 to 8 tokens with 64 lanes and two rows per lane (mul_mat_vec_repacked_nc
+// <2, 1, T, 2, 64>, the shape it takes below a tall matrix: Qwen3.8-27B's ssm_out, 5120 x 6144 at a verify), with
+// each step's activation blocks staged in LDS once per workgroup. That kernel's wave holds two rows and loads every
+// token's activation block per lane and step from L2: at 8 tokens 18 KB per wave and step, 4.5x its weight bytes and
+// more than L1 holds, ~140 MB per call; 90 us at ~370 GB/s against 52 us at one token. Here a workgroup of W waves
+// (2W rows) reads them once: 70 us. Same lanes, block order, products, sums and reduction: bit-identical. It also
+// takes the tall matrices' widths 4 to 8 (the lm_head at a verify), see rq_q8_nc_tall.
+template <int T, int W>
+static __global__ void __launch_bounds__(64 * W) rq_q8_nc(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq, float * __restrict__ y,
+        const uint32_t ne0, const uint32_t ne1, const uint32_t xs, const uint32_t ys) {
+#if defined(GGML_USE_HIP) && defined(__gfx906__)
+    // two rows per lane: 63 VGPRs, 4 waves per SIMD. One row (46 VGPRs) was slower: 2 workgroups per CU either way
+    constexpr int RPL = 2;
+    __shared__ int4  sq[T][64][2]; // a step's activation codes: token, block, 32 values
+    __shared__ float sd[T][64];    // and scales
+    const int lane = threadIdx.x % 64;
+    const int row  = (blockIdx.x * W + threadIdx.x / 64) * RPL;
+    const typename rp_traits<GGML_TYPE_Q8_0>::geom wg(ne0, ne1);
+    const uint32_t n_blocks = ne0 >> 5;
+    uint32_t wrows[RPL];
+    bool     rvalid[RPL];
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) {
+        wrows[r]  = min((uint32_t) (row + r), ne1 - 1);
+        rvalid[r] = row + r < (int) ne1;
+    }
+    float acc[RPL][T] = {};
+    for (uint32_t s0 = 0; s0 < n_blocks; s0 += 64) {
+        const uint32_t sb     = s0 + lane;
+        const bool     active = sb < n_blocks;
+        // this step's weights first, in flight while the activations are staged. Holding the next step's weights
+        // and activation blocks in registers instead (a software pipeline) takes 96 VGPRs, 2 waves per SIMD: slower.
+        uint4 wv0[RPL], wv1[RPL];
+        float dw[RPL];
+        if (active) {
+#pragma unroll
+            for (int r = 0; r < RPL; ++r) {
+                uint16_t db;
+                rp_traits<GGML_TYPE_Q8_0>::load_w(wbase, wg, wrows[r], sb, wv0[r], wv1[r], db);
+                dw[r] = rp_traits<GGML_TYPE_Q8_0>::scale(rp_slot_keep(db, rvalid[r]));
+            }
+        }
+        __syncthreads(); // the previous step's reads are done
+        for (int i = threadIdx.x; i < T * 64; i += 64 * W) {
+            const int t = i / 64, j = i % 64;
+            if (s0 + j < n_blocks) {
+                const block_q8_1 * xb = xq + (size_t) t * xs + s0 + j;
+                const int * q = reinterpret_cast<const int *>(xb->qs);
+                sq[t][j][0] = make_int4(q[0], q[1], q[2], q[3]);
+                sq[t][j][1] = make_int4(q[4], q[5], q[6], q[7]);
+                sd[t][j]    = __low2float(xb->ds);
+            }
+        }
+        __syncthreads();
+        if (active) {
+#pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const int4  x0 = sq[t][lane][0], x1 = sq[t][lane][1];
+                const float dx = sd[t][lane];
+#pragma unroll
+                for (int r = 0; r < RPL; ++r) {
+                    int ilo = 0, ihi = 0;
+                    ilo = ggml_cuda_dp4a((int) wv0[r].x, x0.x, ilo);
+                    ilo = ggml_cuda_dp4a((int) wv0[r].y, x0.y, ilo);
+                    ilo = ggml_cuda_dp4a((int) wv0[r].z, x0.z, ilo);
+                    ilo = ggml_cuda_dp4a((int) wv0[r].w, x0.w, ilo);
+                    ihi = ggml_cuda_dp4a((int) wv1[r].x, x1.x, ihi);
+                    ihi = ggml_cuda_dp4a((int) wv1[r].y, x1.y, ihi);
+                    ihi = ggml_cuda_dp4a((int) wv1[r].z, x1.z, ihi);
+                    ihi = ggml_cuda_dp4a((int) wv1[r].w, x1.w, ihi);
+                    acc[r][t] += dw[r] * dx * (float) (ilo + ihi);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPL; ++r) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float a = rp_warp_reduce_sum<64>(acc[r][t]);
+            if (lane == 0 && rvalid[r]) {
+                y[(size_t) t * ys + row + r] = a;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(wbase, xq, y, ne0, ne1, xs, ys);
+    NO_DEVICE_CODE;
+#endif
+}
+
+// waves per workgroup, env RQ_Q8_NC_WAVES (0 keeps mxxm's kernels). Qwen3.8-27B, one MI50, 8-token forward: 8 waves
+// 37.4-37.7 ms, 4 waves 38.1-38.2, 16 waves 38.2, mxxm's kernel 38.5-38.6
+static int rq_q8_nc_waves() {
+    static const int w = getenv("RQ_Q8_NC_WAVES") ? atoi(getenv("RQ_Q8_NC_WAVES")) : 8;
+    return w == 0 || w == 2 || w == 4 || w == 8 || w == 16 ? w : 8;
+}
+// also for tall matrices (the lm_head), in place of the 16-lane shape below: Qwen3.8-27B DFlash2 on one MI50, 47.4 ->
+// 47.1 ms per step. Its sums go in another order (not bit-identical), but the lm_head is the last op, so its last-bit
+// differences reach only the logits. Env RQ_Q8_NC_TALL=0 keeps the 16-lane kernel there.
+static bool rq_q8_nc_tall() {
+    static const bool t = !(getenv("RQ_Q8_NC_TALL") && atoi(getenv("RQ_Q8_NC_TALL")) == 0);
+    return t;
+}
+
+template <int T>
+static void rq_q8_nc_launch(const uint8_t * w, const block_q8_1 * xq, float * dst_d, const int64_t ne00,
+                            const int64_t ne01, const uint32_t xs, const uint32_t ys, cudaStream_t stream) {
+    const int W = rq_q8_nc_waves();
+    const dim3 grid((ne01 + 2 * W - 1) / (2 * W), 1, 1);
+    switch (W) {
+        case 2:  rq_q8_nc<T, 2><<<grid, 128, 0, stream>>>(w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys); break;
+        case 4:  rq_q8_nc<T, 4><<<grid, 256, 0, stream>>>(w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys); break;
+        case 16: rq_q8_nc<T, 16><<<grid, 1024, 0, stream>>>(w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys); break;
+        default: rq_q8_nc<T, 8><<<grid, 512, 0, stream>>>(w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys); break;
+    }
+}
+
 // Narrow batch (2..8 tokens): one multi-column mat-vec pass per slice.
 template <ggml_type WT>
 static void ggml_cuda_mul_mat_repacked_nc_t(
@@ -251,11 +370,15 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
             }
         } break;
         case 4: {
-            if (lanes16_tall) {
+            if (lanes16_tall && WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0 && rq_q8_nc_tall()) {
+                rq_q8_nc_launch<4>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
+            } else if (lanes16_tall) {
                 // 16 lanes to a row, two rows per lane, 32 rows per block
                 const dim3 grid((ne01 + 31) / 32, 1, 1);
                 mul_mat_vec_repacked_nc<32, 4, 4, 2, 16, WT><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys);
+            } else if (WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0) {
+                rq_q8_nc_launch<4>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
             } else {
                 const dim3 grid((ne01 + 1) / 2, 1, 1);
                 mul_mat_vec_repacked_nc<2, 1, 4, 2, 64, WT><<<grid, 64, 0, stream>>>(
@@ -263,11 +386,15 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
             }
         } break;
         case 5: {
-            if (lanes16_tall) {
+            if (lanes16_tall && WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0 && rq_q8_nc_tall()) {
+                rq_q8_nc_launch<5>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
+            } else if (lanes16_tall) {
                 // 16 lanes to a row, two rows per lane, 32 rows per block
                 const dim3 grid((ne01 + 31) / 32, 1, 1);
                 mul_mat_vec_repacked_nc<32, 4, 5, 2, 16, WT><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys);
+            } else if (WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0) {
+                rq_q8_nc_launch<5>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
             } else {
                 const dim3 grid((ne01 + 1) / 2, 1, 1);
                 mul_mat_vec_repacked_nc<2, 1, 5, 2, 64, WT><<<grid, 64, 0, stream>>>(
@@ -275,11 +402,15 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
             }
         } break;
         case 6: {
-            if (lanes16_tall) {
+            if (lanes16_tall && WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0 && rq_q8_nc_tall()) {
+                rq_q8_nc_launch<6>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
+            } else if (lanes16_tall) {
                 // 16 lanes to a row, two rows per lane, 32 rows per block
                 const dim3 grid((ne01 + 31) / 32, 1, 1);
                 mul_mat_vec_repacked_nc<32, 4, 6, 2, 16, WT><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys);
+            } else if (WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0) {
+                rq_q8_nc_launch<6>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
             } else {
                 const dim3 grid((ne01 + 1) / 2, 1, 1);
                 mul_mat_vec_repacked_nc<2, 1, 6, 2, 64, WT><<<grid, 64, 0, stream>>>(
@@ -287,11 +418,15 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
             }
         } break;
         case 7: {
-            if (lanes16_tall) {
+            if (lanes16_tall && WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0 && rq_q8_nc_tall()) {
+                rq_q8_nc_launch<7>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
+            } else if (lanes16_tall) {
                 // 16 lanes to a row, two rows per lane, 32 rows per block
                 const dim3 grid((ne01 + 31) / 32, 1, 1);
                 mul_mat_vec_repacked_nc<32, 4, 7, 2, 16, WT><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys);
+            } else if (WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0) {
+                rq_q8_nc_launch<7>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
             } else {
                 const dim3 grid((ne01 + 1) / 2, 1, 1);
                 mul_mat_vec_repacked_nc<2, 1, 7, 2, 64, WT><<<grid, 64, 0, stream>>>(
@@ -299,11 +434,15 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
             }
         } break;
         case 8: {
-            if (lanes16_tall) {
+            if (lanes16_tall && WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0 && rq_q8_nc_tall()) {
+                rq_q8_nc_launch<8>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
+            } else if (lanes16_tall) {
                 // 16 lanes to a row, two rows per lane, 32 rows per block
                 const dim3 grid((ne01 + 31) / 32, 1, 1);
                 mul_mat_vec_repacked_nc<32, 4, 8, 2, 16, WT><<<grid, 256, 0, stream>>>(
                     w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys);
+            } else if (WT == GGML_TYPE_Q8_0 && rq_q8_nc_waves() > 0) {
+                rq_q8_nc_launch<8>(w, xq, dst_d, ne00, ne01, xs, ys, stream);
             } else {
                 const dim3 grid((ne01 + 1) / 2, 1, 1);
                 mul_mat_vec_repacked_nc<2, 1, 8, 2, 64, WT><<<grid, 64, 0, stream>>>(
