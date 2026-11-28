@@ -169,7 +169,7 @@ static __device__ __forceinline__ int rq_job_index(int nblk0, int nblk1, int & b
 // a whole number of activation groups: each group's code products times its multipliers, shifted (RQ_TERM_SHIFT).
 // The steps go in rotated order, from step `phase` (a whole group) round to phase - 1: the sum doesn't depend on the
 // order, and waves that start at different offsets keep their weight streams off the same DRAM channels.
-template <int T, int R, int KA, int TB, bool PF>
+template <int T, int R, int KA, int TB, bool PF, bool JS = false>
 static __device__ __forceinline__ void rq_skinny_dot(const int32_t * __restrict__ Ac, const int32_t * __restrict__ Wt,
                                                      const rq_epi & epi, int N, int Kw, int g0, int w_begin, int steps,
                                                      int gsh, int phase, int (&tot)[R][T]) {
@@ -189,10 +189,24 @@ static __device__ __forceinline__ void rq_skinny_dot(const int32_t * __restrict_
     // sum: the current activation group's code products; tot: the groups so far, each times its multipliers.
     // Every factor fits 24 bits, so the products are __mul24 (gfx906: v_mul_lo_u32 is quarter rate).
     int sum[R][T];
+    // JS (RQ_SKINNY_ILP): four rotating partial accumulators per (r, t). The step's dot8s into one sum[r][t] chain
+    // serially (the j / token-block loop folds each next dot8 onto the previous one's carry-in), which measured
+    // 21.7 TOPS vs 43-44 with independent chains in the fork's dp4a work (gfx906, REPORT 2026-11). Partitioning the
+    // step's dot8s of each (r, t) over 4 partials by position restores 4-way ILP; the group-end fold adds the
+    // partials in int (exact, any order), so the result is bit-exact and |s| <= 2^15 holds as before. Applied only
+    // for T <= 4 (the shapes whose step is a single token block): larger T already has NB block-level ILP, and the
+    // 4x partials would cost 4*R*T VGPRs there.
+    [[maybe_unused]] int psum[R][T][4];
 #pragma unroll
     for (int r = 0; r < R; ++r)
 #pragma unroll
-        for (int t = 0; t < T; ++t) sum[r][t] = tot[r][t] = 0;
+        for (int t = 0; t < T; ++t) {
+            sum[r][t] = tot[r][t] = 0;
+            if constexpr (JS) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) psum[r][t][p] = 0;
+            }
+        }
     const int gstep0 = w_begin / RQ_KW; // a group is 1 << gsh steps
     const int gmask = (1 << gsh) - 1;
     int kw[R]; // the current weight block's multiplier, per channel group (a block is 8 steps)
@@ -224,7 +238,13 @@ static __device__ __forceinline__ void rq_skinny_dot(const int32_t * __restrict_
                 const int cs = epi.colsum[(size_t) g * N + (g0 + r) * RQ_WAVE + lane];
                 kw[r] = epi.wk[(size_t) ((gstep0 + st) >> 1) * N + (g0 + r) * RQ_WAVE + lane];
 #pragma unroll
-                for (int t = 0; t < T; ++t) sum[r][t] = __mul24(8 - (mz[t] >> 8), cs);
+                for (int t = 0; t < T; ++t) {
+                    sum[r][t] = __mul24(8 - (mz[t] >> 8), cs);
+                    if constexpr (JS) {
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) psum[r][t][p] = 0;
+                    }
+                }
             }
         }
 #pragma unroll
@@ -237,7 +257,8 @@ static __device__ __forceinline__ void rq_skinny_dot(const int32_t * __restrict_
             rq_words<TB * KA> a, a_nxt;
             if (PF) {
                 a = a_cur;
-                sum[0][b * TB] = rq_dot8(a.v[0], cur[0].v[c * KA], sum[0][b * TB]);
+                if constexpr (JS) psum[0][b * TB][(q * TB * KA) & 3] = rq_dot8(a.v[0], cur[0].v[c * KA], psum[0][b * TB][(q * TB * KA) & 3]);
+                else sum[0][b * TB] = rq_dot8(a.v[0], cur[0].v[c * KA], sum[0][b * TB]);
                 rq_block_fence();
                 a_nxt = ap[q + 1 < NB ? qi + 1 : st_next * NB]; // the next step's first block
             } else {
@@ -251,7 +272,12 @@ static __device__ __forceinline__ void rq_skinny_dot(const int32_t * __restrict_
                     for (int j = 0; j < KA; ++j) {
                         if (PF && tt == 0 && r == 0 && j == 0) continue; // done above
                         const int t = b * TB + tt;
-                        sum[r][t] = rq_dot8(a.v[tt * KA + j], cur[r].v[c * KA + j], sum[r][t]);
+                        if constexpr (JS) {
+                            const int p = (q * TB * KA + tt * KA + j) & 3;
+                            psum[r][t][p] = rq_dot8(a.v[tt * KA + j], cur[r].v[c * KA + j], psum[r][t][p]);
+                        } else {
+                            sum[r][t] = rq_dot8(a.v[tt * KA + j], cur[r].v[c * KA + j], sum[r][t]);
+                        }
                     }
             rq_block_fence();
             if (PF) a_cur = a_nxt;
@@ -266,8 +292,15 @@ static __device__ __forceinline__ void rq_skinny_dot(const int32_t * __restrict_
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     // full-rate 24-bit ops: k * m <= 15 * 255, |sum| <= 2^15
-                    tot[r][t] += __mul24(__mul24(kw[r], m), sum[r][t]) >> RQ_TERM_SHIFT;
+                    // JS: fold the four partials first (int adds, exact; same value and range as the serial sum)
+                    int s_val = sum[r][t];
+                    if constexpr (JS) s_val += (psum[r][t][0] + psum[r][t][1]) + (psum[r][t][2] + psum[r][t][3]);
+                    tot[r][t] += __mul24(__mul24(kw[r], m), s_val) >> RQ_TERM_SHIFT;
                     sum[r][t] = 0;
+                    if constexpr (JS) {
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) psum[r][t][p] = 0;
+                    }
                 }
             }
         }
@@ -279,7 +312,7 @@ static __device__ __forceinline__ void rq_skinny_dot(const int32_t * __restrict_
 // grid (sum of the jobs' nblk, ceil(Kw / kw_split)), block RQ_WAVE*W (W <= 8), rq_lds_bytes<T, R>(W) dynamic
 // LDS; Kw and kw_split multiples of an activation group (RQ_KW << jobs.gsh words).
 // PF: activations one token block ahead, from T = 24 where a block is only 32 dot8s.
-template <int T, int R, int KA = rq_cfg<T>::KA, int TB = rq_cfg<T>::TB, bool PF = (T >= 24 && TB * KA <= 32)>
+template <int T, int R, int KA = rq_cfg<T>::KA, int TB = rq_cfg<T>::TB, bool PF = (T >= 24 && TB * KA <= 32), bool JS = false>
 static __global__ void __launch_bounds__(RQ_WAVE * 8)
 rq_skinny_kernel(const int32_t * __restrict__ Ac, const rq_jobs jobs, int Kw, int kw_split) {
     const int lane = threadIdx.x % RQ_WAVE;
@@ -298,7 +331,7 @@ rq_skinny_kernel(const int32_t * __restrict__ Ac, const rq_jobs jobs, int Kw, in
     const int ji = rq_job_index(jobs.j[0].nblk, jobs.j[1].nblk, bx);
     const rq_job_view job = RQ_JOB_VIEW(jobs, ji);
     int tot[R][T];
-    rq_skinny_dot<T, R, KA, TB, PF>(Ac, job.Wt, job.epi, job.N, Kw, bx * R, w_begin, steps, jobs.gsh, phase, tot);
+    rq_skinny_dot<T, R, KA, TB, PF, JS>(Ac, job.Wt, job.epi, job.N, Kw, bx * R, w_begin, steps, jobs.gsh, phase, tot);
     int32_t * __restrict__ acc = job.acc;
     const int N = job.N;
     const rq_epi & epi = job.epi;

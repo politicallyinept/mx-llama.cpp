@@ -562,7 +562,16 @@ static void rq_skinny_launch(const rq_skinny_shape & sh, const int32_t * ac, con
         rq_skinny_sk_kernel<T, R><<<nwg, RQ_WAVE * sh.W, rq_sk_lds_bytes<T, R>(), stream>>>(ac, jobs, Kw, ngroups);
         return;
     }
-    rq_skinny_kernel<T, R><<<dim3(nblk, sh.G), RQ_WAVE * sh.W, rq_lds_bytes<T, R>(sh.W), stream>>>(ac, jobs, Kw, sh.kw_split);
+    // RQ_SKINNY_ILP=1: run the JSPLIT instantiation for T <= 4 (four rotating partial dot8 accumulators per
+    // (r, t); the group-end fold is an exact int add, so the result is bit-identical). Other T keep the serial
+    // path. Both instantiations are emitted for T <= 4 (the env is read at runtime), mirroring GGML_CUDA_G3_MINB.
+    static const bool env_ilp = getenv("RQ_SKINNY_ILP") != nullptr && atoi(getenv("RQ_SKINNY_ILP")) != 0;
+    if (env_ilp && T <= 4) {
+        rq_skinny_kernel<T, R, rq_cfg<T>::KA, rq_cfg<T>::TB, false, true>
+            <<<dim3(nblk, sh.G), RQ_WAVE * sh.W, rq_lds_bytes<T, R>(sh.W), stream>>>(ac, jobs, Kw, sh.kw_split);
+    } else {
+        rq_skinny_kernel<T, R><<<dim3(nblk, sh.G), RQ_WAVE * sh.W, rq_lds_bytes<T, R>(sh.W), stream>>>(ac, jobs, Kw, sh.kw_split);
+    }
 }
 
 template <int T>
