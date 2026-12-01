@@ -1109,6 +1109,30 @@ bool tp_custom_ar_mtp_safe_transition(CustomARContext * ctx, int64_t n_elements)
     ctx->last_ne = n_elements;
     if (prev < 0 || prev == n_elements) return false;
 
+    // PREFILL->DECODE EXEMPTION (taskB1FIX root cause): the corruption this
+    // guard protects against is draft-batch vs verify-batch collectives
+    // INTERLEAVING under speculative decoding -- both widths are small
+    // multiples of one another (verify = n_max+1, draft = n_max, ratio <= 2)
+    // and their captured graphs replay asynchronously on separate streams.
+    // A plain (non-speculative) request ALSO changes AR width once per
+    // request at the prefill->decode transition (ubatch-wide AR -> 1-token
+    // AR), but those collectives are stream-ordered: the prefill graph
+    // completes before the first decode batch is launched, so two widths are
+    // never in flight and the staging/parity/signal state is safe. Locking on
+    // that transition disabled the custom AR for the whole context on EVERY
+    // ordinary serving request (measured, taskSYNCMASTER arm-b1: Q8_0 TP2 tg
+    // 36.94 -> 33.59 t/s, -9.1%, because the fallback AllReduce path costs
+    // that much at decode). Only lock when the two widths are within a
+    // draft/verify-sized ratio (<= 16); prefill<->decode ratios are the
+    // ubatch width (>= 32 in practice) and now pass through. A small-prompt
+    // -> decode transition can still lock: that is the conservative direction
+    // (correct, just slower), same as the previous behavior.
+    const int64_t ar_hi = n_elements > prev ? n_elements : prev;
+    const int64_t ar_lo = n_elements > prev ? prev : n_elements;
+    if (ar_lo > 0 && ar_hi / ar_lo > 16) {
+        return false;   // prefill<->decode-shaped: stream-ordered, no interleave hazard
+    }
+
     // Width transition detected: speculative decoding alternates batch
     // widths (draft batch vs verify batch). The custom kernels' staging
     // layout, parity double-buffering and shared per-block signal counters

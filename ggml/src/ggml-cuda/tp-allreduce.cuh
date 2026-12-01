@@ -170,8 +170,9 @@ void tp_custom_ar_destroy(CustomARContext * ctx);
 // two widths interleave on the same staging/signal state. A per-width
 // staging pool was tried and is NOT sufficient (the shared signal/flag
 // state still pairs mismatched-width calls), so the guard is a sticky lock:
-// the first observed width transition routes this context permanently to
-// the regular AllReduce path. =2 logs the transition.
+// the first observed DRAFT/VERIFY-SIZED width transition (width ratio <= 16,
+// see the prefill->decode exemption in tp-allreduce.cu) routes this context
+// permanently to the regular AllReduce path. =2 logs the transition.
 bool tp_custom_ar_mtp_safe_transition(CustomARContext * ctx, int64_t n_elements);
 
 // Launch the AllReduce on all devices. Returns false without launching when
