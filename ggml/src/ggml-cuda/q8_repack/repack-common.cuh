@@ -301,7 +301,7 @@ static __device__ __forceinline__ float rp_warp_reduce_sum(const float x) {
     if constexpr (width >=  8) { r += rp_dpp_xfer_xor4(r); }
     if constexpr (width >= 16) { r = rp_dpp_add_xor8(r); }
     if constexpr (width >= 32) { r += rp_dpp_xfer_xor16(r); }
-    if constexpr (width >= 64) { r += __shfl_xor_sync(0xffffffff, r, 32, 64); }
+    if constexpr (width >= 64) { r += __shfl_xor_sync(0xffffffffull, r, 32, 64); }
     return r;
 }
 
@@ -891,8 +891,8 @@ static inline block_q8_1 * repack_quantize_src1_q8_1(
         dstq = fallback.get();
     }
     if (!hit) {
-        quantize_row_q8_1_cuda((const float *) src1->data, nullptr, dstq,
-            src0->type, ne10, s11, s12, s13, ne10_padded, nrows, ne2, ne3, stream);
+        quantize_row_q8_1_cuda(src1->data, src1->type, dstq,
+            ne10, s11, s12, s13, ne10_padded, nrows, ne2, ne3, stream);
     }
     return dstq;
 }
