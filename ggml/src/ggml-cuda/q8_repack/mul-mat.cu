@@ -442,7 +442,7 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
             quantize_mmq_q8_1_u4_cuda((const float *) src1->data + col*s11, src1_u4.get(),
                 ne10, s11, s12, s13, ne00, iter_ne11, ne12, ne13, stream, src0->name);
         } else {
-            quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, nullptr, src1_q8_1.get(),
+            quantize_mmq_q8_1_cuda((const float *) src1->data + col*s11, src1->type, nullptr, src1_q8_1.get(),
                 src0->type, ne10, s11, s12, s13, ne10_padded, iter_ne11, ne12, ne13, stream);
         }
 
