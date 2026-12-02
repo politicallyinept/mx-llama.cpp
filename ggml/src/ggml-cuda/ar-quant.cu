@@ -162,8 +162,8 @@ static __global__ void k_ar_quantize_k(const float * __restrict__ x, block * __r
     float msc = sc;
     float mmn = mn;
     for (int o = 4; o > 0; o >>= 1) {
-        msc = fmaxf(msc, __shfl_xor_sync(0xffffffff, msc, o, 8));
-        mmn = fmaxf(mmn, __shfl_xor_sync(0xffffffff, mmn, o, 8));
+        msc = fmaxf(msc, ggml_cuda_shfl_xor(msc, o, 8));
+        mmn = fmaxf(mmn, ggml_cuda_shfl_xor(mmn, o, 8));
     }
     const int ls = msc > 0.0f ? min(63, __float2int_rn(63.0f*sc/msc)) : 0;
     const int lm = mmn > 0.0f ? min(63, __float2int_rn(63.0f*mn/mmn)) : 0;
@@ -179,14 +179,14 @@ static __global__ void k_ar_quantize_k(const float * __restrict__ x, block * __r
         w[l/4] |= (uint32_t) (q & 0xF) << (8*(l % 4) + 4*(j & 1));
         h      |= (uint32_t) (q >> 4) << l;
     }
-    const int ls4 = __shfl_xor_sync(0xffffffff, ls, 4, 8);
-    const int lm4 = __shfl_xor_sync(0xffffffff, lm, 4, 8);
+    const int ls4 = ggml_cuda_shfl_xor(ls, 4, 8);
+    const int lm4 = ggml_cuda_shfl_xor(lm, 4, 8);
     for (int k = 0; k < 8; ++k) {
-        w[k] |= __shfl_xor_sync(0xffffffff, w[k], 1, 8);
+        w[k] |= ggml_cuda_shfl_xor(w[k], 1, 8);
     }
     uint32_t hs[8];
     for (int k = 0; k < 8; ++k) {
-        hs[k] = __shfl_sync(0xffffffff, h, k, 8);
+        hs[k] = ggml_cuda_shfl(h, k, 8);
     }
     if (!ok) {
         return;
