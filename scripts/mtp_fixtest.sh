@@ -3,7 +3,7 @@
 set -u
 source /root/w4a4-env.sh
 BIN=/root/build-w4a4/bin/llama-server
-MODEL=/mnt/old/home/brad/models/Qwen3.6-27B-uncensored-heretic-v2-Native-MTP-Preserved-Q8_0.gguf
+MODEL=/mnt/old/home/brad/models/Qwen3.6-27B-uncensored-altft-v2-Native-MTP-Preserved-Q8_0.gguf
 PORT=8094
 LOGDIR=/root/mtp-fixtest-logs
 OUT=/root/mtp-fixtest.txt

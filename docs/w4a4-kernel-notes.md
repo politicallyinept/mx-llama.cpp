@@ -1,7 +1,7 @@
 # W4A4 dot8 Kernel Notes — Phase 2c
 
-Repo: `mx-Mistral-Large fine-tune` (Gitea `root/mx-llama.cpp`), branch `perf/w4a4-dot8-gfx906`.
-Build tree (mi50, 192.168.50.41): `/root/build-w4a4` (`-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DCMAKE_BUILD_TYPE=Release`, TheRock venv toolchain).
+Repo: `mx-123b-dense-ft` (Gitea `root/mx-llama.cpp`), branch `perf/w4a4-dot8-gfx906`.
+Build tree (mi50, the-bench-host): `/root/build-w4a4` (`-DGGML_HIP=ON -DAMDGPU_TARGETS=gfx906 -DCMAKE_BUILD_TYPE=Release`, TheRock venv toolchain).
 
 ## Milestone 1 — primitives + types (DONE, commit `a4643ebc8`)
 
@@ -134,8 +134,8 @@ paths untouched.
 
 ### GAUNTLET (Slot A — runs on /root/build-w4a4/bin, NOT production)
 
-Model: Mistral-Large fine-tune 123B Q4_0 repack:
-`MON=/mnt/old/home/brad/models/Mistral-Large-123B fine-tune-v2-Q4_0/Mistral-Large-123B fine-tune-v2-Q4_0-00001-of-00002.gguf`
+Model: 123B-dense-ft 123B Q4_0 repack:
+`MON=/mnt/old/home/brad/models/123B-dense-ft-v2-Q4_0/123B-dense-ft-v2-Q4_0-00001-of-00002.gguf`
 Env (prod stack, same as baseline-plx.sh): `source /root/therock-venv/bin/activate;
 export LD_LIBRARY_PATH=/opt/rocm-7.2.3/lib HSA_XNACK=0 GGML_ENABLE_CUSTOM_AR=1
 HSA_FORCE_FINE_GRAIN_PCIE=1 GPU_MAX_HW_QUEUES=8 GGML_TP_AR_SKIP_XBAR=1
@@ -256,7 +256,7 @@ needed; the unfused-only v1 the brief anticipated is already the stock routing.
   `mul_mat_vec_rp<Q4_0,64,16,true,16,false,true>` alongside all stock `<...,false>`.
 - Gate-off = stock (every branch inside `if (u4act)` / `if constexpr (U4ACT)`).
 
-### GAUNTLET — community-MoE-35B-A3B Q4_0 (Huihui i1), 2-rank GPUs 1,2, build ad123ecdc
+### GAUNTLET — community-MoE-35B-A3B Q4_0 (cfta i1), 2-rank GPUs 1,2, build ad123ecdc
 
 Interleaved off/on/off, `-ngl 999 -fa 1 -sm tensor -lm dio -p 2048 -n 128 -r 5`:
 
@@ -565,5 +565,5 @@ Harnesses build standalone (used for the numeric matrix below).
   x {64-wide, w32} — ALL PASS (fail=0).
 - Full build (ggml-hip + bench + ppl + cli): clean, zero new warnings
   (the 5 pre-existing occupancy warnings unchanged).
-- Re-gauntlet: /root/step2-gauntlet.txt (Mistral-Large fine-tune 3rk, pp2048/pp8192
+- Re-gauntlet: /root/step2-gauntlet.txt (123B-dense-ft 3rk, pp2048/pp8192
   x 3 gates, PPL@8k gate0/2, greedy@64k gate2).

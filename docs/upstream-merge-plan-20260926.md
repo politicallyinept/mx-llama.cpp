@@ -34,7 +34,7 @@
 | ggml/src/ggml-backend-meta.cpp | PLX meta sched copies | meta backend wrapper | manual, HIGH CARE (sched core) |
 | ggml/src/ggml-cuda/ggml-cuda.cu | custom AR dispatch + W4A4 dispatch | allreduce dispatcher + NVFP4 dispatch | keep BOTH gates; custom-AR gate must stay ahead of generic allreduce in dispatch order |
 | ggml/src/ggml-cuda/mmq.cu | repack interplay | GCN table selector + NVFP4 tiles | manual; repack short-circuit must precede MMQ config lookup |
-| src/llama-arch.cpp/.h | gemma4/wordsmith arch | prec-policy refactor (52 lines) | union |
+| src/llama-arch.cpp/.h | gemma4/modwrds arch | prec-policy refactor (52 lines) | union |
 | src/llama-context.cpp/.h | set_sampler guard + MTP opt | prec plumbing + batch_ext | keep fork guard EXACTLY; do not "simplify" |
 | src/llama-graph.cpp/.h | W4A4 hints | prec policy +9 lines | union |
 | src/llama-model.cpp | fork deltas | prec policy +53 lines | union |
@@ -60,13 +60,13 @@
 - **Gate: any tg128 regression > 2% -> stop, bisect mmq-config-gcn table** (worst case: pin the old config as a local patch; the file is self-contained)
 
 ### Phase B - standard gauntlet (BENCH.md §35+ protocol)
-- Mistral-Large fine-tune: tg128/pp2048 at W4A4 gate=0/1/2 + PPL@2k/8k + greedy primes @64k
-- community-FT 2rk spot check (MoE; shares the allreduce path)
+- 123B-dense-ft: tg128/pp2048 at W4A4 gate=0/1/2 + PPL@2k/8k + greedy primes @64k
+- fine-tune-A 2rk spot check (MoE; shares the allreduce path)
 - TP AR nranks-3 twoshot behavior unchanged
 
 ### Phase C - prod cutover
 - Rebuild build-rccl from merged branch; **rename old prod binary, do not delete** (rollback path)
-- llama-swap restart off-hours; post-cutover smoke: Mistral-Large fine-tune + Mistral-Large fine-tune live-gen + one non-toggled model
+- llama-swap restart off-hours; post-cutover smoke: 123B-dense-ft + 123B-dense-ft live-gen + one non-toggled model
 - Monitor 24h for the 175W/stability watch
 
 ## 4. Risks

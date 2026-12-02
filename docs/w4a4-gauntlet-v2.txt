@@ -1,4 +1,4 @@
-W4A4 GAUNTLET v2 — POST-FIX RE-RUN — Mistral-Large-123B fine-tune-v2 Q4_0, 3x MI50 TP (tensor)
+W4A4 GAUNTLET v2 — POST-FIX RE-RUN — 123B-dense-ft-v2 Q4_0, 3x MI50 TP (tensor)
 Build: 88bbc3572 (fix commit on perf/w4a4-dot8-gfx906) / repo base 1ec20cd54 (10952)
 Date: 2026-09-22 (PDT). Gate: GGML_CUDA_W4A4_DOT8.
 All legs: flock /root/gpu.lock, vram check, perflevel=high, bench-logged.sh wrapper,

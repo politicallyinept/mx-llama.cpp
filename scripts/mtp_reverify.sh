@@ -4,7 +4,7 @@
 set -u
 source /root/w4a4-env.sh
 BIN=/root/build-w4a4/bin/llama-server
-MODEL=/mnt/old/home/brad/models/Qwen3.6-27B-uncensored-heretic-v2-Native-MTP-Preserved-Q8_0.gguf
+MODEL=/mnt/old/home/brad/models/Qwen3.6-27B-uncensored-altft-v2-Native-MTP-Preserved-Q8_0.gguf
 PORT=8094
 LOGDIR=/root/mtp-reverify-logs
 OUT=/root/mtp-reverify.txt
@@ -39,7 +39,7 @@ cmpf(){ if diff -q "$2" "$3" >/dev/null 2>&1; then echo "$1: IDENTICAL" | tee -a
   flock -n 200 || { log "GPU LOCK BUSY"; exit 2; }
   log "=== lock acquired ==="
   echo "binary: $($BIN --version 2>&1 | head -1)" | tee -a "$OUT"
-  echo "tree: $(git -C /root/mx-Mistral-Large fine-tune log --oneline -1)" | tee -a "$OUT"
+  echo "tree: $(git -C /root/mx-123b-dense-ft log --oneline -1)" | tee -a "$OUT"
   echo "perflevel: $(cat /sys/class/drm/card*/device/power_dpm_force_performance_level 2>/dev/null | tr '\n' ' ')" | tee -a "$OUT"
 
   # Legs 1-2: noMTP x2 determinism control (original env: CUSTOM_AR=1 SKIP_XBAR=1)
