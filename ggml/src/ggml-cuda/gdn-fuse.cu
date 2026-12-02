@@ -1,5 +1,9 @@
 #include "gdn-fuse.cuh"
 
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
 // Ported from CV (castagna-veloce) hc-dec.cu:234-330 @3483d46. Env gate inverted vs CV:
 // GGML_CUDA_GDN_AB_DEC defaults to 0 (OFF) here; CV defaults it ON. Set =1 to enable.
 

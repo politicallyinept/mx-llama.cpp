@@ -6,7 +6,7 @@ set -u
 source /root/w4a4-env.sh
 BIN=/root/build-w4a4/bin
 Q40=/mnt/old/home/brad/models/qwen35-9b-upstream/Qwen_Qwen3.5-9B-Q4_0.gguf
-WT=/root/mx-production-123b/scripts/wikitext-2-raw/wiki.test.raw
+WT=/root/mx-123b-dense-ft/scripts/wikitext-2-raw/wiki.test.raw
 LOGITS=/mnt/old/home/brad/qwen35-bench/f16-c512-ch128.logits
 LOGD=/root/w4a4-attrib-logs
 mkdir -p "$LOGD"

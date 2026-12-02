@@ -83,9 +83,9 @@ M2 CLI, and M3 validation commits on branch `perf/mxfp4-imatrix`):
 | Model | tg128 | pp2048 |
 |---|---|---|
 | Mistral-24B Q8_0 | 26.59 -> 26.59 (+0.00%) | 774.4 -> 773.1 (-0.16%) |
-| Mistral-Large Q4_0 fine-tune | 9.14 -> 9.07 (-0.77%) | 134.9 -> 135.3 (+0.25%) |
+| ML-123B-base Q4_0 fine-tune | 9.14 -> 9.07 (-0.77%) | 134.9 -> 135.3 (+0.25%) |
 | Mistral-class-prod W4A4 g=1 | 21.25 -> 21.29 (+0.19%) | 238.7 -> 240.8 (+0.88%) |
-| community-FT MoE (gate off) | - | 2696 -> 2702 (+0.21%) |
+| fine-tune-A MoE (gate off) | - | 2696 -> 2702 (+0.21%) |
 GCN MMQ table (#27841) = wash on gfx906 (bandwidth-bound at these batch sizes). NOTE: same-harness deltas are much smaller than vs BENCH.md sec 35 absolute values (ggml lib generation changed 0.22->0.25.3); sec 35 numbers remain the historical record. W4A4 gate=1 is env-toggled per-model: GGML_CUDA_W4A4_DOT8=1 on production-123B-v2 + production-128B-X-v3 entries ONLY (flag is getenv-gated, default off). Verified: gate symbols in shipped libggml-hip.so; llama-swap journal shows env delivered at model load. Branch: perf/w4a4-dot8-gfx906 merged into the production branch lineage - prod branch now matches prod binary. Live-generation smoke test verified post-reboot 17:29: Mistral-class-prod via llama-swap returned the exact greedy response with gate=1 env active. production-128B not individually exercised (same binary, same env mechanism).
 - **D2 DECLINED** (user call): not for creative use. Correction on record: gate=2 was +0.5% tg with dPPL +0.019@8k (better than gate=1); declined on the -37% prefill cost.
 - **D3 DEFERRED** (user call): upstreaming deferred until open paths are explored.
@@ -99,7 +99,7 @@ GCN MMQ table (#27841) = wash on gfx906 (bandwidth-bound at these batch sizes). 
 - llama-swap: 26+ entries, serving from the rig's production build directory (RCCL-linked, hybrid AR gate ON)
 - Binary: rebuilt 2026-09-26 12:04 from the production branch lineage (dense W4A4 code included, default-off). W4A4 active ONLY where the per-model env toggle is set (Mistral-class-prod, production-128B).
 - Stack: nightly-first LD_LIBRARY_PATH, 175W/card, perf high, hybrid AR gate (prefill->RCCL, decode->custom AR, threshold ne<131072 @3rk confirmed optimal in Phase 1 sweep)
-- Per-model: `GGML_CUDA_REPACK_Q4_0=1` global; `GGML_TP_AR_NO_GATE=1` removed (community-FT now uses a community imatrix Q4_0 quant, +28.6% vs old Q4_K_M)
+- Per-model: `GGML_CUDA_REPACK_Q4_0=1` global; `GGML_TP_AR_NO_GATE=1` removed (fine-tune-A now uses a community imatrix Q4_0 quant, +28.6% vs old Q4_K_M)
 
 ## 2. COMPLETED PROGRAMS (results, all measured, all documented)
 
@@ -117,10 +117,10 @@ Branch `perf/w4a4-dot8-gfx906`, per-milestone commits on that branch: M1 dp8a+u4
 - All quality-sealed: greedy primes exact at 64k depth on gate=1 and gate=2
 
 ### 2b. MoE W4A4 — REJECT
-Milestone 4 (on `perf/w4a4-dot8-gfx906`): correct implementation (primes passed, dPPL=0) but -5.3% tg on community-FT@2rk. Mechanism: single-token MoE consumes the SUMW recompute once per block, no amortization. Env flag stays OFF for MoE entries.
+Milestone 4 (on `perf/w4a4-dot8-gfx906`): correct implementation (primes passed, dPPL=0) but -5.3% tg on fine-tune-A@2rk. Mechanism: single-token MoE consumes the SUMW recompute once per block, no amortization. Env flag stays OFF for MoE entries.
 
 ### 2c. MTP speculative decode — FORK-BUG-BLOCKED
-Root cause (verified in source): `llama_context::set_sampler` (src/llama-context.cpp:1566-1577) has a hard guard: backend sampling refused under SPLIT_MODE_TENSOR -> CPU sampler fallback -> verify not strict-greedy-equivalent -> greedy MTP output differs from no-MTP (both Qwen3.6 Native-MTP and community-FT MTPv2, same signature). NOT model-specific.
+Root cause (verified in source): `llama_context::set_sampler` (src/llama-context.cpp:1566-1577) has a hard guard: backend sampling refused under SPLIT_MODE_TENSOR -> CPU sampler fallback -> verify not strict-greedy-equivalent -> greedy MTP output differs from no-MTP (both Qwen3.6 Native-MTP and fine-tune-A MTPv2, same signature). NOT model-specific.
 - MTP throughput on Qwen3.6: +7.5% median (below +10% bar) — sub-threshold even before the correctness issue
 - Safety guard shipped: `GGML_TP_AR_MTP_SAFE=1/2` - env-gated sticky lock, disables custom AR for the context on first width transition. Verified lossless byte-identical. Default OFF.
 - Deployed: per-entry env on the two production draft-mtp entries (community-MTP-FT, a Qwen3.6 community MTP finetune, name withheld) — makes MTP lossless at -10.4% tg cost vs fast no-MTP
@@ -153,7 +153,7 @@ Root cause (verified in source): `llama_context::set_sampler` (src/llama-context
 | **DFlash2 retest on current binary** | Unknown - the "loses to baseline" verdict predates the upstream merge and the MTP fixes | Low - the retest driver script exists on the rig, needs re-launch | Same lossless-gate requirement |
 | **BF16-wire AR** | Was a win pre-PLX, -1.2% post-PLX | — | Closed, don't re-test without a topology change |
 | **The 3 GPU crashes** | — | — | 2 hard power events confirmed (log-stop, no kernel panic); 175W cap = the mitigation; second PSU ordered |
-| **Long-context accuracy on creative models** | Mistral-class-prod +0.078@8k, production-128B +0.19@8k with gate=1 | — | User-tolerable per your framing (creative models don't need deep precision); Qwen/community-FT are the critical ones |
+| **Long-context accuracy on creative models** | Mistral-class-prod +0.078@8k, production-128B +0.19@8k with gate=1 | — | User-tolerable per your framing (creative models don't need deep precision); Qwen/fine-tune-A are the critical ones |
 
 ## 5. OPEN BUGS / INCOMPLETE ITEMS
 
