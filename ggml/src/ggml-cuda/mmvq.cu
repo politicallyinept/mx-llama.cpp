@@ -655,6 +655,26 @@ static int mmvq_gcn_rpb1() {
     return v;
 }
 
+// taskK2: GGML_DFLASH_HEAD_KERNEL=1 routes the DFlash2 drafter's Q6_K vocab head
+// (5120x248320) at draft widths 2..5 to the LDS-staged kernel in mmvq-head-lds.cuh.
+// Bit-identical ONLY at width 5 (see header note; T=2-4 unsealed — gate default OFF, REFUTED lane taskK2) to the generic mul_mat_vec_q<Q6_K, T> GCN geometry by construction
+// (same lane split, vec_dot, accumulation order, reduce tree); default OFF and the
+// gate-off path never reaches the new kernel. GGML_DFLASH_HEAD_W selects waves per
+// workgroup (4 or 8, default 8) for microbench sweeps.
+static int mmvq_dflash_head_w() {
+    static const int v = [] {
+        const char * e = getenv("GGML_DFLASH_HEAD_KERNEL");
+        if (!e || atoi(e) == 0) {
+            return 0;
+        }
+        const char * w = getenv("GGML_DFLASH_HEAD_W");
+        const int r = (w && atoi(w) == 4) ? 4 : 8;
+        GGML_LOG_WARN("[DFLASH-HEAD-KERNEL] drafter Q6_K head widths 2-5 routed to the LDS-staged kernel (W=%d)\n", r);
+        return r;
+    }();
+    return v;
+}
+
 // Low bit types load few weight bytes per thread, a second row per block shares the q8_1 loads and adds memory parallelism.
 static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
     switch (type) {
