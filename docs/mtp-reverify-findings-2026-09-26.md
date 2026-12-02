@@ -3,7 +3,7 @@
 **Slot A brief** (`docs/mtp-reverify-brief.md`). Box mi50 (3x MI50, gfx906),
 binary `/root/build-w4a4` (build 10956, commit 8473f62c3), tree
 `perf/w4a4-dot8-gfx906` @ 2570c9a5a (post-M4-fix 2e8499bb6). Model
-`<27B community MTP-preserved finetune>.gguf` (29 GB),
+`Qwen3.6-27B-uncensored-altft-v2-Native-MTP-Preserved-Q8_0.gguf` (29 GB),
 port 8094, `-c 32768 -b 512 -ub 512 -fa on -sm tensor -tps 3`, env
 `/root/w4a4-env.sh` (CUSTOM_AR=1, SKIP_XBAR=1).
 
@@ -35,7 +35,7 @@ shapes, not in the sampler or the draft head.
 
 `spec common_specu: backend offload failed for seq_id=0..3; using CPU sampler`
 appears **4x per MTP leg** (all arms), **0x on no-MTP legs** — same signature
-as the M4-era failing test and the community-FT MTPv2 violation. The warning is a
+as the M4-era failing test and the fine-tune-A MTPv2 violation. The warning is a
 necessary-but-not-sufficient marker: it fires on every MTP leg regardless of
 whether the AR knobs make the output lossless, so it tracks the draft-sampler
 CPU fallback, not the divergence itself. The divergence is AR-side.

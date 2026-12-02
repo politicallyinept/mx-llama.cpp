@@ -24,7 +24,8 @@ static const block_q8_1 * kqmv_q8_1_activation(ggml_backend_cuda_context & ctx, 
     const size_t nbytes = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
     char * ptr = local.alloc(nbytes);
     const size_t ts = ggml_type_size(src1->type);
-    quantize_row_q8_1_cuda((const float *) src1->data, nullptr, ptr, type_w, ne10, src1->nb[1]/ts, src1->nb[2]/ts, src1->nb[3]/ts,
+    (void) type_w; // new quantize API keys on the src1 type only
+    quantize_row_q8_1_cuda(src1->data, src1->type, ptr, ne10, src1->nb[1]/ts, src1->nb[2]/ts, src1->nb[3]/ts,
                            ne10_padded, ne11, ne12, ne13, ctx.stream());
     return (const block_q8_1 *) ptr;
 }

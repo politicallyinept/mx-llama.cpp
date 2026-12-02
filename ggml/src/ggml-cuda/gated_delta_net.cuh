@@ -8,6 +8,11 @@ struct ggml_cuda_gated_delta_net_fused_cache {
     // ring mode (see ggml_cuda_try_gdn_cache_scatter): snapshot slot s of sequence j lands in cache
     // row ids[j + n_seqs*s]; slot_stride is unused (0) when ids is set. nullptr = plane-indexed path.
     const int32_t * ids = nullptr;
+
+    // rs_replay: the cpys of the k, v, g, beta inputs into the pending rows, null when not fused
+    float * in_dst[4] = {};
+    int64_t in_nb2[4] = {}; // token stride in elements
+    int64_t in_nb3[4] = {}; // seq stride in elements
 };
 
 void ggml_cuda_op_gated_delta_net(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

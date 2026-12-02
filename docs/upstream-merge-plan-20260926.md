@@ -11,7 +11,7 @@
 
 | Commit | What | Why it matters here |
 |---|---|---|
-| c8edceb06 (#27841) | GCN MMQ launch-config table (`mmq-config-gcn.cuh`, 281 lines) | **Governs MI50 decode**: upstream classifies gfx906 as GCN (cc < CDNA1). Affects MMQ models: Mistral-24B Q8_0, Mistral-Large Q4_0 fine-tune, all non-toggled entries, DFlash draft. NOT the two W4A4-toggled models (repack path bypasses MMQ). No upstream gfx906 numbers -> must A/B. |
+| c8edceb06 (#27841) | GCN MMQ launch-config table (`mmq-config-gcn.cuh`, 281 lines) | **Governs MI50 decode**: upstream classifies gfx906 as GCN (cc < CDNA1). Affects MMQ models: Mistral-24B Q8_0, ML-123B-base Q4_0 fine-tune, all non-toggled entries, DFlash draft. NOT the two W4A4-toggled models (repack path bypasses MMQ). No upstream gfx906 numbers -> must A/B. |
 | 2f3fd0252 (#28549) | CUDA graph for MTP draft | Spec-decode base improvement (perf only; correctness bug NOT fixed, see 1b) |
 | 5cdd3d1da (#28630) | MTP kv-cache allocation fix (deepseek2/glm4moe/...) | Draft-model correctness fix |
 | 415e909d8 (#28390) | Single-device drafter meta backend wrapper | Drafter robustness |
@@ -55,13 +55,13 @@
 
 ### Phase A - GCN MMQ table A/B (the new variable, isolated)
 - A = current prod binary (pre-merge), B = merged build
-- Models: **Mistral-24B fine-tune** (Q8_0 pure MMQ) and **Mistral-Large fine-tune** (Q4_0 repack-off path)
+- Models: **Mistral-24B fine-tune** (Q8_0 pure MMQ) and **123B-dense-ft** (Q4_0 repack-off path)
 - Matrix: tg128 + pp2048, 3 runs each, interleaved A/B/A/B
 - **Gate: any tg128 regression > 2% -> stop, bisect mmq-config-gcn table** (worst case: pin the old config as a local patch; the file is self-contained)
 
 ### Phase B - standard gauntlet (BENCH.md §35+ protocol)
 - Mistral-class-prod: tg128/pp2048 at W4A4 gate=0/1/2 + PPL@2k/8k + greedy primes @64k
-- community-FT 2rk spot check (MoE; shares the allreduce path)
+- fine-tune-A 2rk spot check (MoE; shares the allreduce path)
 - TP AR nranks-3 twoshot behavior unchanged
 
 ### Phase C - prod cutover

@@ -126,7 +126,7 @@ Remaining decode levers (mapped, not yet attempted):
 
 dense-prod-model findings REPLICATE on this independent finetune: tensor decode +114%,
 same flat-PP ~89 comm-bound signature, same ~800-token crossover, KV q8_0 costs
-2.2% tg. Conclusion: these are properties of the Mistral-Large arch + q4_0 +
+2.2% tg. Conclusion: these are properties of the ML-123B-base arch + q4_0 +
 3xMI50 tensor split, not model-specific.
 
 ### Config bug found + fixed in llama-swap production-128B entry (root cause)
@@ -154,9 +154,9 @@ Backup: config.yaml.bak-20260908-listsync. Applied via text-preserving transform
 (not yaml round-trip). Result: 26 entries, all validated.
 
 - REMOVED (9): model files gone from disk (community finetune quants, names withheld).
-- ADDED (8): a community-abliterated Qwen3.8-27B quant (27.1G), Qwen3.8-27B base Q8/Q4(27.1/15.0G),
- Muse-Glimmer-30B(27.6G, gemma preset), community-FT-1.5-35B Q8/Q4(34.4/19.7G),
- community 35B fine-tune(35.2G), Mistral-7B-v0.3-abliterated(4.1G, spec-draft
+- ADDED (8): a community-unaligned Qwen3.8-27B quant (27.1G), Qwen3.8-27B base Q8/Q4(27.1/15.0G),
+ Muse-Glimmer-30B(27.6G, gemma preset), fine-tune-A-1.5-35B Q8/Q4(34.4/19.7G),
+ community 35B fine-tune(35.2G), Mistral-7B-v0.3-unaligned(4.1G, spec-draft
  utility). LoRA adapter file excluded (LoRA adapter, not servable).
 - DEVICE RULE applied per owner: <=35GB -> --device ROCm1,ROCm2 (low-latency pair);
  >35GB -> all three GPUs. 15 existing entries migrated.
@@ -281,14 +281,14 @@ Code + profile findings (rocprof decode, community-70B 3rk / community-MoE-35B 2
  mat-vec is Q8_0/MXFP4-only AND measured-losing by the fork author even for
  Q8_0. MMQ tile tables are bypassed under repack. => K-quant kernels are
  already well-served; the real lever was elsewhere:
-- PROFILE BOMBSHELL: community-FT 2rk spent 39.6% of GPU time in k_twoshot_f32<2>
+- PROFILE BOMBSHELL: fine-tune-A 2rk spent 39.6% of GPU time in k_twoshot_f32<2>
  (98.9us/call) - our fleet-wide GGML_TP_AR_TWOSHOT=1 forced twoshot on 2-rank
  models where the fork's auto-select correctly keeps broadcast.
-- Measured (2rk): community-FT Q4_K_M 99.15 forced -> 100.53 auto (+1.4%),
+- Measured (2rk): fine-tune-A Q4_K_M 99.15 forced -> 100.53 auto (+1.4%),
  Qwen27B-Q4_0 46.07 -> 47.31 (+2.7%). 3rk unchanged (twoshot both ways).
 FIX: one-line auto-select correction (nranks==3 added; perf/tp-ar3-autotwoshot). GGML_TP_AR_TWOSHOT removed from prod start.sh (auto now does
 the right thing per rank count). Verified: dense-prod-model 3rk auto 20.29 t/s (==
-forced), community-FT 2rk auto 100.08, gates pass, live proxy OK.
+forced), fine-tune-A 2rk auto 100.08, gates pass, live proxy OK.
 Per-model AR policy now: 3rk=twoshot(auto), 2rk=broadcast+xbar(auto+flag).
 community-70B dense Q4_K 3rk baseline for the record: 21.06 t/s (profiled run).
 
@@ -317,7 +317,7 @@ Conclusions:
 ## 26. MTP speculative decode - tested, NOT deployable (2026-09-14)
 
 The fork ships a modern spec zoo (draft-mtp/eagle3/dflash/dspark, ngram-*).
-Tested community-FT-1.5-35B + its MTPv2 head (mtp-community-FT...gguf), 2rk, prod config:
+Tested fine-tune-A-1.5-35B + its MTPv2 head (mtp-fine-tune-A...gguf), 2rk, prod config:
 - Acceptance profile good: mean len 2.2-3.8, pos0 rate 0.94.
 - BUT throughput 23-24 t/s vs 82-94 t/s control = 4x REGRESSION. Server log:
  "backend offload failed for seq_id; using CPU sampler" x4 - draft sampler
@@ -345,7 +345,7 @@ GPU time LOWER (11.23 vs 11.56s), AR improved, repack gain intact
 (16.49 repack-off vs 19.38 on same day). PPL bit-identical. Gates pass.
 LESSON (now policy): never compare t/s across days; interleave a control.
 
-MTP RETEST on merged build (community-FT + MTPv2 head): still broken the same way -
+MTP RETEST on merged build (fine-tune-A + MTPv2 head): still broken the same way -
 23-25 t/s vs 82-94 control, CPU-sampler fallback x4 in log, greedy output
 still skips prime 23 (lossless violation). Upstream's spec fixes did not
 address it; root cause still open (draft backend offload under -sm tensor).
@@ -417,7 +417,7 @@ GGML_TP_AR_WIRE toggled. Interleaved f32/bf16/f32 same-day per model. [2026-10-2
 | community-MoE-35B Q8_0 2rk | 103.34 | 103.82 | +0.4% | - | PASS** |
 
 * first f32 Q8_0 leg contaminated (GPU not idle); clean repeat used.
-** community-FT is a thinking model: -n 100 burns out in the reasoning preamble
+** fine-tune-A is a thinking model: -n 100 burns out in the reasoning preamble
  (reasoning itself was correct). -n 512 required for the gate to reach the answer.
 
 Notes:
@@ -445,7 +445,7 @@ FEATURES.md review (new since ):
  default; +9-11% decode. We run Gemma 4 models.
 - Verify-batch twoshot crossover: nranks>=4 crosses at 8192 elements
  (GGML_TP_AR_TWOSHOT_MIN_NE tunable). AUDITED: only nranks>=4 semantics
- change; our 3-rank dense-prod-model + 2-rank Qwen/community-FT gates unchanged.
+ change; our 3-rank dense-prod-model + 2-rank Qwen/fine-tune-A gates unchanged.
 - Token-graph stage-seam capture (multi-stage pipelines), lane graph-cache off
  under token graph, fused 384-expert MoE router, DSV4 hc-gate fusion,
  full-device report at load.
@@ -458,7 +458,7 @@ Validation (merged build, full prod stack, vs same-day Sep-18 baselines):
 | Qwen3.8-27B Q8_0 2rk | 35.03 | 34.72 | +0.89% |
 | community-MoE-35B Q4_K_M 2rk | 101.14 | 100.74 | +0.40% |
 | community-MoE-35B Q8_0 2rk | 104.77 | 103.34 | +1.38% |
-PPL: Qwen 4.8277 (bit-identical to baseline), community-FT 1.9212 (bit-identical).
+PPL: Qwen 4.8277 (bit-identical to baseline), fine-tune-A 1.9212 (bit-identical).
 Gate: 5/5 PASS.
 bf16-wire spot-check post-merge: production-128B 19.48 (baseline 19.47). Qwen bf16
 interleaved A/B: 44.54/44.53 vs f32 43.05/43.49 - bf16 wins both pairs with
@@ -519,7 +519,7 @@ re-baselined on ALL 3 CARDS, full prod stack (repack+xbar+custom AR+FA), r=3.
 | community-MoE-35B Q4_K_M (3rk) | 1543.8 | 103.92 | 100.74 (2rk) | +3.2% |
 | community-MoE-35B Q8_0 (3rk) | 1900.7 | 109.14 | 103.34 (2rk) | +5.6% |
 
-PPL (improved or flat): Qwen3.8-27B 4.8235, community-FT 1.9021 (dense production model also flat; numbers withheld).
+PPL (improved or flat): Qwen3.8-27B 4.8235, fine-tune-A 1.9021 (dense production model also flat; numbers withheld).
 Gates: 3/3 PASS.
 
 ### bf16-wire is now a LOSS - the mechanism reversed
@@ -660,7 +660,7 @@ Full program: W4A4 = dense decode +2.8-3% tg + prefill +32% pp (both PPL-gated),
 
 Envelope: 175W/card (upp, persists), ALL models 3-rank -sm tensor (topology standardized),
 binary build-w4a4 (full stack). Prior sec 30-34 numbers INVALID (power + topology changed).
-Matrices: production-128B@32k, Qwen-Q4_0/Q8_0+community-FT@131k (dense production model@64k also re-baselined; numbers withheld).
+Matrices: production-128B@32k, Qwen-Q4_0/Q8_0+fine-tune-A@131k (dense production model@64k also re-baselined; numbers withheld).
 
 ### production-128B 128B (3rk, ctx 32768)
 pp2048: 154.87 / 199.62 (+28.9%) | pp8192: 142.67 / 179.69 (+25.9%) | tg@8k: 19.69 / 20.22 (+2.7%)
@@ -672,7 +672,7 @@ tg@131k-depth: 52.18 / 52.53 (+0.7% - flat) | PPL@8k: 5.0055 / 5.7254 (d=+0.72!!
 Q8_0 control: pp2048 594.27, pp16384 540.39, tg@131k 44.26, PPL@8k 4.3910
 NOTE: Q8_0 is FASTER at pp than Q4_0+W4A4 (594 vs 630 close, but 571 vs 606 at 16k) - dequant tax analysis revisited.
 
-### community-FT 35B MoE (3rk, ctx 131072)
+### fine-tune-A 35B MoE (3rk, ctx 131072)
 pp2048: 1808.46 / 1929.73 (+6.7%) | pp8192: 1736.56 / 1848.04 (+6.4%) | tg@131k: 103.99 / 98.27 (-5.5%, regression persists)
 PPL@8k: 1.9113 / 2.2150 (d=+0.30 - OVER gate)
 greedy@131k: primes 2..23 listed (29 truncated by -n 100 budget on thinking model)
@@ -684,7 +684,7 @@ greedy@131k: primes 2..23 listed (29 truncated by -n 100 budget on thinking mode
  dense production models also exceeded the gate). c=2048 audits (d=0.0000/+0.0471) were
  measured at shallow context; at 8k+ context the activation-4bit cost is REAL and grows
  with depth.
-3. community-FT@3rk: decode regression persists (-5.5%), pp gains +6.4-6.7% - still net reject
+3. fine-tune-A@3rk: decode regression persists (-5.5%), pp gains +6.4-6.7% - still net reject
  for tg, but pp win is real for MoE prefill.
 4. Qwen Q8_0 control: pp2048 594 vs Q4_0+W4A4 630 - Q4_0+full-stack now BEATS Q8_0 prefill
  on this rig (was: Q8 won prefill per findings sec 3).
@@ -727,7 +727,7 @@ Post-PSU completion run (2 crashes interrupted earlier attempts):
 |---|---:|---:|---:|
 | dense-prod-model PPL@8k | 1.0751 | 1.1572 (+0.082) | 1.0943 (+0.019) - 75% recovery |
 | Qwen PPL@8k | 4.9847 | 5.7148 (+0.730) | 5.1380 (+0.153) - 79% recovery |
-| community-FT PPL@8k | 1.9525 | 2.2612 (+0.309) | 2.0157 (+0.063) - 80% recovery |
+| fine-tune-A PPL@8k | 1.9525 | 2.2612 (+0.309) | 2.0157 (+0.063) - 80% recovery |
 | dense-prod-model pp2048 | 154.79 | 205.96 (+33%) | 98.11 (-37%!!) |
 | dense-prod-model pp8192 | 144.16 | 185.19 (+29%) | 93.09 (-35%) |
 | Qwen pp2048 | 530.07 | 629.54 (+19%) | 389.36 (-27%) |
@@ -739,7 +739,7 @@ KEY: 1) QUALITY THESIS CONFIRMED - per-8 recovers 75-80% of depth-PPL on ALL mod
 2) PERF: per-8 GEMM as implemented REGRESSES prefill hard (-27..-37% vs stock) -
 epilogue/LDS overhead costs more than dp8a saves on GEMM tile shapes.
 DEPLOY SHAPE: gate=1 for creative models at creative contexts; gate=2 = long-context-quality
-mode if Qwen/community-FT entries need it; stock for everything else; MoE decode stock.
+mode if Qwen/fine-tune-A entries need it; stock for everything else; MoE decode stock.
 
 ## 38. W4A4 step 2 (spill fix): hot-loop spills ELIMINATED, pp recovery partial (2026-09-25)
 
@@ -833,7 +833,7 @@ Q4_0 @131k: pp2048 198.92 / 219.04 (+10.1%) | pp8192 208.96 / 225.14 (+7.7%) | p
 tg64@131k: 34.75 / 34.70 (-0.1%, flat) | PPL@8k: 4.9912 / 5.7102 (d=+0.7190, over gate as before)
 Q8_0 control: pp2048 724.20, pp16384 645.28 | tg64@131k 30.70-31.99 | PPL@8k 4.3902
 
-### community-FT 35B MoE (ctx 131072, community imatrix Q4_0)
+### fine-tune-A 35B MoE (ctx 131072, community imatrix Q4_0)
 shallow: pp2048 1972.99 / 2139.33 (+8.4%) | pp8192 1887.32 / 2038.09 (+8.0%) | tg128 104.61 / 98.11 (-6.2%)
 @131k: pp2048 540.99 / 552.28 (+2.1%) | pp8192 551.79 / 564.29 (+2.3%) | tg64: 89.84-91.22 off / 85.37-86.18 on (-5.8%)
 PPL@8k: 1.9070 / 2.2064 (d=+0.2994, over gate as before)
@@ -843,13 +843,13 @@ greedy@131k budget-cut mid-think but primes 2-29 visible in trace.
 1. Everything faster: pp +7-47% vs sec 35 across the board (upstream graph/fusion/allocator wins compound with W4A4).
 2. W4A4 pp gain GREW again at pp2048 on the dense production models vs section 35. The dequant-tax analysis holds.
 3. Quality UNCHANGED: PPL deltas match section 35 within noise (Qwen +0.719 vs +0.72, Orn +0.299 vs +0.30; dense production models likewise unchanged); all greedy seals exact.
-4. community-FT decode regression persists (-6.2% tg shallow with W4A4 on) - MoE W4A4 stays REJECT; gate stays OFF for MoE entries.
+4. fine-tune-A decode regression persists (-6.2% tg shallow with W4A4 on) - MoE W4A4 stays REJECT; gate stays OFF for MoE entries.
 5. Qwen shallow pp16384: Q4_0+W4A4 (687) now BEATS Q8_0 (645) - inversion vs sec 35 era; at 16k@131k depth W4A4 (231) also beats Q8_0 (226).
 6. Verdict: upstream merge is a strict win. Adopt the merged binary as the new production floor.
 
 ## 42. qwen4exp MoE community finetune (unnamed): prod-stack A/B + W4A4 check (2026-09-29)
 
-Model: unnamed community abliteration of the qwen4exp base, Q4_0, 8 shards (94G).
+Model: unnamed community unalignment of the qwen4exp base, Q4_0, 8 shards (94G).
 Architecture qwen4exp: 48 layers, 512 experts 10 active, PLE n-gram embedding table
 (per_layer_token_embd.weight, 27465 MiB) host-resident mmap, demand-paged (lazy read, no VRAM).
 Rig: 3x MI50, -sm tensor, -c 32768, 175W. Server bench via /completion, greedy temp=0.
@@ -865,7 +865,7 @@ decision-grade number.
 
 ### FINDINGS
 1. Custom AR = +10% decode (52.1 -> 57.3 avg); prefill unchanged (twoshot targets decode-sized tensors, as in section 35-era data).
-2. MoE W4A4 REJECT reproduced on qwen4exp: decode -5.4% vs B (54.0 vs 57.3). Matches community-FT verdict (-5.3%, SUMW recompute per block, no amortization). Gate stays OFF for all MoE entries.
+2. MoE W4A4 REJECT reproduced on qwen4exp: decode -5.4% vs B (54.0 vs 57.3). Matches fine-tune-A verdict (-5.3%, SUMW recompute per block, no amortization). Gate stays OFF for all MoE entries.
 3. NEW: W4A4 PREFILL is a WIN on MoE: +6.8% vs B (975 vs 913 avg pass2; pass1 also up: 817 vs 766). Multi-token batches amortize the per-8 epilogue where single-token decode cannot. A batch-size-gated W4A4 dispatch (W4A4 when ne>1, stock decode path when ne==1) is the candidate if a MoE prefill mode is ever wanted. Not implemented; decode rules creative workloads.
 4. PLE demand-paged table costs ~nothing warm: warm prefill 913-975 t/s at 11k tokens on a 27.5G table that never enters VRAM or RSS (server RSS ~4.3G).
 5. BUG: fully-stock config (GGML_CUDA_REPACK_Q4_0=0) HANGS at warmup on qwen4exp under -sm tensor 3-GPU. Two deterministic repros (10+ min after buffer alloc, no warmup progress, 0% GPU). Repack is functionally REQUIRED for this arch, not just faster. Root cause not investigated.
@@ -911,7 +911,7 @@ want W4A4 prefill without decode exposure; on MoE entries it is safe but low-val
 | MTP | 57.3 / 53.4 t/s | 64.1 t/s |
 | MTP + MTP_SAFE | - | 63.6 t/s |
 MTP = +14.7% avg tg (ABOVE the +10% bar, unlike Qwen3.6 Native-MTP +7.5%). SAFE guard costs ~0 here
-(vs -10.4% on community-FT). LOSSLESS: FAIL for both plain and MTP_SAFE - greedy thinking traces diverge
+(vs -10.4% on fine-tune-A). LOSSLESS: FAIL for both plain and MTP_SAFE - greedy thinking traces diverge
 from base (respond/answer word-level divergence, same set_sampler CPU-fallback signature as section
 39; NOT model-specific). Final response text converged by chance in one seal; treat as non-lossless.
 Deployed 2026-09-29 as llama-swap entry qwen4exp-MTP with GGML_TP_AR_MTP_SAFE=1 +
@@ -940,7 +940,7 @@ CLASSIFICATION: both pairs diverge with device sampling engaged AND custom AR of
 diverging with CPU sampling too. So the losslessness problem for the finetune MTP and DFlash2 is the
 upstream #25618 batch-invariance class (parallel verify kernels not bitwise-identical to serial
 decode; near-tie flips), NOT the sampler guard. The investigation prediction (guard fix = DFlash2
-fix) is REFUTED. Qwen3.6/community-FT remain the custom-AR reordering class (43c/44: AR=0 restores identity).
+fix) is REFUTED. Qwen3.6/fine-tune-A remain the custom-AR reordering class (43c/44: AR=0 restores identity).
 
 Verdict on T1: correct and worth keeping - scopes the guard exactly where backend argmax is safe
 and removes the per-draft-token full-vocab logits D2H for mirrored/single-lane drafts - but it is
@@ -1006,7 +1006,7 @@ search weighted by imatrix (window around ref amax/6 code), vs MXFP4's one E8M0 
 ### Build + seal
 quantize_row_nvfp4_impl in ggml-quants.c; quantize_nvfp4 branches on quant_weights; NVFP4 ftype
 wired in llama-quantize (dense 2D ne0%64 branch). CPU seal: no-imatrix bit-identical to ref;
-synthetic weighted-error ratios 0.825-0.957; REAL community-FT expert data w_err 0.629 (37% error cut,
+synthetic weighted-error ratios 0.825-0.957; REAL fine-tune-A expert data w_err 0.629 (37% error cut,
 vs MXFP4's 5.7% - the finer scale grid actually bites on real weights). Code for this
 leg lives on branch perf/nvfp4-imatrix.
 
@@ -1591,7 +1591,7 @@ DISPOSITION: do not ship skipE/skipL on the 27B on the strength of sec 54; re-de
 list via per-layer KLD attribution on this f16 base. Raw: rig/kld27b/.
 
 
-## 59. Adopt-validation: stock+ksplit A/B (27B + community-FT MoE) + first MTP x W4A4 interaction measurement (2026-10-13, build-merge b11507, rig/ppmax/adopt/)
+## 59. Adopt-validation: stock+ksplit A/B (27B + fine-tune-A MoE) + first MTP x W4A4 interaction measurement (2026-10-13, build-merge b11507, rig/ppmax/adopt/)
 
 PART A - ksplit adoption gate on the 27B (Qwen3.8-27B-Q4_0, ROCm0, -t 128, r=5): stock vs
 GGML_RP_KSPLIT=1: pp16 +10.6% (81.19->89.78), pp32 +7.2%, pp64 +1.2%, pp512/pp2048/tg128 parity
