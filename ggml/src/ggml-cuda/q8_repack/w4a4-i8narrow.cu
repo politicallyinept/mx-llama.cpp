@@ -339,7 +339,7 @@ static __global__ void quantize_mmq_i8split(
     float amax = fmaxf(fmaxf(fabsf(va.x), fabsf(va.y)), fmaxf(fabsf(vb.x), fabsf(vb.y)));
 #pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+        amax = fmaxf(amax, ggml_cuda_shfl_xor(amax, offset, WARP_SIZE));
     }
 
     // quantize_row_q8_1_ref semantics: f32 d/id, f16 STORE of d, roundf,
