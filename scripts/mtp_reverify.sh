@@ -39,7 +39,7 @@ cmpf(){ if diff -q "$2" "$3" >/dev/null 2>&1; then echo "$1: IDENTICAL" | tee -a
   flock -n 200 || { log "GPU LOCK BUSY"; exit 2; }
   log "=== lock acquired ==="
   echo "binary: $($BIN --version 2>&1 | head -1)" | tee -a "$OUT"
-  echo "tree: $(git -C /root/mx-production-123b log --oneline -1)" | tee -a "$OUT"
+  echo "tree: $(git -C /root/mx-123b-dense-ft log --oneline -1)" | tee -a "$OUT"
   echo "perflevel: $(cat /sys/class/drm/card*/device/power_dpm_force_performance_level 2>/dev/null | tr '\n' ' ')" | tee -a "$OUT"
 
   # Legs 1-2: noMTP x2 determinism control (original env: CUSTOM_AR=1 SKIP_XBAR=1)

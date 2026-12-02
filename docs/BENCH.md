@@ -1,4 +1,4 @@
-# BENCH.md — production-123B-v2 q4_0 on 3x MI50 32GB (gfx906, TheRock ROCm 7.2.3)
+# BENCH.md — 123B-dense-ft-v2 q4_0 on 3x MI50 32GB (gfx906, TheRock ROCm 7.2.3)
 
 All runs: -lm dio, env GGML_ENABLE_CUSTOM_AR=1 HSA_FORCE_FINE_GRAIN_PCIE=1
 HSA_XNACK=0 GPU_MAX_HW_QUEUES=8, HEAD build 50d5fdeba (no RCCL) unless noted.
@@ -63,14 +63,14 @@ for its bit-exact-except-reduction-order paths). No degeneration.
 
 ## 8. Recommended deployed config (vs current)
 
-Current llama-swap Mistral-class-prod: -sm layer, -ts 30/29/30, -ctk/-ctv q8_0, -fit absent.
+Current llama-swap 123B-dense-ft: -sm layer, -ts 30/29/30, -ctk/-ctv q8_0, -fit absent.
 Recommended:
 
 ```yaml
-"production-123B-v2":
+"123B-dense-ft-v2":
   cmd: >
     ${llama-server}
-    --model ${model_path}/production-123B-v2-Q4_0/production-123B-v2-Q4_0-00001-of-00002.gguf
+    --model ${model_path}/123B-dense-ft-v2-Q4_0/123B-dense-ft-v2-Q4_0-00001-of-00002.gguf
     --port ${PORT}
     -ngl 999 -fa on -sm tensor --fit off
     --device ROCm0,ROCm1,ROCm2
@@ -128,22 +128,22 @@ Remaining decode levers (mapped, not yet attempted):
 4. rms_norm/quantize are 4% combined — not worth fusing first.
 
 ## 12. Subagent delegation status (2026-09-08)
-Delegation model degraded (local delegation LLM: 10 API calls/900s, 4/5 dispatches
+Delegation model degraded (qwen3.8-flash-next: 10 API calls/900s, 4/5 dispatches
 timed out). Parent did analysis + patches directly. Partial transcripts at
 ~/.hermes/cache/delegation/live/{deleg_970b9ec5,deleg_7d8c0a0d}/ — the mmvq
 parameter-table map and vecdotq path study were recovered and used.
 - ~~llama-server tensor validation end-to-end~~ **DONE 2026-09-08**: ready in ~20s,
   short-prompt gen 16.18 t/s (matches bench), 613-tok prompt eval 86 t/s, 0 errors,
   coherent output. Config validated: -sm tensor --fit off -ctk f16 -ctv f16 -lm dio.
-- Switch /root/mx-production-123b checkout to Gitea gfx906-production-123b branch (currently
+- Switch /root/mx-123b-dense-ft checkout to Gitea gfx906-w4a4 branch (currently
   GitHub detached at 50d5fdeb + no-RCCL rebuild).
 - Tuning: L2 q4_0 MMQ tile entry (mmq-config-gfx906.cuh has Q8_0/MXFP4 only),
   L1 q4_0 repack traits entry (fork admits K-quants + IQ4_NL, not Q4_0).
   Decode ceiling ~46 t/s aggregate; currently 36% of it.
-- Optional: quantify llama-swap co-residency effects (Mistral-class-prod tensor + small
+- Optional: quantify llama-swap co-residency effects (123B-dense-ft tensor + small
   model on leftover VRAM).
 
-## 14. production-128B-v3 Q4_0 validation (2026-09-08, same rig/method)
+## 14. 123B-dense-ft-v3 Q4_0 validation (2026-09-08, same rig/method)
 
 125B params, 67.71 GiB. Quality gate passed (coherent, mode-wording differs as expected).
 
@@ -153,12 +153,12 @@ parameter-table map and vecdotq path study were recovered and used.
 | tensor + q8_0 KV | — | 89.13 | — | — | 15.58 |
 | layer + f16 KV | 70.65 | 132.64 | 148.80 | 7.45 | 7.44 |
 
-Mistral-class-prod findings REPLICATE on this independent finetune: tensor decode +114%,
+123B-dense-ft findings REPLICATE on this independent finetune: tensor decode +114%,
 same flat-PP ~89 comm-bound signature, same ~800-token crossover, KV q8_0 costs
-2.2% tg. Conclusion: these are properties of the Mistral-Large arch + q4_0 +
+2.2% tg. Conclusion: these are properties of the ML-123B-base arch + q4_0 +
 3xMI50 tensor split, not model-specific.
 
-### Config bug found + fixed in llama-swap production-128B entry (root cause)
+### Config bug found + fixed in llama-swap 123B-dense-ft entry (root cause)
 Symptom: entry 502'd on spawn ("upstream exited prematurely").
 Chain: `--fit on` aborts under SPLIT_MODE_TENSOR (known) -> `--fit-ctx 65536`
 is part of the fit machinery and was silently DROPPED with it -> ctx defaulted
@@ -168,13 +168,13 @@ graph-reserve alloc failure (ggml_backend_meta_buffer_type_alloc_buffer abort,
 exit 134). The entry had been unspawnable-in-principle since -sm tensor was
 added; nobody noticed because q8 KV + luck kept it just inside VRAM.
 Fix deployed: --fit off, explicit -c 32768, f16 KV. Live-verified via proxy
-(ready, coherent output). Backups: config.yaml.bak-20260908{-production-128b,}.
+(ready, coherent output). Backups: config.yaml.bak-20260908{-123B-dense-ft,}.
 NOTE: 64k f16 KV does NOT fit on this model (1 GiB/GPU more weights than
-Mistral-class-prod); 32k is the max comfortable ctx.
+123B-dense-ft); 32k is the max comfortable ctx.
 
 ## 15. Delegation timeout fixed
 config had delegation.child_timeout_seconds: 900 (explicitly set; code default
-is no cap) — raised to 3600 via hermes config set. Local delegation LLM
+is no cap) — raised to 3600 via hermes config set. Local qwen3.8-flash-next
 turns run 49-110s; the 900s cap was killing healthy runs.
 
 ## 16. llama-swap full config sync (2026-09-09, owner-directed)
@@ -182,16 +182,18 @@ turns run 49-110s; the 900s cap was killing healthy runs.
 Backup: config.yaml.bak-20260908-listsync. Applied via text-preserving transform
 (not yaml round-trip). Result: 26 entries, all validated.
 
-- REMOVED (9): model files gone from disk (community finetune quants, names withheld).
-- ADDED (8): a community-abliterated Qwen3.8-27B quant (27.1G), Qwen3.8-27B base Q8/Q4(27.1/15.0G),
-  Muse-Glimmer-30B(27.6G, gemma preset), community-FT-1.5-35B Q8/Q4(34.4/19.7G),
-  endless-frontier-BigBang-v1(35.2G), Mistral-7B-v0.3-abliterated(4.1G, spec-draft
+- REMOVED (9): model files gone from disk (Laguna-S-2.1, Qwen3.5-122B-altft-v2,
+  rvx v5.1/v6.2, Qwen3.6-35B-altft-MTP, asbr x2, ffus-iq4-amd,
+  Qwen3.6-27B-altft-v2-MTP).
+- ADDED (8): cfta-Qwen3.8-27B-unaligned(27.1G), Qwen3.8-27B base Q8/Q4(27.1/15.0G),
+  Muse-Glimmer-30B(27.6G, gemma preset), fine-tune-A-1.5-35B Q8/Q4(34.4/19.7G),
+  efront-bbang-v1(35.2G), Mistral-7B-v0.3-unaligned(4.1G, spec-draft
   utility). my-stories-lora.gguf excluded (LoRA adapter, not servable).
 - DEVICE RULE applied per owner: <=35GB -> --device ROCm1,ROCm2 (low-latency pair);
   >35GB -> all three GPUs. 15 existing entries migrated.
 - LANDMINE SWEEP: 0 remaining -sm layer / --fit on / --fit-ctx; every entry has
   explicit -c; ${default_params} macro now has --fit on removed.
-- Mistral-class-prod + production-128B entries preserved byte-identical (content-level; production-128B's
+- 123B-dense-ft + 123B-dense-ft entries preserved byte-identical (content-level; 123B-dense-ft's
   --fit off diff vs old backup is my earlier validated fix).
 - VALIDATION: yaml parse OK; llama-swap hot-reload OK ("Configuration Reloaded");
   26 models listed; spawn test Qwen3.8-27B-Q4_0 PASS (content correct, reasoning
@@ -201,21 +203,21 @@ Backup: config.yaml.bak-20260908-listsync. Applied via text-preserving transform
   the reload ("proxy uses ${PORT} but cmd does not"). Always grep for }} and
   verify "Configuration Reloaded" (not "Unable to reload") in journalctl after edits.
 
-## 17. Speculative decode A/B/C — Mistral-class-prod (2026-09-09): CLOSED, negative
+## 17. Speculative decode A/B/C — 123B-dense-ft (2026-09-09): CLOSED, negative
 
 Via llama-server (only spec-capable path), validated tensor config, warm t/s:
 - A baseline: 16.83 t/s
-- B draft-simple (Mistral-7B-v0.3-abliterated Q4_K_M, uncensored): 17.03 (+1.2%,
+- B draft-simple (Mistral-7B-v0.3-unaligned Q4_K_M, uncensored): 17.03 (+1.2%,
   within noise; not worth 4GB VRAM + drafter overhead)
 - C ngram-cache: 15.57 (-7.5%; acceptance 0.17-0.25, mean accepted len 1.7-3.0)
 Conclusion: spec decode does not pay for creative RP on this target. Do not
 retry with other drafts unless acceptance >0.5 is achievable (EAGLE3-class
-target-trained drafts do not exist for Mistral-Large). Raw: mi50:/root/spec-ab/.
+target-trained drafts do not exist for ML-123B-base). Raw: mi50:/root/spec-ab/.
 Remaining lever: AR latency surgery (tp-allreduce.cu, ~25% of decode).
 
 ## 18. Subagent provider status (2026-09-09)
 Worse than 09-08: both dispatches died to hard API timeouts (180s no-response,
-3 retries) + iteration cap at 3 API calls. LiteLLM local-delegation route
+3 retries) + iteration cap at 3 API calls. LiteLLM qwen3.8-flash-next route
 unusable for delegation right now. Config-sync + AR analysis were completed
 in-parent instead (sections 16 and pending).
 
@@ -241,7 +243,7 @@ Root cause of missed win: auto-twoshot selection (5f65f9fa3) lists nranks in
 | quality gate (greedy) | PASS | coherent output, 17.5 t/s |
 
 DEPLOYED: GGML_TP_AR_TWOSHOT=1 added to /llama-swap/start.sh env (service
-restarted, live-verified via proxy). Cumulative Mistral-class-prod decode: 7.6 -> 17.4 t/s.
+restarted, live-verified via proxy). Cumulative 123B-dense-ft decode: 7.6 -> 17.4 t/s.
 Remaining AR headroom: write phase still paces (asymmetric peer paths);
 next lever would be per-rank-pair tuning or barrier overlap - diminishing returns.
 
@@ -254,7 +256,7 @@ A/B on L3.3-70B-community-70B Q4_K_M (dense, 3-GPU tensor, twoshot on):
 barely move it; decode reads via the repack buffer are the real payoff.
 (Fork author's +50-133% pp claims are MoE/full-row shapes - not our regime.)
 Implication: Q4_0 repack traits entry (subagent authoring, perf/q4_0-repack-gfx906,
-env GGML_CUDA_REPACK_Q4_0) is worth ~+5-9% decode on Mistral-class-prod if it lands in
+env GGML_CUDA_REPACK_Q4_0) is worth ~+5-9% decode on 123B-dense-ft if it lands in
 the same class => potential 17.4 -> ~18.5-19 t/s.
 
 ## 21. Q4_0 repack LANDED (2026-09-09): +16.6% decode, production-deployed
@@ -268,7 +270,7 @@ Design (in-parent after 2 subagent attempts died to provider timeouts):
   meta buft-selection), so off = exactly stock behavior
 - numerical class: reduction-order + f16 sum rounding, same as K-quant repack
 
-A/B (Mistral-class-prod, tensor, twoshot on, r3):
+A/B (123B-dense-ft, tensor, twoshot on, r3):
 | config | pp512 | pp2048 | tg32 | tg128 |
 |---|---:|---:|---:|---:|
 | repack OFF | 90.13 | 89.77 | 17.13 | 17.12 |
@@ -279,10 +281,10 @@ Quality gate: PASS — greedy tides paragraph coherent, primes 2,3,5,7,11,13,17,
 exact; inline gen 20.3 t/s. Live proxy verify PASS.
 
 DEPLOYED: start.sh += GGML_CUDA_REPACK_Q4_0=1; ${llama-server} macro now points
-at /root/mx-production-123b/build/bin (perf branch build; old tree untouched; backups:
+at /root/mx-123b-dense-ft/build/bin (perf branch build; old tree untouched; backups:
 config.yaml.bak-20260909-repack, start.sh.bak-20260909-repack).
 
-CUMULATIVE Mistral-class-prod decode on 3x MI50: 7.62 (layer, deployed Sept 7 AM)
+CUMULATIVE 123B-dense-ft decode on 3x MI50: 7.62 (layer, deployed Sept 7 AM)
 -> 16.7 (tensor, f16 KV) -> 17.42 (twoshot AR) -> 19.96 (Q4_0 repack)
 = +162% total vs the original production config.
 
@@ -291,7 +293,7 @@ CUMULATIVE Mistral-class-prod decode on 3x MI50: 7.62 (layer, deployed Sept 7 AM
 Regression suite (5 models, prod binary, twoshot on, gates greedy):
 | model | type | ranks | tg128 | gate |
 |---|---|---|---:|---|
-| production-128B-128B | Q4_0 (patch) | 3 | 17.11 -> 19.66 (+14.9%) | PASS primes |
+| 123B-dense-ft | Q4_0 (patch) | 3 | 17.11 -> 19.66 (+14.9%) | PASS primes |
 | Qwen3.8-27B | Q4_0 (patch) | 2 | 43.59 -> 46.85 (+7.5%) | PASS |
 | Qwen3.8-27B | Q8_0 (stock) | 2 | 36.53 (nr: 35.50) | PASS |
 | community-MoE-35B | Q4_K_M (stock) | 2 | 96.81 (nr: 93.18) | PASS |
@@ -311,9 +313,9 @@ Analysis (in-parent; subagent died to provider timeouts - 3rd strike):
   NOT elided.
 - Merged to production @ 2094f4db5. Results: 2-rank broadcast path
   43.12 -> 44.81 (+3.9%, variance 10x tighter); 3-rank twoshot no-op (as
-  designed). Mistral-class-prod merged-build stack: 20.35 t/s. GGML_TP_AR_SKIP_XBAR=1
+  designed). 123B-dense-ft merged-build stack: 20.35 t/s. GGML_TP_AR_SKIP_XBAR=1
   deployed fleet-wide in start.sh. Live proxy verify PASS.
-Cumulative Mistral-class-prod: 7.62 -> 20.35 t/s (+167%). Remaining AR cost is the
+Cumulative 123B-dense-ft: 7.62 -> 20.35 t/s (+167%). Remaining AR cost is the
 two PCIe-flush RTs per twoshot call (structural) - next lever would be
 fusing the two per-layer ARs, unexplored.
 
@@ -326,15 +328,15 @@ Code + profile findings (rocprof decode, community-70B 3rk / community-MoE-35B 2
   mat-vec is Q8_0/MXFP4-only AND measured-losing by the fork author even for
   Q8_0. MMQ tile tables are bypassed under repack. => K-quant kernels are
   already well-served; the real lever was elsewhere:
-- PROFILE BOMBSHELL: community-FT 2rk spent 39.6% of GPU time in k_twoshot_f32<2>
+- PROFILE BOMBSHELL: fine-tune-A 2rk spent 39.6% of GPU time in k_twoshot_f32<2>
   (98.9us/call) — our fleet-wide GGML_TP_AR_TWOSHOT=1 forced twoshot on 2-rank
   models where the fork's auto-select correctly keeps broadcast.
-- Measured (2rk): community-FT Q4_K_M 99.15 forced -> 100.53 auto (+1.4%),
+- Measured (2rk): fine-tune-A Q4_K_M 99.15 forced -> 100.53 auto (+1.4%),
   Qwen27B-Q4_0 46.07 -> 47.31 (+2.7%). 3rk unchanged (twoshot both ways).
 FIX: one-line auto-select correction (nranks==3 added; perf/tp-ar3-autotwoshot
 @ b6fa30224). GGML_TP_AR_TWOSHOT removed from prod start.sh (auto now does
-the right thing per rank count). Verified: Mistral-class-prod 3rk auto 20.29 t/s (==
-forced), community-FT 2rk auto 100.08, gates pass, live proxy OK.
+the right thing per rank count). Verified: 123B-dense-ft 3rk auto 20.29 t/s (==
+forced), fine-tune-A 2rk auto 100.08, gates pass, live proxy OK.
 Per-model AR policy now: 3rk=twoshot(auto), 2rk=broadcast+xbar(auto+flag).
 community-70B dense Q4_K 3rk baseline for the record: 21.06 t/s (profiled run).
 
@@ -345,7 +347,7 @@ Method: llama-perplexity, same binary (prod build), same corpus (Dickens
 
 | model | leg | PPL | verdict |
 |---|---|---|---|
-| Mistral-class-prod-123B Q4_0 3rk | A stock | 1.0573 ± 0.0035 | baseline |
+| 123B-dense-ft Q4_0 3rk | A stock | 1.0573 ± 0.0035 | baseline |
 | | B +Q4_0-repack | 1.0564 ± 0.0035 | delta 0.0009 (4x inside SE) PASS |
 | | C B+broadcast-AR | 1.0564 ± 0.0035 | identical to B: AR paths equal PASS |
 | Qwen3.8-27B Q4_0 2rk | D stock | 4.9039 ± 0.0745 | baseline |
@@ -365,7 +367,7 @@ Conclusions:
 ## 26. MTP speculative decode — tested, NOT deployable (2026-09-14)
 
 The fork ships a modern spec zoo (draft-mtp/eagle3/dflash/dspark, ngram-*).
-Tested community-FT-1.5-35B + its MTPv2 head (mtp-community-FT...gguf), 2rk, prod config:
+Tested fine-tune-A-1.5-35B + its MTPv2 head (mtp-fine-tune-A...gguf), 2rk, prod config:
 - Acceptance profile good: mean len 2.2-3.8, pos0 rate 0.94.
 - BUT throughput 23-24 t/s vs 82-94 t/s control = 4x REGRESSION. Server log:
   "backend offload failed for seq_id; using CPU sampler" x4 — draft sampler
@@ -384,7 +386,7 @@ passes. Highlights: custom AR default-on, twoshot allgather-region fix
 (MEASURED on our rig: 76.9 -> 69.2 us/call, -10%), Q5_1 repack entry,
 DeepSeek-V4.1 arch, DSpark/MTP spec work, -tps mirrored weights.
 
-REGRESSION SCARE, RESOLVED: first post-merge suite read Mistral-class-prod 19.56 (was
+REGRESSION SCARE, RESOLVED: first post-merge suite read 123B-dense-ft 19.56 (was
 20.29) and Qwen 44.37 (was 47.31). Interleaved same-day A/B against a fresh
 build of the PRE-MERGE commit: pre 19.37/19.56 + 44.38/44.27 vs merged
 19.53/19.32 + 44.37/44.47 => IDENTICAL. The Sep-10 reference numbers were
@@ -393,14 +395,14 @@ GPU time LOWER (11.23 vs 11.56s), AR improved, repack gain intact
 (16.49 repack-off vs 19.38 on same day). PPL bit-identical. Gates pass.
 LESSON (now policy): never compare t/s across days; interleave a control.
 
-MTP RETEST on merged build (community-FT + MTPv2 head): still broken the same way —
+MTP RETEST on merged build (fine-tune-A + MTPv2 head): still broken the same way —
 23-25 t/s vs 82-94 control, CPU-sampler fallback x4 in log, greedy output
 still skips prime 23 (lossless violation). Upstream's spec fixes did not
 address it; root cause still open (draft backend offload under -sm tensor).
 MTP stays closed. Reference-build trick retained: /root/mx-premerge (b6fa30224)
 for future interleaved controls.
 
-## 28. MXFP4 Mistral-class-prod experiment — first leg complete (2026-09-18)
+## 28. MXFP4 123B-dense-ft experiment — first leg complete (2026-09-18)
 
 Setup: quantized dense-MXFP4 from bartowski Q8_0 source (no imatrix) using our patched
 quantizer (perf/mxfp4-quant @ f6d96e052: FTYPE 42, 2D weights -> MXFP4). 65.4GB out.
@@ -421,7 +423,7 @@ outputs (409MB partial poisoned the first auto-resume).
 ## 28b. MXFP4 imatrix leg (2026-09-18): imatrix is a NO-OP — zero recovery
 
 Ran the second leg with the official importance matrix
-(MarsupialAI/Mistral-class-prod-123B_iMat_GGUF/production-123b-imatrix.dat, 36MB, sha256
+(MarsupialAI/123B-dense-ft_iMat_GGUF/123B-dense-ft-imatrix.dat, 36MB, sha256
 8d94fc64… verified against repo LFS oid; quant log confirms: "loaded 616
 importance matrix entries … computed on 105 chunks"). Quantized with
 --allow-requantize --leave-output-tensor --imatrix on the same Q8_0 source
@@ -459,7 +461,7 @@ or bf16 (scatter+allgather). Unset/f32 = stock byte-identical. Halves peer bytes
 per hop (8 bf16 per 16B store). Accumulation stays F32, same r-loop order.
 Branch perf/ar-bf16-wire-gfx906 (7dbc60505).
 
-Interleaved bench (Mistral-class-prod 3rk, tg128, r=5, same-day):
+Interleaved bench (123B-dense-ft 3rk, tg128, r=5, same-day):
 | leg | config | tg128 |
 |---|---|---|
 | A | f32 control | 16.55 |
@@ -488,14 +490,14 @@ slice*1 instead of slice*4) -> PPL 13671. Fixed in 7dbc60505. Lesson: bench
 never validates output; the PPL gate is what makes a wire-format change safe.
 
 NOT deployed — production stays f32 until Brad opts in. To enable: set
-GGML_TP_AR_WIRE=bf16 in the llama-swap env for Mistral-class-prod.
+GGML_TP_AR_WIRE=bf16 in the llama-swap env for 123B-dense-ft.
 
 ### 29b. bf16-wire stacked on full production (repack ON) — 2026-09-18
 
 Interleaved 4-leg (r=3 each): f32 19.62/19.63 | bf16 20.23/19.90.
 Stacked gain +2.2% (vs +3.3% measured on the no-repack baseline) — matches
 the multiplicative model: faster mat-vec shrinks AR's share of the critical
-path. Deploy expectation: Mistral-class-prod ~20.1 t/s, PPL unchanged (+0.0015;
+path. Deploy expectation: 123B-dense-ft ~20.1 t/s, PPL unchanged (+0.0015;
 repack and AR-wire are independent, both individually PPL-validated).
 Note: the MXFP4-table "Q4_0+repack 19.4-19.6" vs this experiment's f32
 control 16.4-16.6 difference = the repack flag itself (+17.5%, measured
@@ -508,14 +510,14 @@ GGML_TP_AR_WIRE toggled. Interleaved f32/bf16/f32 same-day per model.
 
 | Model | f32 | bf16 | delta | PPL f32->bf16 | Gate |
 |---|---:|---:|---:|---|---|
-| production-128B-128B Q4_0 3rk | 18.82 | 19.47 | +3.5% | — | PASS |
+| 123B-dense-ft Q4_0 3rk | 18.82 | 19.47 | +3.5% | — | PASS |
 | Qwen3.8-27B Q4_0 2rk | 43.41 | 44.41 | +2.4% | 4.8277 -> 4.8378 (+0.010, inside SE) | PASS |
 | Qwen3.8-27B Q8_0 2rk | 34.72* | 35.00 | +0.8% | — | PASS |
 | community-MoE-35B Q4_K_M 2rk | 100.74 | 100.68 | ~0% | 1.9212 -> 1.9190 (-0.002) | PASS** |
 | community-MoE-35B Q8_0 2rk | 103.34 | 103.82 | +0.4% | — | PASS** |
 
 * first f32 Q8_0 leg contaminated (GPU not idle); clean repeat used.
-** community-FT is a thinking model: -n 100 burns out in the reasoning preamble
+** fine-tune-A is a thinking model: -n 100 burns out in the reasoning preamble
    (reasoning itself was correct). -n 512 required for the gate to reach the answer.
 
 Notes:
@@ -526,8 +528,8 @@ Notes:
 - Harness lessons: parse PPL with 'sed s/.*PPL = //' (regex-first-number grabs
   log timestamps); strip build banner before gate parsing; thinking models need
   -n 512 gates.
-- Deployment: flag currently on Mistral-class-prod only. production-128B 3rk is the best next
-  candidate (+3.5%, same topology as Mistral-class-prod). Config untouched per request.
+- Deployment: flag currently on 123B-dense-ft only. 123B-dense-ft 3rk is the best next
+  candidate (+3.5%, same topology as 123B-dense-ft). Config untouched per request.
 
 ## 31. Upstream sync 2026-09-19 (11 commits) merged + validated
 
@@ -543,7 +545,7 @@ FEATURES.md review (new since 62d4be47d):
   default; +9-11% decode. We run Gemma 4 models.
 - Verify-batch twoshot crossover: nranks>=4 crosses at 8192 elements
   (GGML_TP_AR_TWOSHOT_MIN_NE tunable). AUDITED: only nranks>=4 semantics
-  change; our 3-rank Mistral-class-prod + 2-rank Qwen/community-FT gates unchanged.
+  change; our 3-rank 123B-dense-ft + 2-rank Qwen/fine-tune-A gates unchanged.
 - Token-graph stage-seam capture (multi-stage pipelines), lane graph-cache off
   under token graph, fused 384-expert MoE router, DSV4 hc-gate fusion,
   full-device report at load.
@@ -551,14 +553,14 @@ FEATURES.md review (new since 62d4be47d):
 Validation (merged build, full prod stack, vs same-day Sep-18 baselines):
 | Model | merged f32 | baseline | delta |
 |---|---:|---:|---:|
-| production-128B-128B Q4_0 3rk | 18.83 | 18.82 | +0.05% |
+| 123B-dense-ft Q4_0 3rk | 18.83 | 18.82 | +0.05% |
 | Qwen3.8-27B Q4_0 2rk | 44.43 | 43.41 | +2.35% |
 | Qwen3.8-27B Q8_0 2rk | 35.03 | 34.72 | +0.89% |
 | community-MoE-35B Q4_K_M 2rk | 101.14 | 100.74 | +0.40% |
 | community-MoE-35B Q8_0 2rk | 104.77 | 103.34 | +1.38% |
-PPL: Qwen 4.8277 (bit-identical to baseline), community-FT 1.9212 (bit-identical).
+PPL: Qwen 4.8277 (bit-identical to baseline), fine-tune-A 1.9212 (bit-identical).
 Gate: 5/5 PASS.
-bf16-wire spot-check post-merge: production-128B 19.48 (baseline 19.47). Qwen bf16
+bf16-wire spot-check post-merge: 123B-dense-ft 19.48 (baseline 19.47). Qwen bf16
 interleaved A/B: 44.54/44.53 vs f32 43.05/43.49 — bf16 wins both pairs with
 10x tighter variance. bf16 path intact and healthy post-merge.
 
@@ -611,19 +613,19 @@ re-baselined on ALL 3 CARDS, full prod stack (repack+xbar+custom AR+FA), r=3.
 
 | Model | pp2048 | tg128 | prior tg128 | note |
 |---|---:|---:|---:|---|
-| Mistral-class-prod-123B Q4_0 (3rk) | 176.4 | 21.39 | 19.63 | +8.9% (clean link effect, already 3rk) |
-| production-128B-128B Q4_0 (3rk) | 173.1 | 20.49 | 18.82 | +8.9% (clean link effect) |
+| 123B-dense-ft Q4_0 (3rk) | 176.4 | 21.39 | 19.63 | +8.9% (clean link effect, already 3rk) |
+| 123B-dense-ft Q4_0 (3rk) | 173.1 | 20.49 | 18.82 | +8.9% (clean link effect) |
 | Qwen3.8-27B Q4_0 (3rk) | 567.0 | 54.83 | 43.41 (2rk) | conflates link + rank change |
 | Qwen3.8-27B Q8_0 (3rk) | 657.5 | 45.53 | 34.72 (2rk) | conflates link + rank change |
 | community-MoE-35B Q4_K_M (3rk) | 1543.8 | 103.92 | 100.74 (2rk) | +3.2% |
 | community-MoE-35B Q8_0 (3rk) | 1900.7 | 109.14 | 103.34 (2rk) | +5.6% |
 
-PPL (improved or flat): Mistral-class-prod 1.0564, Qwen3.8-27B 4.8235, community-FT 1.9021.
+PPL (improved or flat): 123B-dense-ft 1.0564, Qwen3.8-27B 4.8235, fine-tune-A 1.9021.
 Gates: 3/3 PASS.
 
 ### bf16-wire is now a LOSS — the mechanism reversed
 
-| Mistral-class-prod tg128 | pre-PLX | post-PLX |
+| 123B-dense-ft tg128 | pre-PLX | post-PLX |
 |---|---:|---:|
 | f32 | 19.63 | 20.86 |
 | bf16 (deployed) | 20.07 (+2.2%) | 20.62 (-1.2%) |
@@ -636,7 +638,7 @@ The PLX card removed the bottleneck, so the byte savings no longer cover the
 gfx906 bf16 conversion cost. This is the same effect that made bf16s (scatter
 only) a loss before — conversion cost is fixed, wire savings are conditional.
 
-ACTION: remove GGML_TP_AR_WIRE=bf16 from the Mistral-class-prod llama-swap profile.
+ACTION: remove GGML_TP_AR_WIRE=bf16 from the 123B-dense-ft llama-swap profile.
 f32 is the correct setting on the upgraded links.
 
 ### Link-width observation (unresolved)
@@ -657,7 +659,7 @@ the §6 anchors (176.4/21.39 post-PLX) live in BENCH.md §34 with the build-rccl
 Perf pin stays (harmless, already host-persistent).
 
 ### 1. Gate-threshold retune: KEEP 131072 — closed
-Sweep on build-rccl (hybrid / no-gate / RCCL-only, Mistral-class-prod 3rk, pp8..pp2048 + tg32/64):
+Sweep on build-rccl (hybrid / no-gate / RCCL-only, 123B-dense-ft 3rk, pp8..pp2048 + tg32/64):
 - pp8 (ne=98K, routed custom AR): 49.92 / 49.90 / 47.94 — gate correct, custom AR +4% over RCCL
 - pp16 (ne=197K, routed RCCL): 66.12 / 66.90 / 66.21 — ONLY misrouted size; custom AR +1.2%
 - pp32+: hybrid wins (86.89 vs 85.95 at pp32; 143.35 vs 136.89 at pp256)
@@ -670,7 +672,7 @@ per-rank-count constants); NO_GATE=1 is the only runtime knob.
 ## 31. W4A4 dot8 gauntlet: perf passes, correctness FAILS — DO NOT ADOPT (2026-09-22)
 
 Full program (commits a4643ebc8 -> cd96ad6475 -> f5325c1e6 -> 1ec20cd54 on perf/w4a4-dot8-gfx906)
-wired behind GGML_CUDA_W4A4_DOT8, gauntleted on Mistral-class-prod 3rk, interleaved, flock-serialized:
+wired behind GGML_CUDA_W4A4_DOT8, gauntleted on 123B-dense-ft 3rk, interleaved, flock-serialized:
 
 | Leg | Gate | pp2048 | tg128 | PPL |
 |---|---|---|---|---|
@@ -705,7 +707,7 @@ Root cause was THREE interacting bugs (fix commit 88bbc3572, +55/-25, 3 files):
 Plus the dp8a operand-convention correction (MISMATCH hardware probe: hw pairing differs
 from doc assumption; probe-verified before the fix).
 
-Gauntlet v2 (build 88bbc3572, Mistral-class-prod 3rk, flock+perflevel-high+bench-logged, r=5):
+Gauntlet v2 (build 88bbc3572, 123B-dense-ft 3rk, flock+perflevel-high+bench-logged, r=5):
 | Leg | pp2048 | tg128 |
 |---|---|---|
 | gate-off | 163.88 | 20.62 ± 0.04 |
@@ -716,7 +718,7 @@ Harness: OVERALL OK, 0 mismatches all shapes (4100x3 was 6472).
 
 DECISION RULE: PASS all three gates -> ADOPT-CANDIDATE.
 Deploy path (not done): merge perf/w4a4-dot8-gfx906 into the production build
-(build-rccl) + set GGML_CUDA_W4A4_DOT8=1 (global or per-Mistral-class-prod entry). PP cost
+(build-rccl) + set GGML_CUDA_W4A4_DOT8=1 (global or per-123B-dense-ft entry). PP cost
 of uncached u4 quant: not visible (pp2048 within noise). GEMM (mmq_gemm_repacked)
 extension = future work, decode win banked first.
 
@@ -727,7 +729,7 @@ Milestone 4 (commit ad123ecdc): wired u4 path into MoE narrow-batch dispatch
 fused epilogue (Q4_0 absent from both fusion admission sets), so unfused wiring = stock routing.
 Caught a unit bug pre-deploy: MoE column offsets ids_src1[a]*xs must be in 20B u4 units.
 
-community-MoE-35B-A3B community-imatrix Q4_0 gauntlet (2rk, interleaved off/on/off, r=5):
+community-MoE-35B-A3B cfta-Q4_0 gauntlet (2rk, interleaved off/on/off, r=5):
 | arm | pp2048 | tg128 |
 |---|---:|---:|
 | off-1 | 1835.97 | 110.17 |
@@ -743,7 +745,7 @@ adopt-candidate; MoE env flag should stay OFF in any deploy.
 
 ## 34. W4A4 GEMM gauntlet: +32% pp2048, ADOPT-CANDIDATE (2026-09-23, post-reboot rerun)
 
-G3 fix verified committed (05bae03af: wiring + u4 quantizer stride fix) before the host restart; only the gauntlet was missing. Rerun complete (build-w4a4, Mistral-class-prod 3rk, flock, perflevel high survived reboot):
+G3 fix verified committed (05bae03af: wiring + u4 quantizer stride fix) before the host restart; only the gauntlet was missing. Rerun complete (build-w4a4, 123B-dense-ft 3rk, flock, perflevel high survived reboot):
 
 | Leg | pp2048 | PPL |
 |---|---|---|
@@ -762,14 +764,14 @@ Full program: W4A4 = dense decode +2.8-3% tg + prefill +32% pp (both PPL-gated),
 
 Envelope: 175W/card (upp, persists), ALL models 3-rank -sm tensor (topology standardized),
 binary build-w4a4 (full stack). Prior §30-34 numbers INVALID (power + topology changed).
-Matrices: Mistral-class-prod@64k, production-128B@32k, Qwen-Q4_0/Q8_0+community-FT@131k.
+Matrices: 123B-dense-ft@64k, 123B-dense-ft@32k, Qwen-Q4_0/Q8_0+fine-tune-A@131k.
 
-### Mistral-class-prod 123B (3rk, 175W) — gate off / on
+### 123B-dense-ft 123B (3rk, 175W) — gate off / on
 pp2048: 157.70 / 207.72 (+31.8%) | pp8192: 125.98 / 186.14 (+47.7%) | pp16384: 94.67 / 163.75 (+72.9%!)
 tg@8k: 20.47 / 21.17 (+3.4%) | PPL@8k: 1.0723 / 1.1504 (d=+0.078, OVER the +0.05 gate at depth!)
 greedy@64k-depth: primes exact 2-29.
 
-### production-128B 128B (3rk, ctx 32768)
+### 123B-dense-ft 128B (3rk, ctx 32768)
 pp2048: 154.87 / 199.62 (+28.9%) | pp8192: 142.67 / 179.69 (+25.9%) | tg@8k: 19.69 / 20.22 (+2.7%)
 PPL@8k: 1.5436 / 1.7339 (d=+0.190 — OVER the +0.05 gate!)
 
@@ -779,18 +781,18 @@ tg@131k-depth: 52.18 / 52.53 (+0.7% — flat) | PPL@8k: 5.0055 / 5.7254 (d=+0.72
 Q8_0 control: pp2048 594.27, pp16384 540.39, tg@131k 44.26, PPL@8k 4.3910
 NOTE: Q8_0 is FASTER at pp than Q4_0+W4A4 (594 vs 630 close, but 571 vs 606 at 16k) — dequant tax analysis revisited.
 
-### community-FT 35B MoE (3rk, ctx 131072)
+### fine-tune-A 35B MoE (3rk, ctx 131072)
 pp2048: 1808.46 / 1929.73 (+6.7%) | pp8192: 1736.56 / 1848.04 (+6.4%) | tg@131k: 103.99 / 98.27 (-5.5%, regression persists)
 PPL@8k: 1.9113 / 2.2150 (d=+0.30 — OVER gate)
 greedy@131k: primes 2..23 listed (29 truncated by -n 100 budget on thinking model)
 
 ### KEY FINDINGS
-1. W4A4 pp win GROWS with depth on Mistral-class-prod: +32%/+48%/+73% at 2k/8k/16k. The 642-instr
+1. W4A4 pp win GROWS with depth on 123B-dense-ft: +32%/+48%/+73% at 2k/8k/16k. The 642-instr
    GEMM loop's dequant tax dominates harder as KV grows.
 2. BUT: PPL-at-depth delta BLOWS the +0.05 gate on all models (Mon +0.078@8k, Beh +0.190,
    Qwen +0.72). c=2048 audits (d=0.0000/+0.0471) were measured at shallow context; at
    8k+ context the activation-4bit cost is REAL and grows with depth.
-3. community-FT@3rk: decode regression persists (-5.5%), pp gains +6.4-6.7% — still net reject
+3. fine-tune-A@3rk: decode regression persists (-5.5%), pp gains +6.4-6.7% — still net reject
    for tg, but pp win is real for MoE prefill.
 4. Qwen Q8_0 control: pp2048 594 vs Q4_0+W4A4 630 — Q4_0+full-stack now BEATS Q8_0 prefill
    on this rig (was: Q8 won prefill per findings §3).
@@ -799,7 +801,7 @@ greedy@131k: primes 2..23 listed (29 truncated by -n 100 budget on thinking mode
 ## 36. C1/B8 milestone M3: per-8 u4p decode — REJECT on perf; depth-PPL lens corrected (2026-09-24)
 
 Commit 59eefc51f wired GGML_CUDA_W4A4_DOT8=2 (per-8 u4p) into dense decode dispatch.
-Gauntlet (Mistral-class-prod 3rk, 175W, interleave gate 0/1/2, r=3):
+Gauntlet (123B-dense-ft 3rk, 175W, interleave gate 0/1/2, r=3):
 
 | Leg | gate-0 stock | gate-1 per-32 | gate-2 per-8 |
 |---|---:|---:|---:|
@@ -831,21 +833,21 @@ Post-PSU completion run (2 crashes interrupted earlier attempts):
 
 | Model / leg | gate-0 stock | gate-1 per-32 | gate-2 per-8 GEMM |
 |---|---:|---:|---:|
-| Mistral-class-prod PPL@8k | 1.0751 | 1.1572 (+0.082) | 1.0943 (+0.019) - 75% recovery |
+| 123B-dense-ft PPL@8k | 1.0751 | 1.1572 (+0.082) | 1.0943 (+0.019) - 75% recovery |
 | Qwen PPL@8k | 4.9847 | 5.7148 (+0.730) | 5.1380 (+0.153) - 79% recovery |
-| community-FT PPL@8k | 1.9525 | 2.2612 (+0.309) | 2.0157 (+0.063) - 80% recovery |
-| Mistral-class-prod pp2048 | 154.79 | 205.96 (+33%) | 98.11 (-37%!!) |
-| Mistral-class-prod pp8192 | 144.16 | 185.19 (+29%) | 93.09 (-35%) |
+| fine-tune-A PPL@8k | 1.9525 | 2.2612 (+0.309) | 2.0157 (+0.063) - 80% recovery |
+| 123B-dense-ft pp2048 | 154.79 | 205.96 (+33%) | 98.11 (-37%!!) |
+| 123B-dense-ft pp8192 | 144.16 | 185.19 (+29%) | 93.09 (-35%) |
 | Qwen pp2048 | 530.07 | 629.54 (+19%) | 389.36 (-27%) |
 | Qwen tg@8k | 52.59 | 52.59 | 52.42 (flat, decode=per-32 as designed) |
-| Mistral-class-prod tg@8k | 20.47 | 20.48 | 20.85 (identical class) |
-| Mistral-class-prod greedy@64k gate2 | - | - | primes EXACT 2..29 + tides |
+| 123B-dense-ft tg@8k | 20.47 | 20.48 | 20.85 (identical class) |
+| 123B-dense-ft greedy@64k gate2 | - | - | primes EXACT 2..29 + tides |
 
 KEY: 1) QUALITY THESIS CONFIRMED - per-8 recovers 75-80% of depth-PPL on ALL models.
 2) PERF: per-8 GEMM as implemented REGRESSES prefill hard (-27..-37% vs stock) -
 epilogue/LDS overhead costs more than dp8a saves on GEMM tile shapes.
 DEPLOY SHAPE: gate=1 for RP models at RP contexts; gate=2 = long-context-quality
-mode if Qwen/community-FT entries need it; stock for everything else; MoE decode stock.
+mode if Qwen/fine-tune-A entries need it; stock for everything else; MoE decode stock.
 
 ## 38. W4A4 step 2 (spill fix): hot-loop spills ELIMINATED, pp recovery partial (2026-09-25)
 
@@ -883,7 +885,7 @@ within step2 bounds).
 | greedy@64k | - | - | FAIL: degenerate - only newlines after "Assistant:", deterministic across retry | primes EXACT |
 
 ADOPTION BAR vs RESULT: pp within 10% of stock = PASS (-9.4%); PPL recovery
->= 60% of gate1 cost = FAIL (Mistral-class-prod 26%, Qwen 18%); greedy@64k exact = FAIL.
+>= 60% of gate1 cost = FAIL (123B-dense-ft 26%, Qwen 18%); greedy@64k exact = FAIL.
 
 VERDICT: REJECT. H-form is dominated: slower than stock AND worse quality than
 stock (PPL +0.061@8k), and it pays a PPL cost already at 2k (+0.043) where
@@ -904,7 +906,7 @@ cost of gate-1 has no cheaper fix on this branch.
 
 ## 39. MTP x W4A4 on Qwen3.6 Native-MTP: lossless FAIL, root cause IDENTIFIED (2026-09-25)
 
-Model: a 27B community uncensored MTP-preserved finetune, Q8_0 (29GB), 3rk.
+Model: Qwen3.6-27B-uncensored-altft-v2-Native-MTP-Preserved-Q8_0 (29GB), 3rk.
 This was the documented-good MTP head (+16% pre-W4A4-era). Result: REJECT.
 
 | Arm | tg128 median | acceptance | lossless |
@@ -924,13 +926,13 @@ infrastructure breaks it. W4A4xMTP stacking test needs Q4_0 native-MTP model.
 CLOSED: fork-bug-blocked (draft sampler offload under tensor). Revisit if
 upstream fixes offload path.
 
-## 40. W4A4 DEPLOYED to production: Mistral-class-prod + production-128B (2026-09-26)
+## 40. W4A4 DEPLOYED to production: 123B-dense-ft + 123B-dense-ft (2026-09-26)
 
 Deploy sequence:
 1. build-rccl rebuilt on perf/w4a4-dot8-gfx906 (includes upstream merge + full W4A4
    family + MTP guard). Verified: 231.6 pp2048 / 21.13 tg64 gate=1 pre-deploy.
-2. Per-entry env (llama-swap env: list format) added to production-123B-v2 and
-   production-128B-X-v3: GGML_CUDA_W4A4_DOT8=1 (REPACK inherited from
+2. Per-entry env (llama-swap env: list format) added to 123B-dense-ft-v2 and
+   TheDrummer-123B-dense-ft-v3: GGML_CUDA_W4A4_DOT8=1 (REPACK inherited from
    start.sh global env but also set per-entry for belt-and-suspenders).
 3. Config format lesson: llama-swap env field is a LIST of KEY=VALUE strings,
    not a map (map form: "cannot unmarshal !!map into []string" crash). Inline
@@ -939,7 +941,7 @@ Deploy sequence:
 4. Live verified: server process /proc/PID/environ carries both vars; chat
    completion primes exact (2..29) + coherent tides at 82 tok.
 
-All other entries (Qwen Q4_0, Q8_0, community-FT, MoE) remain stock — flag off.
+All other entries (Qwen Q4_0, Q8_0, fine-tune-A, MoE) remain stock — flag off.
 Rollback: config backup bak-w4a4deploy-20260926; binary revert = rebuild from
 pre-merge commit on build-rccl.
 
@@ -948,12 +950,12 @@ pre-merge commit on build-rccl.
 Envelope: identical to §35 (175W/card, 3rk -sm tensor, same datasets/scripts; only change = merged binary,
 ggml lib 0.22 -> 0.25.3). Full raw logs: /root/rebase-merged-{big,small}.{txt,log}.
 
-### Mistral-class-prod 123B (ctx 65536)
+### 123B-dense-ft 123B (ctx 65536)
 pp2048: 170.45 / 232.80 (+36.6%) | pp8192: 155.45 / 206.00 (+32.5%) | pp16384: 139.18 / 178.97 (+28.6%)
 tg64@64k: 20.43 / 21.08 (+3.2%) | PPL@8k: 1.0722 / 1.1530 (d=+0.0808)
 greedy@64k: primes exact 2-29 + coherent tides sentence.
 
-### production-128B 128B (ctx 32768)
+### 123B-dense-ft 128B (ctx 32768)
 pp2048: 167.19 / 222.65 (+33.2%) | pp8192: 152.85 / 197.94 (+29.5%)
 tg64@32k: 19.61 / 20.18 (+2.9%) | PPL@8k: 1.5554 / 1.7329 (d=+0.1775)
 greedy@32k: primes exact 2-29.
@@ -964,7 +966,7 @@ Q4_0 @131k: pp2048 198.92 / 219.04 (+10.1%) | pp8192 208.96 / 225.14 (+7.7%) | p
 tg64@131k: 34.75 / 34.70 (-0.1%, flat) | PPL@8k: 4.9912 / 5.7102 (d=+0.7190, over gate as before)
 Q8_0 control: pp2048 724.20, pp16384 645.28 | tg64@131k 30.70-31.99 | PPL@8k 4.3902
 
-### community-FT 35B MoE (ctx 131072, community imatrix Q4_0)
+### fine-tune-A 35B MoE (ctx 131072, cfta imatrix Q4_0)
 shallow: pp2048 1972.99 / 2139.33 (+8.4%) | pp8192 1887.32 / 2038.09 (+8.0%) | tg128 104.61 / 98.11 (-6.2%)
 @131k: pp2048 540.99 / 552.28 (+2.1%) | pp8192 551.79 / 564.29 (+2.3%) | tg64: 89.84-91.22 off / 85.37-86.18 on (-5.8%)
 PPL@8k: 1.9070 / 2.2064 (d=+0.2994, over gate as before)
@@ -974,13 +976,13 @@ greedy@131k budget-cut mid-think but primes 2-29 visible in trace.
 1. Everything faster: pp +7-47% vs §35 across the board (upstream graph/fusion/allocator wins compound with W4A4).
 2. W4A4 pp gain GREW: +36.6% (Mon) / +33.2% (Beh) at pp2048 vs §35 +31.8/+28.9. The dequant-tax analysis holds.
 3. Quality UNCHANGED: PPL deltas match §35 within noise (Mon +0.081 vs +0.078, Beh +0.178 vs +0.190, Qwen +0.719 vs +0.72, Orn +0.299 vs +0.30); all greedy seals exact.
-4. community-FT decode regression persists (-6.2% tg shallow with W4A4 on) - MoE W4A4 stays REJECT; gate stays OFF for MoE entries.
+4. fine-tune-A decode regression persists (-6.2% tg shallow with W4A4 on) - MoE W4A4 stays REJECT; gate stays OFF for MoE entries.
 5. Qwen shallow pp16384: Q4_0+W4A4 (687) now BEATS Q8_0 (645) - inversion vs §35 era; at 16k@131k depth W4A4 (231) also beats Q8_0 (226).
 6. Verdict: upstream merge is a strict win. Adopt e4f26e4cb as the new production floor.
 
-## 42. qwen4exp MoE community finetune (unnamed): prod-stack A/B + W4A4 check (2026-09-29)
+## 42. modrvn-Qwen3.8-Flash-Next (qwen4exp MoE): prod-stack A/B + W4A4 check (2026-09-29)
 
-Model: unnamed community abliteration of the qwen4exp base, Q4_0, 8 shards (94G).
+Model: obsx modrvn-Qwen3.8-Flash-Next-unaligned-Uncensored, Q4_0, 8 shards (94G).
 Architecture qwen4exp: 48 layers, 512 experts @ 10 active, PLE n-gram embedding table
 (per_layer_token_embd.weight, 27465 MiB) host-resident mmap, demand-paged (lazy read, no VRAM).
 Rig: 3x MI50, -sm tensor, -c 32768, 175W. Server bench via /completion, greedy temp=0.
@@ -996,14 +998,14 @@ decision-grade number.
 
 ### FINDINGS
 1. Custom AR = +10% decode (52.1 -> 57.3 avg); prefill unchanged (twoshot targets decode-sized tensors, as in section 35-era data).
-2. MoE W4A4 REJECT reproduced on qwen4exp: decode -5.4% vs B (54.0 vs 57.3). Matches community-FT verdict (-5.3%, SUMW recompute per block, no amortization). Gate stays OFF for all MoE entries.
+2. MoE W4A4 REJECT reproduced on qwen4exp: decode -5.4% vs B (54.0 vs 57.3). Matches fine-tune-A verdict (-5.3%, SUMW recompute per block, no amortization). Gate stays OFF for all MoE entries.
 3. NEW: W4A4 PREFILL is a WIN on MoE: +6.8% vs B (975 vs 913 avg pass2; pass1 also up: 817 vs 766). Multi-token batches amortize the per-8 epilogue where single-token decode cannot. A batch-size-gated W4A4 dispatch (W4A4 when ne>1, stock decode path when ne==1) is the candidate if a MoE prefill mode is ever wanted. Not implemented; decode rules RP workloads.
 4. PLE demand-paged table costs ~nothing warm: warm prefill 913-975 t/s at 11k tokens on a 27.5G table that never enters VRAM or RSS (server RSS ~4.3G).
 5. BUG: fully-stock config (GGML_CUDA_REPACK_Q4_0=0) HANGS at warmup on qwen4exp under -sm tensor 3-GPU. Two deterministic repros (10+ min after buffer alloc, no warmup progress, 0% GPU). Repack is functionally REQUIRED for this arch, not just faster. Root cause not investigated.
 
-Prod stack confirmed running on the qwen4exp prod server (repack Meta buffers + custom AR twoshot F32 3-rank); W4A4 gate OFF.
+Prod stack confirmed running on the Flash-Next server (repack Meta buffers + custom AR twoshot F32 3-rank); W4A4 gate OFF.
 
-## 43. qwen4exp MoE finetune: prefault + ub4096, W4A4 gate-mode-3, MTP draft (2026-09-29)
+## 43. modrvn Flash-Next: prefault + ub4096, W4A4 gate-mode-3, MTP draft (2026-09-29)
 
 Server-bench followups on the qwen4exp MoE (same rig/flags as section 42 unless noted).
 
@@ -1035,17 +1037,17 @@ W4A4 prefill win shrinks on MoE-dominant workloads. Large-prompt diag (~7.1k tok
 > off 401.0 t/s (full prefill engagement confirmed). Mode 3 = correct default for dense entries that
 want W4A4 prefill without decode exposure; on MoE entries it is safe but low-value.
 
-### 43c. MTP draft (community MTP-draft GGUF, Q8_0 4.1G draft, llama-cli 3rk)
+### 43c. MTP draft (drluoto Qwen3.8-Flash-Next-MTP-GGUF, Q8_0 4.1G draft, llama-cli 3rk)
 | config | tg @ temp 0.1 | greedy tg |
 |---|---|---|
 | base | 47.3 / 49.3 t/s | 51.5 t/s |
 | MTP | 57.3 / 53.4 t/s | 64.1 t/s |
 | MTP + MTP_SAFE | - | 63.6 t/s |
 MTP = +14.7% avg tg (ABOVE the +10% bar, unlike Qwen3.6 Native-MTP +7.5%). SAFE guard costs ~0 here
-(vs -10.4% on community-FT). LOSSLESS: FAIL for both plain and MTP_SAFE - greedy thinking traces diverge
+(vs -10.4% on fine-tune-A). LOSSLESS: FAIL for both plain and MTP_SAFE - greedy thinking traces diverge
 from base (respond/answer word-level divergence, same set_sampler CPU-fallback signature as section
 39; NOT model-specific). Final response text converged by chance in one seal; treat as non-lossless.
-Deployed 2026-09-29 as llama-swap entry qwen4exp-MTP with GGML_TP_AR_MTP_SAFE=1 +
+Deployed 2026-09-29 as llama-swap entry modrvn-Flash-Next-MTP with GGML_TP_AR_MTP_SAFE=1 +
 LLAMA_PLE_PREFAULT=1 (accepting trace divergence, same regime as the other MTP entries).
 Methodology note: an initial 'LOSSLESS PASS' verdict from tail-compare was an artifact of differing
 timing footprints; seals must compare response text with timing lines stripped, and a full-trace
@@ -1064,14 +1066,14 @@ Seals (greedy, CUSTOM_AR=0, n=768, response-anchored compare, determinism contro
 | pair | verdict | guard state |
 |---|---|---|
 | DFlash2 base vs MTP | DIFFERS (near-tie wording) | 0 warnings: device sampling ENGAGED |
-| Finetune base vs MTP | DIFFERS (list formatting) | 0 warnings: device sampling ENGAGED |
-| Finetune perf @8k | base 36.5 vs MTP 59.1 t/s gen (+62%) | no regression |
+| modrvn Flash-Next base vs MTP | DIFFERS (list formatting) | 0 warnings: device sampling ENGAGED |
+| modrvn perf @8k | base 36.5 vs MTP 59.1 t/s gen (+62%) | no regression |
 
-CLASSIFICATION: both pairs diverge with device sampling engaged AND custom AR off. 43c had the finetune
-diverging with CPU sampling too. So the losslessness problem for the finetune MTP and DFlash2 is the
+CLASSIFICATION: both pairs diverge with device sampling engaged AND custom AR off. 43c had modrvn
+diverging with CPU sampling too. So the losslessness problem for modrvn MTP and DFlash2 is the
 upstream #25618 batch-invariance class (parallel verify kernels not bitwise-identical to serial
 decode; near-tie flips), NOT the sampler guard. The investigation prediction (guard fix = DFlash2
-fix) is REFUTED. Qwen3.6/community-FT remain the custom-AR reordering class (43c/44: AR=0 restores identity).
+fix) is REFUTED. Qwen3.6/fine-tune-A remain the custom-AR reordering class (43c/44: AR=0 restores identity).
 
 Verdict on T1: correct and worth keeping - scopes the guard exactly where backend argmax is safe
 and removes the per-draft-token full-vocab logits D2H for mirrored/single-lane drafts - but it is
@@ -1090,10 +1092,10 @@ Root cause: interaction of the mmap loader with meta-buffer set_tensor 2D copies
 geometry (small odd-sized lane copies, e.g. row=126/108 at pitch 360 for the 3-lane axis-0 ffn
 split; measured 0.4-5.8 GB/s per-copy from cold mmap vs 5.3-8.9 GB/s aligned/pinned - bench files
 memcpy2d_bench*.log). NOT a deadlock, NOT repack-dependency (repack merely takes a different
-staging path), NOT qwen4exp-specific quant handling. Mistral-class-prod Q4_K_M stock tolerance under mmap
+staging path), NOT qwen4exp-specific quant handling. 123B-dense-ft Q4_K_M stock tolerance under mmap
 remains unexplained (probable: its tensor shapes avoid the tiny-copy regime) - open, low priority
 since production uses -lm dio everywhere.
-Actions: -lm dio added to the qwen4exp-MTP llama-swap entry (consistency with the rest of
+Actions: -lm dio added to the modrvn-Flash-Next-MTP llama-swap entry (consistency with the rest of
 the fleet). Optional real fix (not implemented): staging/bulk-copy for mmap sources in the meta
 set_tensor path.
 
@@ -1114,7 +1116,7 @@ cudaMemcpy2DAsync + cudaStreamSynchronize PER CALL):
    (310 MB/s disk for ~12 MB/s useful)
 3. per-call stream sync serializes map/fault/disk/DMA across all 3 lanes on one thread
 
-Q4_K_M paradox resolved: production-123B-v2 is dense llama-arch (no *_exps tensors, GGUF-verified)
+Q4_K_M paradox resolved: 123B-dense-ft-v2 is dense llama-arch (no *_exps tensors, GGUF-verified)
 and Q4_K 256-block cannot take the tiny-row path anyway (AXIS_0 granularity assert,
 ggml-backend-meta.cpp:1234, for ne0=640). Exposure surface: block-32 quants (Q4_0/Q5_0/Q8_0/IQ4_NL)
 on ffn_down_exps AXIS_0; the AXIS_1 strided path (gate/up_exps) hits ANY quant on 3D per-expert
@@ -1137,7 +1139,7 @@ search weighted by imatrix (window around ref amax/6 code), vs MXFP4's one E8M0 
 ### Build + seal
 quantize_row_nvfp4_impl in ggml-quants.c; quantize_nvfp4 branches on quant_weights; NVFP4 ftype
 wired in llama-quantize (dense 2D ne0%64 branch). CPU seal: no-imatrix bit-identical to ref;
-synthetic weighted-error ratios 0.825-0.957; REAL community-FT expert data w_err 0.629 (37% error cut,
+synthetic weighted-error ratios 0.825-0.957; REAL fine-tune-A expert data w_err 0.629 (37% error cut,
 vs MXFP4's 5.7% - the finer scale grid actually bites on real weights). Commits ff31bc858 + 1f6be1d1a.
 
 ### Numbers (community-MoE-35B, same harness as M3, Q4 control same-run)
@@ -1227,7 +1229,7 @@ non-2048 ubatches with W4A4.
 | W4A4 off | 7.7476 +- 0.0532 | - |
 | W4A4 gate=1 | 7.9541 +- 0.0542 | +0.2065 (+2.66%) |
 
-Context for the dense-W4A4 quality picture: Mistral-class-prod-123B +0.082@8k (+7.7% rel), this 9B dense
+Context for the dense-W4A4 quality picture: 123B-dense-ft +0.082@8k (+7.7% rel), this 9B dense
 +0.2065@8k (+2.66% rel) - relative cost smaller on the smaller model, absolute cost larger.
 Reproducibility note: an earlier buggy harness run (both legs accidentally W4A4-on due to a
 hardcoded env) produced 7.9541 for the "off" leg - which exactly matches today's true ON value;
@@ -1719,7 +1721,7 @@ DISPOSITION: do not ship skipE/skipL on the 27B on the strength of §54; re-deri
 list via per-layer KLD attribution on this f16 base. Raw: /root/kld27b/.
 
 
-## 59. Adopt-validation: stock+ksplit A/B (27B + community-FT MoE) + first MTP x W4A4 interaction measurement (2026-10-13, build-merge 0338132f7 b11507, /root/ppmax/adopt/)
+## 59. Adopt-validation: stock+ksplit A/B (27B + fine-tune-A MoE) + first MTP x W4A4 interaction measurement (2026-10-13, build-merge 0338132f7 b11507, /root/ppmax/adopt/)
 
 PART A - ksplit adoption gate on the 27B (Qwen3.8-27B-Q4_0, ROCm0, -t 128, r=5): stock vs
 GGML_RP_KSPLIT=1: pp16 +10.6% (81.19->89.78), pp32 +7.2%, pp64 +1.2%, pp512/pp2048/tg128 parity
@@ -1791,9 +1793,9 @@ weight *values* (SmoothQuant-style rescale, see /root/ppmax/smoothquant-feasibil
 activation side, not the Q4_0 scale rule. Raw: /root/bench-results/q40ls/; code: branch
 exp/q40-ls-scale (env-gated, inert by default).
 
-## 61. llama-bench -dev delimiter fix (comma = device list, slash = cross-product) + first proper Mistral-class-prod-123B bench (2026-10-13, branch fix/llama-bench-dev-comma 177481e37, /root/ab-gates/production-123b-bench-ab-*.log)
+## 61. llama-bench -dev delimiter fix (comma = device list, slash = cross-product) + first proper 123B-dense-ft bench (2026-10-13, branch fix/llama-bench-dev-comma 177481e37, /root/ab-gates/123B-dense-ft-bench-ab-*.log)
 
-Root cause of the "llama-bench cannot load the sharded Mistral-class-prod" mystery (§3 of
+Root cause of the "llama-bench cannot load the sharded 123B-dense-ft" mystery (§3 of
 /root/w4a4-gates-fleet-ab.md): llama-bench parsed `-dev` with **inverted delimiters** vs every
 other tool. common/arg.cpp `parse_device_list()` (llama-server, llama-perplexity) treats COMMA
 as the device list for one model instance; llama-bench split the value on COMMA into separate
@@ -1809,7 +1811,7 @@ Verified: `-dev ROCm0,ROCm1 -sm tensor` → one tensor-split instance; `-dev ROC
 two single-device combos (slash semantics unchanged for existing users). Build RC=0.
 Branch pushed to gitea + github fork; upstream PR to be opened by Brad.
 
-production-123B-v2 Q4_0 (64.5 GiB, 2 shards), 3× MI50, `-dev ROCm0/ROCm1/ROCm2 -sm tensor
+123B-dense-ft-v2 Q4_0 (64.5 GiB, 2 shards), 3× MI50, `-dev ROCm0/ROCm1/ROCm2 -sm tensor
 -ngl 999 -fa on -lm dio -p 813 -n 128 -r 3 -t 128`, build-merge @ 1e3e0ccff:
 
 | arm | pp813 | tg128 |

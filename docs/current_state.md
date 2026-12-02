@@ -1,6 +1,6 @@
 # MI50 W4A4/Speculative Program - Current State
-**Date:** 2026-09-29 evening - **Author:** Hermes (deploy + qwen4exp program session)
-**Repo:** mx-llama.cpp, branch `gfx906-production-123b` (production docs) + `perf/w4a4-dot8-gfx906` (all W4A4 work)
+**Date:** 2026-09-29 evening - **Author:** Hermes (deploy + Flash-Next program session)
+**Repo:** mx-llama.cpp, branch `gfx906-w4a4` (production docs) + `perf/w4a4-dot8-gfx906` (all W4A4 work)
 **Rig:** 3x MI50 (gfx906), PLX 88096 P2P, 175W/card power cap, TheRock nightly 7.15.0a runtime
 **Authoritative data:** BENCH.md sections 30-43 on Gitea. Everything below the STATUS UPDATE header is
 the 2026-09-26 snapshot, kept for history; the update supersedes it.
@@ -9,14 +9,14 @@ the 2026-09-26 snapshot, kept for history; the update supersedes it.
 
 ### Deployed since 09-26
 - **D1 DONE**: dense W4A4 gate=1 IS in production. Prod binary rebuilt 09-26 12:04 at aa6b4c5cb
-  (W4A4 code merged into gfx906-production-123b, commit 2a8de9d9d), llama-swap restarted onto it 13:03.
-  `GGML_CUDA_W4A4_DOT8=1` set per-entry (toggle) on production-123B-v2 + production-128B-X-v3 only.
+  (W4A4 code merged into gfx906-w4a4, commit 2a8de9d9d), llama-swap restarted onto it 13:03.
+  `GGML_CUDA_W4A4_DOT8=1` set per-entry (toggle) on 123B-dense-ft-v2 + TheDrummer-123B-dense-ft-v3 only.
 - **D2 DECLINED** by user: gate=2 quality mode not adopted (pp -37% not worth it for RP use).
 - **D4 SOLVED**: second PSU installed; no power events since. 175W cap retained as belt-and-braces.
 - **D3 PENDING**: upstream PR trio (nranks-3 twoshot, Q4_0 repack entry, dense-MXFP4 quantize mode) - user wants open paths explored first.
 
-### New program: qwen4exp MoE community finetune (unnamed) - see BENCH section 42-43
-- Model deployed in llama-swap (qwen4exp-MTP): target Q4_0 + MTP Q8_0 draft, -b/-ub 4096,
+### New program: ft-q38-2 (qwen4exp MoE) - see BENCH section 42-43
+- Model deployed in llama-swap (ft-q38-b): target Q4_0 + MTP Q8_0 draft, -b/-ub 4096,
   GGML_TP_AR_MTP_SAFE=1 + LLAMA_PLE_PREFAULT=1. PLE n-gram table (27.5G) demand-paged from disk, zero VRAM.
 - Prod stack verified active on it: Q4_0 repack + custom AR twoshot (+10% decode vs AR-off).
 - MoE W4A4 REJECT reproduced (decode -5.4%); W4A4 PREFILL is a +7-25% win on this arch -> gate mode 3
@@ -35,11 +35,11 @@ the 2026-09-26 snapshot, kept for history; the update supersedes it.
 ### 09-30 addendum: investigations closed
 - MTP sampler guard T1 fix IMPLEMENTED + SEALED (fix/mtp-sampler-guard-t1, f83423ec2): capability test
   (device sampling iff logits MIRRORED or TP width 1). Correct + perf win, but seals REFUTED the guard
-  as the losslessness blocker: the finetune MTP + DFlash2 diverge with device sampling engaged and AR off ->
+  as the losslessness blocker: FTQ38 MTP + DFlash2 diverge with device sampling engaged and AR off ->
   upstream #25618 batch-invariance class (BENCH 44a).
 - qwen4exp stock-load "hang" RESOLVED (BENCH 44b + addendum): mmap-loader page-cache thrash in the meta
   set_tensor 2D-copy path (per-call GART pin + stream sync, 26x read amplification). Mitigation deployed:
-  -lm dio on the finetune swap entry. Fix design documented, not implemented.
+  -lm dio on the FTQ38 swap entry. Fix design documented, not implemented.
 - DFlash2 retest CLOSED: superseded - the 44a seals show DFlash2 losslessness is #25618-class, and MTP
   won the scheme shootout (43c).
 - u4_quant_check.hip harness: superseded by mode-3 first-token seals; CLOSED.
@@ -53,7 +53,7 @@ quantizer-side path remains in the 4-bit block family; next rung is mantissa wid
 
 ### MXFP4 imatrix - CORRECTION: already done, REJECT (2026-09-28, branch perf/mxfp4-imatrix)
 The 09-26 snapshot listed this as untried; it was completed on 09-28 (commits b0cd9cbb7 M1 quantizer,
-aa11d00de M2 CLI, a531a28a9 M3 community-FT validation):
+aa11d00de M2 CLI, a531a28a9 M3 fine-tune-A validation):
 - imatrix closes 56% of the MXFP4-vs-Q4_0 PPL gap (2.4418 -> 2.1626, Q4_0 ref 1.9455)
 - residual = E2M1 mantissa poverty (8 levels vs Q4_0 16): the FORMAT is the wall, not the quantizer
 - ADOPTION BAR FAILED (bar was PPL <= Q4_0); STOP per protocol. Results: RESULTS-mxfp4-imatrix.md
@@ -71,22 +71,22 @@ aa11d00de M2 CLI, a531a28a9 M3 community-FT validation):
 
 ## ARCHIVE: 2026-09-26 snapshot
 **Date:** 2026-09-26 · **Author:** Hermes (session audit + full program state)
-**Repo:** mx-llama.cpp, branch `gfx906-production-123b` (production docs) + `perf/w4a4-dot8-gfx906` (all W4A4 work)
+**Repo:** mx-llama.cpp, branch `gfx906-w4a4` (production docs) + `perf/w4a4-dot8-gfx906` (all W4A4 work)
 **Rig:** 3x MI50 (gfx906), PLX 88096 P2P, 175W/card power cap (upp, host-persistent), TheRock nightly 7.15.0a runtime
 **Authoritative data:** BENCH.md sections 30-39 on Gitea. All pre-175W numbers (§30-34 absolute values) are superseded; §35+ is the live baseline.
 
 ## 0. STATUS UPDATE (2026-09-26 evening)
 
-- **UPSTREAM MERGE DEPLOYED (2026-09-26 ~23:10)**: ggml-org master (2b129ccfa, 445 commits) merged into gfx906-production-123b; prod branch = e4f26e4cb. All 14 conflict files hand-resolved (plan: docs/upstream-merge-plan-20260926.md), invariants gate green, 3 build-fix rounds (bf16 dedupe in common.cuh, qwen35 Kcur/Vcur + deepseek41 accessor, dflash pos_pinned). VALIDATION: 7-model same-harness A/B all within +-0.9% (table below); primes@32k gate=1 EXACT; coherence + DFlash draft smokes OK. Cutover: build-rccl/bin swapped in place (libggml 0.22->0.25.3), rollback = bin-premerge-aa6b4c5cb/ rename. Live llama-swap smoke: "merge cutover ok".
+- **UPSTREAM MERGE DEPLOYED (2026-09-26 ~23:10)**: ggml-org master (2b129ccfa, 445 commits) merged into gfx906-w4a4; prod branch = e4f26e4cb. All 14 conflict files hand-resolved (plan: docs/upstream-merge-plan-20260926.md), invariants gate green, 3 build-fix rounds (bf16 dedupe in common.cuh, qwen35 Kcur/Vcur + deepseek41 accessor, dflash pos_pinned). VALIDATION: 7-model same-harness A/B all within +-0.9% (table below); primes@32k gate=1 EXACT; coherence + DFlash draft smokes OK. Cutover: build-rccl/bin swapped in place (libggml 0.22->0.25.3), rollback = bin-premerge-aa6b4c5cb/ rename. Live llama-swap smoke: "merge cutover ok".
 
 ### Merge A/B matrix (llama-bench -r 3, same session, prod vs merge)
 | Model | tg128 | pp2048 |
 |---|---|---|
 | Cydonia Q8_0 | 26.59 -> 26.59 (+0.00%) | 774.4 -> 773.1 (-0.16%) |
 | Precog Q4_0 | 9.14 -> 9.07 (-0.77%) | 134.9 -> 135.3 (+0.25%) |
-| Mistral-class-prod W4A4 g=1 | 21.25 -> 21.29 (+0.19%) | 238.7 -> 240.8 (+0.88%) |
-| community-FT MoE (gate off) | - | 2696 -> 2702 (+0.21%) |
-GCN MMQ table (#27841) = wash on gfx906 (bandwidth-bound at these batch sizes). NOTE: same-harness deltas are much smaller than vs BENCH.md §35 absolute values (ggml lib generation changed 0.22->0.25.3); §35 numbers remain the historical record. W4A4 gate=1 is env-toggled per-model: GGML_CUDA_W4A4_DOT8=1 on production-123B-v2 + production-128B-X-v3 entries ONLY (flag is getenv-gated, default off). Verified: gate symbols in shipped libggml-hip.so; llama-swap journal shows env delivered at model load. Branch: perf/w4a4-dot8-gfx906 merged into gfx906-production-123b (2a8de9d9d) - prod branch now matches prod binary. Live-generation smoke test verified post-reboot 17:29: Mistral-class-prod via llama-swap returned the exact greedy response with gate=1 env active. production-128B not individually exercised (same binary, same env mechanism).
+| 123B-dense-ft W4A4 g=1 | 21.25 -> 21.29 (+0.19%) | 238.7 -> 240.8 (+0.88%) |
+| fine-tune-A MoE (gate off) | - | 2696 -> 2702 (+0.21%) |
+GCN MMQ table (#27841) = wash on gfx906 (bandwidth-bound at these batch sizes). NOTE: same-harness deltas are much smaller than vs BENCH.md §35 absolute values (ggml lib generation changed 0.22->0.25.3); §35 numbers remain the historical record. W4A4 gate=1 is env-toggled per-model: GGML_CUDA_W4A4_DOT8=1 on 123B-dense-ft-v2 + TheDrummer-123B-dense-ft-v3 entries ONLY (flag is getenv-gated, default off). Verified: gate symbols in shipped libggml-hip.so; llama-swap journal shows env delivered at model load. Branch: perf/w4a4-dot8-gfx906 merged into gfx906-w4a4 (2a8de9d9d) - prod branch now matches prod binary. Live-generation smoke test verified post-reboot 17:29: 123B-dense-ft via llama-swap returned the exact greedy response with gate=1 env active. 123B-dense-ft not individually exercised (same binary, same env mechanism).
 - **D2 DECLINED** (user call): not for RP use. Correction on record: gate=2 was +0.5% tg with dPPL +0.019@8k (better than gate=1); declined on the -37% prefill cost.
 - **D3 DEFERRED** (user call): upstreaming deferred until open paths are explored.
 - **D4 SOLVED**: second PSU installed 2026-09-26, no rail-brownout events since. INCIDENT same day ~15:56: all-3-card SMC/powerplay wedge (message 0x2a/0x2b response 0xfc on every card, /dev/kfd open EINVAL, rocm-smi cannot initialize, reset attempts hung D-state). ROOT CAUSE IDENTIFIED: llama-cli kill -9 during model load (DFlash retest debug) - NOT spontaneous, NOT power-related. Recovery: host-side LXC reboot (mi50 is an LXC, /sys read-only from inside; PVE host action). Lesson: never kill -9 llama-cli mid-model-load on this stack. Watch only for a spontaneous (uninduced) recurrence.
@@ -96,17 +96,17 @@ GCN MMQ table (#27841) = wash on gfx906 (bandwidth-bound at these batch sizes). 
 
 ## 1. PRODUCTION STATE (what is running right now)
 
-- llama-swap: 26+ entries, serving from `/root/mx-production-123b/build-rccl/bin/llama-server` (RCCL-linked, hybrid AR gate ON)
-- Binary: rebuilt 2026-09-26 12:04 from aa6b4c5cb (dense W4A4 code included, default-off). W4A4 active ONLY where the per-model env toggle is set (Mistral-class-prod, production-128B).
+- llama-swap: 26+ entries, serving from `/root/mx-123b-dense-ft/build-rccl/bin/llama-server` (RCCL-linked, hybrid AR gate ON)
+- Binary: rebuilt 2026-09-26 12:04 from aa6b4c5cb (dense W4A4 code included, default-off). W4A4 active ONLY where the per-model env toggle is set (123B-dense-ft, 123B-dense-ft).
 - Stack: nightly-first LD_LIBRARY_PATH, 175W/card, perf high, hybrid AR gate (prefill->RCCL, decode->custom AR, threshold ne<131072 @3rk confirmed optimal in Phase 1 sweep)
-- Per-model: `GGML_CUDA_REPACK_Q4_0=1` global; `GGML_TP_AR_NO_GATE=1` removed (community-FT now uses a community imatrix Q4_0 quant, +28.6% vs old Q4_K_M)
+- Per-model: `GGML_CUDA_REPACK_Q4_0=1` global; `GGML_TP_AR_NO_GATE=1` removed (fine-tune-A now uses the cfta imatrix Q4_0 quant, +28.6% vs old Q4_K_M)
 
 ## 2. COMPLETED PROGRAMS (results, all measured, all documented)
 
 ### 2a. Dense W4A4 (the main program) — ADOPT-CANDIDATE, not yet deployed
 Branch `perf/w4a4-dot8-gfx906`, commits: a4643ebc8 (M1 dp8a+u4 block type), cd96ad6475 (M2a quantize kernel), f5325c1e6 (M2b decode kernel), 1ec20cd54 (M3 dispatch), 88bbc3572 (M4 fix), ae6ea504b (G2 GEMM), 05bae03af (G3 GEMM dispatch), 2e8499bb6 (M4 GEMM per-8), 60c627733 (step2 spill fix), aa6b4c5cb (MTP guard).
 
-| Config | tg128 (Mistral-class-prod) | pp2048 | PPL@2k | PPL@8k |
+| Config | tg128 (123B-dense-ft) | pp2048 | PPL@2k | PPL@8k |
 |---|---:|---:|---:|---:|
 | gate=0 stock | 20.47 | 157.7 | 1.0564 | 1.0751 |
 | gate=1 per-32 | 21.20 (+3.6%) | 208.0 (+32%) | 1.0564 (0.000) | 1.1572 (+0.082) |
@@ -117,13 +117,13 @@ Branch `perf/w4a4-dot8-gfx906`, commits: a4643ebc8 (M1 dp8a+u4 block type), cd96
 - All quality-sealed: greedy primes exact at 64k depth on gate=1 and gate=2
 
 ### 2b. MoE W4A4 — REJECT
-Milestone 4 (ad123ecdc): correct implementation (primes passed, dPPL=0) but -5.3% tg on community-FT@2rk. Mechanism: single-token MoE consumes the SUMW recompute once per block, no amortization. Env flag stays OFF for MoE entries.
+Milestone 4 (ad123ecdc): correct implementation (primes passed, dPPL=0) but -5.3% tg on fine-tune-A@2rk. Mechanism: single-token MoE consumes the SUMW recompute once per block, no amortization. Env flag stays OFF for MoE entries.
 
 ### 2c. MTP speculative decode — FORK-BUG-BLOCKED
-Root cause (verified in source): `llama_context::set_sampler` (src/llama-context.cpp:1566-1577) has a hard guard: backend sampling refused under SPLIT_MODE_TENSOR -> CPU sampler fallback -> verify not strict-greedy-equivalent -> greedy MTP output differs from no-MTP (both Qwen3.6 Native-MTP and community-FT MTPv2, same signature). NOT model-specific.
+Root cause (verified in source): `llama_context::set_sampler` (src/llama-context.cpp:1566-1577) has a hard guard: backend sampling refused under SPLIT_MODE_TENSOR -> CPU sampler fallback -> verify not strict-greedy-equivalent -> greedy MTP output differs from no-MTP (both Qwen3.6 Native-MTP and fine-tune-A MTPv2, same signature). NOT model-specific.
 - MTP throughput on Qwen3.6: +7.5% median (below +10% bar) — sub-threshold even before the correctness issue
 - Safety guard shipped: `GGML_TP_AR_MTP_SAFE=1/2` (commit aa6b4c5cb) — env-gated sticky lock, disables custom AR for the context on first width transition. Verified lossless byte-identical. Default OFF.
-- Deployed: per-entry env on the two production draft-mtp entries (community-MTP-FT, a Qwen3.6 community MTP finetune, name withheld) — makes MTP lossless at -10.4% tg cost vs fast no-MTP
+- Deployed: per-entry env on the two production draft-mtp entries (community-MTP-FT, Qwen3.6-ffus-MTP) — makes MTP lossless at -10.4% tg cost vs fast no-MTP
 - MTP accepted as fork-bug-blocked, not scheme-blocked. Revisit if upstream fixes the offload path (their MTP fix commits may address it — untested) or if a Q4_0 quant of a native-MTP model makes the W4A4xMTP stacking test valid.
 
 ### 2d. Other closed programs
@@ -138,7 +138,7 @@ Root cause (verified in source): `llama_context::set_sampler` (src/llama-context
 
 | # | Decision | Depends on |
 |---|---|---|
-| D1 | **Deploy dense W4A4 gate=1** into production (merge perf/w4a4-dot8-gfx906 into build-rccl, add GGML_CUDA_W4A4_DOT8=1 per-model on Q4_0 dense entries) | Your call. Data is complete: +3.6% tg, +32% pp, PPL cost +0.082@8k (Mon) / +0.73@8k (Qwen). RP models (Mistral-class-prod/production-128B) = tolerable; Qwen at 131k = significant |
+| D1 | **Deploy dense W4A4 gate=1** into production (merge perf/w4a4-dot8-gfx906 into build-rccl, add GGML_CUDA_W4A4_DOT8=1 per-model on Q4_0 dense entries) | Your call. Data is complete: +3.6% tg, +32% pp, PPL cost +0.082@8k (Mon) / +0.73@8k (Qwen). RP models (123B-dense-ft/123B-dense-ft) = tolerable; Qwen at 131k = significant |
 | D2 | **Use gate=2 as quality mode?** (only if D1 lands) — env-selectable, not default; useful only where the -37% pp is acceptable and the +0.019 dPPL matters | D1 first |
 | D3 | **Upstream PRs** — the nranks-3 auto-twoshot fix, the Q4_0 repack entry, and the dense-MXFP4 quantize mode are all upstream-quality (the author already shipped Q5_1, the Q4_0 twin) | Your time to submit |
 | D4 | **Crash mitigation** — 2 hard power events (log-stop signature, NanoKVM USB cycling = rail brownout symptom); second PSU ordered by you; 175W cap in place. Verify stability under sustained long-context load after PSU install | New PSU arrival |
@@ -153,7 +153,7 @@ Root cause (verified in source): `llama_context::set_sampler` (src/llama-context
 | **DFlash2 retest on current binary** | Unknown — the "loses to baseline" verdict predates the upstream merge and the MTP fixes | Low — the test script exists (`/root/dflash-retest.sh`, needs re-launch) | Same lossless-gate requirement |
 | **BF16-wire AR** | Was a win pre-PLX, -1.2% post-PLX | — | Closed, don't re-test without a topology change |
 | **The 3 GPU crashes** | — | — | 2 hard power events confirmed (log-stop, no kernel panic); 175W cap = the mitigation; second PSU ordered |
-| **Long-context accuracy on RP models** | Mistral-class-prod +0.078@8k, production-128B +0.19@8k with gate=1 | — | User-tolerable per your framing (RP models don't need deep precision); Qwen/community-FT are the critical ones |
+| **Long-context accuracy on RP models** | 123B-dense-ft +0.078@8k, 123B-dense-ft +0.19@8k with gate=1 | — | User-tolerable per your framing (RP models don't need deep precision); Qwen/fine-tune-A are the critical ones |
 
 ## 5. OPEN BUGS / INCOMPLETE ITEMS
 
@@ -165,10 +165,10 @@ Root cause (verified in source): `llama_context::set_sampler` (src/llama-context
 
 ## 6. INFRASTRUCTURE NOTES
 
-- 3 build trees on mi50: `/root/mx-production-123b/build` (perf/mxfp4-quant, W4A4 dev), `/root/mx-production-123b/build-rccl` (PRODUCTION, aa6b4c5cb since 2026-09-26 12:04), `/root/build-w4a4` (W4A4 testing)
+- 3 build trees on mi50: `/root/mx-123b-dense-ft/build` (perf/mxfp4-quant, W4A4 dev), `/root/mx-123b-dense-ft/build-rccl` (PRODUCTION, aa6b4c5cb since 2026-09-26 12:04), `/root/build-w4a4` (W4A4 testing)
 - Standalone reference build: `/root/mx-premerge` (pre-upstream-merge, for day-drift control)
 - All raw data: `/root/*-gauntlet*.txt`, `/root/m4-gauntlet-logs/`, `/root/ppl-logs/`, `/root/w4a4-profile*`
-- Local workspace: `/home/brad/workspace/mx-production-123b/` (docs, BENCH.md, design docs)
-- Gitea: root/mx-llama.cpp, branches gfx906-production-123b (production docs) + perf/w4a4-dot8-gfx906 (all W4A4 work) + perf/mxfp4-quant
+- Local workspace: `/home/brad/workspace/mx-123b-dense-ft/` (docs, BENCH.md, design docs)
+- Gitea: root/mx-llama.cpp, branches gfx906-w4a4 (production docs) + perf/w4a4-dot8-gfx906 (all W4A4 work) + perf/mxfp4-quant
 - Power: 175W/card via upp (persists reboots); perf high pinned; second PSU ordered
 - Cron: `mxfp4-overnight-verdict` job fired and completed (job removed)
