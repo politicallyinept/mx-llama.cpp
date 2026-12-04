@@ -732,12 +732,15 @@ static void ggml_backend_cuda_repack_buffer_set_tensor(
 // .set_tensor_2d unset the generic fallback issues ONE pageable cudaMemcpyAsync
 // per row (the load-time copyBuffer flood: 2.3 M dispatches / 8.7 s device on
 // the taskPMC trace, ~5-9 s of model load). GGML_CUDA_REPACK_SET_TENSOR_2D=1
-// installs the batched writer; default OFF leaves the interface null and the
-// behavior byte-identical to the previous builds.
+// installs the batched writer; default ON since the 2026-12-03 A/B
+// (22.09s -> 12.05s load); set GGML_CUDA_REPACK_SET_TENSOR_2D=0 to force
+// the stock per-row fallback.
 static bool repack_set_tensor_2d_on(void) {
     static const bool on = [] {
+        // default ON since 2026-12-03 (item 50 A/B: load 22.09s -> 12.05s,
+        // -45%); GGML_CUDA_REPACK_SET_TENSOR_2D=0 forces the stock fallback.
         const char * e = getenv("GGML_CUDA_REPACK_SET_TENSOR_2D");
-        const bool active = e != nullptr && atoi(e) != 0;
+        const bool active = e == nullptr || atoi(e) != 0;
         if (active) {
             GGML_LOG_WARN("CUDA repack: GGML_CUDA_REPACK_SET_TENSOR_2D gate ACTIVE: batched 2D lane uploads replace the per-row fallback\n");
         }
