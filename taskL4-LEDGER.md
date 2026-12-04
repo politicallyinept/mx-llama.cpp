@@ -26,8 +26,18 @@ No repo changes; ledger-only commit; NOT pushed.
 32 entries. DFlash2 spec entries: Qwen3.8-27B-Q4_0 (d4 champion class), Qwen3.8-27B
 (Q8_0 chat class). Embedded-MTP spec entries (adaptive N/A): Qwen3.6-Flash-Next fine-tune,
 Qwen3.5-35B-A3B fine-tune, Qwen3.6-27B fine-tune, Qwen3.8-27B fine-tune-
-abliterated, Qwen3.6-35B-A3B fine-tune trial, Qwen3.6-35B-A3B fine-tune Q4, Qwen3.8-27B-
-Qwen3.8-27B-Q4_0. 35B MoE plain: Qwen3.6-35B-A3B fine-tune (owner
+abliterated, Qwen3.6-35B-A3B fine-tune trial, Qwen3.6-35B-A3B fine-tune Q4,
+Qwen3.8-27B fine-tune-Q4_0 [SCRUB-REPAIR 2026-12-03 (OPEN-ITEMS item 19):
+the 2026-11-18 scrub broke this entry name mid-word, leaving a dangling
+"Qwen3.8-27B-" fragment at the end of the preceding line that read as a second
+entry, and mapped the surviving tail onto "Qwen3.8-27B-Q4_0" - the same string
+the DFlash2 champion entry renders to, so the two could no longer be told apart.
+Repaired to the distinct placeholder "Qwen3.8-27B fine-tune-Q4_0", matching the
+"fine-tune" placeholder convention used for the other scrubbed entries in this
+list. This is the Embedded-MTP spec entry (a distinct source model whose
+pre-scrub name ended in -Q4_0; pre-scrub text is in git at commit d641a47596),
+NOT the DFlash2 champion-class entry named earlier in this paragraph.]
+35B MoE plain: Qwen3.6-35B-A3B fine-tune (owner
 already had the E pair). Non-27B/35B entries untouched per dispatch.
 Backups: /llama-swap/config.yaml.bak-l4-1794888911 (pre-L4),
 config.yaml.bak-l4final-1794890426 (pre-final-edit).
