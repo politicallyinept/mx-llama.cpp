@@ -9,6 +9,7 @@
 #include "ggml-impl.h"   // ggml_scratch_gen_bump
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -616,6 +617,85 @@ void ggml_cuda_repack_async_release(int device) {
     }
 }
 
+// ---- partial-write staging --------------------------------------------------
+// The meta splitter under -sm tensor delivers lane slices as partial writes.
+// Accumulate them into a persistent per-device host staging buffer - grown on
+// demand, never zero-filled, never freed between tensors - then repack once
+// complete. Two measured wrong shapes for this path: a fresh zero-filled vector
+// per lane tensor (~74 s of a 96 s MoE load: ~35 GB of value-init), and
+// streaming segments to the device scratch (207 s: tens of thousands of tiny
+// pageable H2D driver round-trips). The segments must stay host-side and cheap;
+// the tensor uploads once.
+// Completed tensors go to the DEVICE repack path - one big async H2D of
+// canonical bytes from pinned staging plus the repack kernel, the same
+// machinery that put -sm layer loads at vanilla parity. Two pinned slots per
+// device, event-guarded, so the next tensor's segments never overwrite an
+// upload still in flight. (Streaming individual segments there instead
+// measured 207 s - the granularity matters, not the path.)
+struct repack_dev_staging {
+    uint8_t *    buf     = nullptr;   // pinned
+    size_t       cap     = 0;
+    const void * key     = nullptr;
+    size_t       filled  = 0;
+    cudaEvent_t  ev      = nullptr;
+    bool         ev_live = false;
+};
+static std::mutex s_stage_mutex;
+static repack_dev_staging s_stage[GGML_CUDA_MAX_DEVICES][2];
+static int s_stage_turn[GGML_CUDA_MAX_DEVICES] = {};
+
+// Accumulate n_copies strided segments of canonical bytes (segment i: `size`
+// bytes from data + i*stride_data into tensor offset + i*stride_tensor) in the
+// pinned staging slot, uploading + repacking once the tensor is complete.
+// Shared by the partial set_tensor path (n_copies == 1) and the batched
+// set_tensor_2d path, so both feed the SAME slot state: a lane tensor may
+// receive whole writes, partial writes and 2D writes in any mix.
+static void repack_stage_write(int dev, ggml_tensor * tensor, const void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    const size_t t_nbytes = ggml_nbytes(tensor);
+    std::lock_guard<std::mutex> lock(s_stage_mutex);
+    repack_dev_staging & d = s_stage[dev][s_stage_turn[dev]];
+    if (d.key != tensor->data && d.key != nullptr) {
+        GGML_ASSERT(d.filled == 0 && "repack staging: previous tensor incomplete");
+    }
+    if (d.ev_live) {
+        // slot's previous upload must land before its bytes are overwritten
+        CUDA_CHECK(cudaEventSynchronize(d.ev));
+        d.ev_live = false;
+    }
+    if (d.cap < t_nbytes) {
+        if (d.buf != nullptr) {
+            CUDA_CHECK(cudaFreeHost(d.buf));
+        }
+        CUDA_CHECK(cudaMallocHost((void **) &d.buf, t_nbytes));
+        d.cap = t_nbytes;
+    }
+    if (d.key != tensor->data) {
+        d.key    = tensor->data;
+        d.filled = 0;
+    }
+    for (size_t i = 0; i < n_copies; i++) {
+        const size_t off = offset + i * stride_tensor;
+        GGML_ASSERT(off + size <= t_nbytes);
+        memcpy(d.buf + off, (const char *) data + i * stride_data, size);
+        d.filled += size;
+    }
+    if (d.filled == t_nbytes) {
+        d.key    = nullptr;
+        d.filled = 0;
+        if (s_upl_stream[dev] == nullptr) {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&s_upl_stream[dev], cudaStreamNonBlocking));
+        }
+        ggml_cuda_repack_set_tensor_async(dev, s_upl_stream[dev], tensor, d.buf, 0, t_nbytes);
+        if (d.ev == nullptr) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
+        }
+        CUDA_CHECK(cudaEventRecord(d.ev, s_upl_stream[dev]));
+        d.ev_live = true;
+        s_stage_turn[dev] ^= 1;
+    }
+}
+
 // Set-tensor override: repack supported Q8_0 weights into the GCN layout on upload;
 // everything else is copied through unchanged.
 static void ggml_backend_cuda_repack_buffer_set_tensor(
@@ -637,75 +717,55 @@ static void ggml_backend_cuda_repack_buffer_set_tensor(
     repack_witness(tensor, ctx->device);
 
     if (offset != 0 || size != t_nbytes) {
-        // Partial write (the meta splitter under -sm tensor): accumulate into a
-        // persistent per-device host staging buffer - grown on demand, never
-        // zero-filled, never freed between tensors - then repack once complete.
-        // Two measured wrong shapes for this path: a fresh zero-filled vector
-        // per lane tensor (~74 s of a 96 s MoE load: ~35 GB of value-init), and
-        // streaming segments to the device scratch (207 s: tens of thousands of
-        // tiny pageable H2D driver round-trips). The segments must stay host-
-        // side and cheap; the tensor uploads once.
-        // Completed tensors go to the DEVICE repack path - one big async H2D of
-        // canonical bytes from pinned staging plus the repack kernel, the same
-        // machinery that put -sm layer loads at vanilla parity. Two pinned
-        // slots per device, event-guarded, so the next tensor's segments never
-        // overwrite an upload still in flight. (Streaming individual segments
-        // there instead measured 207 s - the granularity matters, not the path.)
-        static std::mutex staging_mutex;
-        struct dev_staging {
-            uint8_t *    buf     = nullptr;   // pinned
-            size_t       cap     = 0;
-            const void * key     = nullptr;
-            size_t       filled  = 0;
-            cudaEvent_t  ev      = nullptr;
-            bool         ev_live = false;
-        };
-        static dev_staging s_stage[GGML_CUDA_MAX_DEVICES][2];
-        static int         s_stage_turn[GGML_CUDA_MAX_DEVICES] = {};
-
-        std::lock_guard<std::mutex> lock(staging_mutex);
-        const int dev = ctx->device;
-        dev_staging & d = s_stage[dev][s_stage_turn[dev]];
-        if (d.key != tensor->data && d.key != nullptr) {
-            GGML_ASSERT(d.filled == 0 && "repack staging: previous tensor incomplete");
-        }
-        if (d.ev_live) {
-            // slot's previous upload must land before its bytes are overwritten
-            CUDA_CHECK(cudaEventSynchronize(d.ev));
-            d.ev_live = false;
-        }
-        if (d.cap < t_nbytes) {
-            if (d.buf != nullptr) {
-                CUDA_CHECK(cudaFreeHost(d.buf));
-            }
-            CUDA_CHECK(cudaMallocHost((void **) &d.buf, t_nbytes));
-            d.cap = t_nbytes;
-        }
-        if (d.key != tensor->data) {
-            d.key    = tensor->data;
-            d.filled = 0;
-        }
-        GGML_ASSERT(offset + size <= t_nbytes);
-        memcpy(d.buf + offset, data, size);
-        d.filled += size;
-        if (d.filled == t_nbytes) {
-            d.key    = nullptr;
-            d.filled = 0;
-            if (s_upl_stream[dev] == nullptr) {
-                CUDA_CHECK(cudaStreamCreateWithFlags(&s_upl_stream[dev], cudaStreamNonBlocking));
-            }
-            ggml_cuda_repack_set_tensor_async(dev, s_upl_stream[dev], tensor, d.buf, 0, t_nbytes);
-            if (d.ev == nullptr) {
-                CUDA_CHECK(cudaEventCreateWithFlags(&d.ev, cudaEventDisableTiming));
-            }
-            CUDA_CHECK(cudaEventRecord(d.ev, s_upl_stream[dev]));
-            d.ev_live = true;
-            s_stage_turn[dev] ^= 1;
-        }
+        // Partial write (the meta splitter under -sm tensor): accumulate into
+        // the persistent per-device pinned staging and repack once complete.
+        // See repack_stage_write for this path's measured-shape history.
+        repack_stage_write(ctx->device, tensor, data, offset, size, 1, 0, 0);
         return;
     }
 
     repack_and_upload(buffer, tensor, (const uint8_t *) data);
+}
+
+// Item 50 hygiene fix: batched 2D lane upload. The meta splitter under -sm
+// tensor writes lane slices through ggml_backend_tensor_set_2d; with
+// .set_tensor_2d unset the generic fallback issues ONE pageable cudaMemcpyAsync
+// per row (the load-time copyBuffer flood: 2.3 M dispatches / 8.7 s device on
+// the taskPMC trace, ~5-9 s of model load). GGML_CUDA_REPACK_SET_TENSOR_2D=1
+// installs the batched writer; default OFF leaves the interface null and the
+// behavior byte-identical to the previous builds.
+static bool repack_set_tensor_2d_on(void) {
+    static const bool on = [] {
+        const char * e = getenv("GGML_CUDA_REPACK_SET_TENSOR_2D");
+        const bool active = e != nullptr && atoi(e) != 0;
+        if (active) {
+            GGML_LOG_WARN("CUDA repack: GGML_CUDA_REPACK_SET_TENSOR_2D gate ACTIVE: batched 2D lane uploads replace the per-row fallback\n");
+        }
+        return active;
+    }();
+    return on;
+}
+
+static void ggml_backend_cuda_repack_buffer_set_tensor_2d(
+        ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data,
+        size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
+    ggml_backend_cuda_repack_buffer_type_context * ctx =
+        (ggml_backend_cuda_repack_buffer_type_context *) buffer->buft->context;
+    ggml_cuda_set_device(ctx->device);
+
+    if (ggml_cuda_repack_tensor_supported(tensor)) {
+        // Repacked layout: raw canonical segments must NOT go to the device as
+        // strided bytes; accumulate host-side and upload + repack once, through
+        // the same staging slot the partial set_tensor path uses.
+        repack_witness(tensor, ctx->device);
+        repack_stage_write(ctx->device, tensor, data, offset, size, n_copies, stride_tensor, stride_data);
+        return;
+    }
+    // Canonical passthrough tensor: one strided copy replaces n_copies
+    // pageable cudaMemcpyAsync calls (and their per-row stream syncs).
+    CUDA_CHECK(cudaMemcpy2DAsync((char *) tensor->data + offset, stride_tensor,
+        data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 // The CUDA buffer's own free_buffer, captured once so the repack wrapper can
@@ -742,7 +802,9 @@ static ggml_backend_buffer_t ggml_backend_cuda_repack_buffer_type_alloc_buffer(
     // (ggml_backend_tensor_get has no null guard).
     buffer->iface.get_tensor  = nullptr;
     buffer->iface.cpy_tensor  = nullptr;
-    buffer->iface.set_tensor_2d = nullptr;
+    // Env-gated (default OFF): unset leaves the generic per-row fallback.
+    buffer->iface.set_tensor_2d = repack_set_tensor_2d_on()
+        ? ggml_backend_cuda_repack_buffer_set_tensor_2d : nullptr;
     buffer->iface.get_tensor_2d = nullptr;
     return buffer;
 }
