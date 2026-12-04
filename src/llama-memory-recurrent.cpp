@@ -281,6 +281,29 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                     const llama_pos rollback = cell.pos - (p0 - 1);
                     const llama_pos target   = p0 - 1;
                     const bool pending       = rs_idx[seq_id] != 0;
+
+                    // Fix (2026-12-03): the upstream merge kept both the local snapshot-ring rollback
+                    // (7c5afc123d) and the upstream replay rollback (d35dc4d9e6, "GDN: use replay
+                    // instead of rollback", #31669) in this function, and the ring guard below
+                    // intercepted every rollback - including rs_replay mode. In replay mode the ring
+                    // is never written (get_rs_snapshots() is false, so plan_snapshot_writes and
+                    // advance_planes never run), valid_depth stays 1 and max_rollback becomes
+                    // min(n_rs_seq, 0) = 0, so every speculative rewind was refused
+                    // ("refusing rollback ... limit=0") and MTP decode aborted in seq_rm. Route
+                    // replay-mode sequences to the upstream rs_max/rs_pend arming; the ring guard
+                    // below is unchanged for snapshot-ring models.
+                    if (rs_replay) {
+                        // pending rollback is single-use
+                        if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
+                            // the next ubatch replays only the kept pending tokens
+                            cell.rs_pend -= rollback;
+                            cell.rs_max = 0;
+                            cell.pos = target;
+                            return true;
+                        }
+                        return false;
+                    }
+
                     const bool duplicate     = pending && rs_target[seq_id] == target;
 
                     if (duplicate) {
@@ -302,21 +325,6 @@ bool llama_memory_recurrent::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos
                             rs_idx[seq_id], (int) rs_target[seq_id], (int) rollback, (int) max_rollback);
                     return false;
                 }
-                const llama_pos rollback = cell.pos - (p0 - 1);
-                // pending rollback is single-use
-                const bool pending = rs_idx[seq_id] != 0;
-                if (!pending && rollback >= 1 && rollback <= (llama_pos) cell.rs_max) {
-                    if (rs_replay) {
-                        // the next ubatch replays only the kept pending tokens
-                        cell.rs_pend -= rollback;
-                        cell.rs_max = 0;
-                    } else {
-                        set_rs_idx(seq_id, (uint32_t) rollback);
-                    }
-                    cell.pos = p0 - 1;
-                    return true;
-                }
-                return false;
             }
             // invalidate tails which will be cleared
             if (p0 <= cell.pos && cell.pos < p1) {
