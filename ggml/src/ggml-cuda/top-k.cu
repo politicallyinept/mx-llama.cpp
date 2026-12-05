@@ -346,8 +346,6 @@ static void top_k_radix_cuda(
                 src, dst, states, histograms, ncols, k, blocks_per_row);
 
         src += (size_t) ncols * iter_nrows;
-
-        src += (size_t) ncols * iter_nrows;
         dst += (size_t) k     * iter_nrows;
     }
 }

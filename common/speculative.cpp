@@ -11,6 +11,8 @@
 #include "ngram-mod.h"
 #include "sampling.h"
 
+#include "../src/llama-ext.h" // staging API: llama_set_embeddings_nextn / llama_get_embeddings_nextn_ith (used by MTP)
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -1053,6 +1055,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     };
     std::vector<pending_chunk> pending;
     bool accum_enabled = false;
+
     // inject target features from the target's device buffer instead of host copies (env LLAMA_DFLASH_DEV=0 disables)
     bool use_dev_features = false;
 
@@ -1225,6 +1228,24 @@ protected:
     // LiliCorr and the Inkling2 DSpark keep context features from h_nextn; the other heads only need the KV cache
     // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
+
+    // Shared start of every head's draft(): the draft KV must hold the whole prompt before a noise block decodes.
+    // A null anchor would reach the token embedding and markov get_rows as index -1, an illegal access rather than a bad draft.
+    bool draft_prepare(common_speculative_draft_params_vec & dparams) {
+        if (!pending.empty() && !flush_pending()) {
+            LOG_ERR("%s: deferred prompt encode replay failed - skipping drafts\n", __func__);
+            for (auto & dp : dparams) {
+                dp.drafting = false;
+            }
+            return false;
+        }
+        for (auto & dp : dparams) {
+            if (dp.drafting && dp.id_last < 0) {
+                dp.drafting = false;
+            }
+        }
+        return true;
+    }
 
 public:
     ~common_speculative_impl_draft_dflash() override {
@@ -1558,6 +1579,25 @@ public:
                     return false;
                 }
 
+                if (use_dev_features) {
+                    // the features are the target batch rows in the target's device buffer, no host sync or gather
+                    batch_inject.clear();
+                    for (int32_t i = 0; i < n_chunk; ++i) {
+                        const int32_t   row        = rows[offset + i];
+                        const llama_pos p          = batch_in.tokens[row].pos[0];
+                        const llama_pos pos_arr[4] = { p, p, p, 0 };
+                        batch_inject.add_embd_row(row, pos_arr, seq_id, false);
+                    }
+
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
+                    if (rc != 0) {
+                        LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
+                                __func__, rc, (int) n_chunk, (int) offset);
+                        return false;
+                    }
+                    continue;
+                }
+
                 // llama_get_embeddings_layer_inp below synchronizes the TARGET context,
                 // so without draining it here the wait for the target's verify would be
                 // charged to the extraction and the two could not be told apart.
@@ -1629,12 +1669,7 @@ public:
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
-        // the draft KV must hold the whole prompt before the noise block decodes
-        if (!pending.empty() && !flush_pending()) {
-            LOG_ERR("%s: deferred prompt encode replay failed - skipping drafts\n", __func__);
-            for (auto & dp : dparams) {
-                dp.drafting = false;
-            }
+        if (!draft_prepare(dparams)) {
             return;
         }
 
@@ -1648,13 +1683,6 @@ public:
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
-                continue;
-            }
-
-            // a null anchor would reach the token embedding and markov get_rows
-            // as index -1 - an illegal access, not a bad draft
-            if (dp.id_last < 0) {
-                dp.drafting = false;
                 continue;
             }
 
@@ -1836,6 +1864,10 @@ public:
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (!draft_prepare(dparams)) {
+            return;
+        }
 
         batch.clear();
 
@@ -2022,6 +2054,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (!draft_prepare(dparams)) {
+            return;
+        }
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -2202,6 +2238,10 @@ public:
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        if (!draft_prepare(dparams)) {
+            return;
+        }
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -2354,9 +2394,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_set_embeddings_nextn(params.ctx_tgt, false, false);
             llama_set_embeddings_nextn(params.ctx_dft, false, true);
             pre_norm_disabled = true;
+            std::fill(verify_row0.begin(), verify_row0.end(), -1);
+            std::fill(verify_h_rows.begin(), verify_h_rows.end(), 0);
             LOG_INF("%s: disabled MTP pre-norm extraction after all sequences disabled\n", __func__);
         }
     }
+
+    // Read the target h rows in place on the device; shared memory and chained heads keep the host rows.
+    void set_dev_rows() {
+        if (is_mem_shared || chain_heads) {
+            SPC_TRC("- target h rows on the device: %s\n", "no");
+            return;
+        }
+        auto * ctx_tgt = params.ctx_tgt;
+        auto * ctx_dft = params.ctx_dft;
+        dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
+        if (!dev_rows) {
+            llama_set_ctx_state_src(ctx_dft, nullptr);
+            llama_set_embeddings_nextn_dev(ctx_tgt, false);
+        }
+        SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+    }
+
     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
@@ -2469,18 +2528,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 prefilling = true;
             }
         }
+
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
-        // shared memory and chained heads keep the host rows
-        if (!is_mem_shared && !chain_heads) {
-            dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
-            if (!dev_rows) {
-                llama_set_ctx_state_src(ctx_dft, nullptr);
-                llama_set_embeddings_nextn_dev(ctx_tgt, false);
-            }
+        // The deferred prefill replay reads host rows from the pre-norm accum, which the device rows would bypass, so they are turned on once it has run.
+        if (!deferred_prefill) {
+            set_dev_rows();
         }
-        SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -2515,6 +2570,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_embeddings_nextn(params.ctx_tgt, true, /*masked*/ false);
                 llama_set_embeddings_nextn(params.ctx_dft, true, /*masked*/ true);
                 pre_norm_disabled = false;
+                // turning the extraction off also dropped the device rows
+                if (dev_rows) {
+                    set_dev_rows();
+                }
             }
         }
 
@@ -2546,6 +2605,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // If null it is read from ctx_tgt via the synchronizing getter.
     bool process_decode(const common_batch & batch_in, const float * h_tgt_in) {
         const int32_t n_tokens = batch_in.size();
+        const bool    dev      = dev_rows && h_tgt_in == nullptr;
 
         // remember the first and last batch index for each sequence
         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
@@ -2577,7 +2637,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // i.e. we cannot have seq_id like this: [0, 0, 0, 1, 1, 0, 1, 1]
             //                                                       ^--- this is a problem
             // TODO:this is generally true, but would be nice to assert it
-            if (dev_rows) {
+            // h_tgt_in (deferred prefill) already holds the right rows, otherwise the rows of this batch come from the device buffer or the synchronizing getter.
+            if (dev) {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
@@ -2586,8 +2647,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
-            // h_tgt_in (deferred prefill) already holds the right rows, otherwise the synchronizing getter returns this batch's rows.
-            const float * h_tgt = h_tgt_in ? h_tgt_in : (dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt));
+            const float * h_tgt = h_tgt_in ? h_tgt_in : dev ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
 
             for (int k = 0; k < n_tokens; ++k) {
                 const auto & t = batch_in.tokens[k];
@@ -2604,7 +2664,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     ? batch.add(t.id, t.pos[0], seq_id, false)
                     : batch.add_embd(t.embd, t.pos.data(), seq_id, false);
 
-                if (dev_rows) {
+                if (dev) {
                     batch.set_embd_state_row(idx, k == i_batch_beg[seq_id] ? n_batch_tgt + seq_id : k - 1);
                     continue;
                 }
@@ -2668,13 +2728,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             verify_h_rows[seq_id] = h_rows;
 
-            if (dev_rows) {
+            if (dev) {
                 // the rows stay on the device until the next target decode, only the pending row comes to the host
                 verify_row0[seq_id] = h_offset;
                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
                 continue;
             }
 
+            verify_row0[seq_id] = -1;
             verify_h[seq_id].resize((size_t) h_rows * n_embd);
 
             for (int32_t i = 0; i < h_rows; ++i) {
@@ -2771,6 +2832,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_set_embeddings_pre_norm_accum(ctx_tgt, 0); // disable and free the pinned buffer
         prefill_accum_base = nullptr;
         prefilling = false;
+        set_dev_rows();
         return ok;
     }
 
@@ -3008,7 +3070,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
-        if (dev_rows) {
+        if (dev_rows && verify_row0[seq_id] >= 0) {
             // process() already fetched the last row
             if (i_h != n_rows - 1) {
                 llama_get_embeddings_nextn_rows(params.ctx_tgt, verify_row0[seq_id] + i_h, 1, pending_h[seq_id].data());

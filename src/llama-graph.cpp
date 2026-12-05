@@ -831,7 +831,7 @@ void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     }
 
     // the mask is left unallocated when the graph only stores K/V without attending
-    // (e.g. DFlash's KV-injection pass)
+    // (e.g. DFlash's KV-injection pass or the MTP KV-only prefill)
     if (self_attn_mask.raw && self_attn_mask.raw->buffer) {
         mctx->set_input_attn_mask(self_attn_mask, ubatch, cparams.causal_attn);
     }
@@ -848,8 +848,8 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
     // the mask may be unallocated when the graph only stores K/V without attending
-    // (MTP KV-only prefill, DFlash KV-injection pass)
-    if (self_attn_mask.raw || self_attn_mask.rows) {
+    // (MTP KV-only prefill, DFlash KV-injection pass) - skip the reuse check there
+    if ((self_attn_mask.raw || self_attn_mask.rows) && (!self_attn_mask.raw || self_attn_mask.raw->buffer)) {
         res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
     }
 
@@ -1762,15 +1762,15 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
-        for (size_t il = 0; il < embeddings_layer_inp.size(); ++il) {
+        for (size_t il = 0; il < embeddings_layer_inp.size() && !params.cparams.embeddings_layer_inp_dev; ++il) {
             if (!embeddings_layer_inp[il]) {
                 continue;
             }
             GGML_ASSERT(t_layer_inp[il] != nullptr && "layer input tensor is null");
 
             ggml_tensor * dev = nullptr;
-            if (params.layer_inp_taps && il < params.layer_inp_taps->size()) {
-                dev = (*params.layer_inp_taps)[il];
+            if (params.layer_tap_dev && il < params.layer_tap_dev->size()) {
+                dev = (*params.layer_tap_dev)[il];
             }
             // taps are no longer expanded at their build position (that reorders
             // the graph and adds sched splits at every device boundary) - ensure

@@ -75,13 +75,12 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state(
     ggml_tensor * conv_input = ggml_concat(ctx0, conv_states, qkv_mixed, 0);
     cb(conv_input, "conv_input", il);
 
-    const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
-
     // Ring mode: the memory context computed device-side snapshot rows for this ubatch;
     // scatter one window per snapshot plane. Otherwise fall through to the shared store,
     // which covers both the plain write and the plane-indexed rollback slots.
-    if (inp->s_write != nullptr) {
+    if (cparams.n_rs_seq > 0 && inp->s_write != nullptr) {
         const int64_t K         = (int64_t) cparams.n_rs_seq + 1;
+        const int64_t row_count = (conv_kernel_size - 1) * conv_channels;
         const int64_t n_new     = conv_input->ne[0] - conv_states->ne[0];
         const int64_t n_written = std::min<int64_t>(K, std::max<int64_t>(1, n_new));
 

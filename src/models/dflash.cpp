@@ -625,7 +625,8 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
             switch (backbone) {
                 case BACKBONE_BASE:           break;
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
-                case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
+                // V4.1 runs graph_dsv4 as well: shifted hc mix, head fold without output HC tensors
+                case BACKBONE_DSV41:          return std::make_unique<graph_dsv4>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
             }
             switch (variant) {

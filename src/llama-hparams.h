@@ -372,6 +372,7 @@ struct llama_hparams {
     uint32_t dsv4_o_group_count        = 0;
     uint32_t dsv4_o_lora_rank          = 0;
     uint32_t dsv4_hc_mult              = 0;
+    bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft: lagged pre-mix, no hc_head
 
     // DeepSeek-V4.1 Engram: an n-gram hash table written into the residual at a few layers.
     // The primes, multipliers and compressed token map are baked into the GGUF because they come from a sympy prime search, a numpy PCG64 stream and a HuggingFace normalizer chain.
@@ -443,7 +444,6 @@ struct llama_hparams {
     uint32_t engram_n_hash_cols() const {
         return engram_max_ngram_size > 0 ? (engram_max_ngram_size - 1) * engram_n_heads : 0;
     }
-    bool     dsv4_hc_single_pass       = false; // DeepSeek-V4.1 DSpark draft: lagged pre-mix, no hc_head
     uint32_t dsv4_hc_sinkhorn_iters    = 0;
     uint32_t dsv4_hash_layer_count     = 0;
     float    dsv4_compress_rope_base   = 0.0f;

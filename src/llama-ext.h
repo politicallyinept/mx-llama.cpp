@@ -35,6 +35,9 @@ LLAMA_API bool llama_arch_supports_mixed_batch(llm_arch arch);
 // FIXME temporary function for better error messages
 LLAMA_API bool llama_arch_supports_save(llm_arch arch);
 
+// true if the context keeps a per-token recurrent snapshot ring, so rollbacks can go deeper than the last ubatch
+LLAMA_API bool llama_memory_rs_ring_active(const struct llama_context * ctx);
+
 // Reserve a new compute graph. It is valid until the next call to llama_graph_reserve.
 LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         struct llama_context * ctx,
@@ -121,6 +124,10 @@ LLAMA_API std::vector<ggml_tensor *> llama_memory_get_tensors(const llama_memory
 // the backend buffers that a state write of this memory would touch - empty caches report none
 LLAMA_API std::vector<ggml_backend_buffer_t> llama_memory_get_buffers(const llama_memory_t mem);
 
+// Turn the KV cache attention rotation on or off for the contexts created from this model.
+// Useful for testing purposes.
+LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
+
 // Phase 2b: when enabled, the MTP head graph builds and stores ONLY its K/V (skips the
 // discarded attention/FFN/output). Enable around the deferred-prefill replay (a pure prompt
 // KV-build whose head output is unused), disable for generation drafting (which needs logits).
@@ -133,10 +140,6 @@ LLAMA_API void llama_set_mtp_prefill_kv_only(struct llama_context * ctx, bool va
 // async D2H); returns its base. The companion getter synchronizes and returns the base.
 LLAMA_API float * llama_set_embeddings_pre_norm_accum(struct llama_context * ctx, int32_t n_tokens_cap);
 LLAMA_API float * llama_get_embeddings_pre_norm_accum(struct llama_context * ctx);
-
-// Turn the KV cache attention rotation on or off for the contexts created from this model.
-// Useful for testing purposes.
-LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 
 // Marks the entries that a decision head (clef, vllm-decision2) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
@@ -168,10 +171,6 @@ LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32
 // rebuild plus worst-case graph reservation across all devices inside its
 // measured wall time. A no-op when nothing is pending.
 LLAMA_API void llama_sched_reserve(struct llama_context * ctx);
-
-// mirrors:
-// LLAMA_API float * llama_get_embeddings(struct llama_context * ctx);
-LLAMA_API float * llama_get_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid);
 
 // Enable (n_tokens_cap > 0) or disable (0) a pinned position-indexed accumulation
 // buffer for the layer-input taps, one region per tap layer enabled at call time.

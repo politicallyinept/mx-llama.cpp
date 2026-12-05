@@ -126,6 +126,43 @@ void llama_model_deepseek41::load_arch_hparams(llama_model_loader & ml) {
         hparams.ple_n_heads   = (uint32_t) n_cols;
         hparams.ple_n_modules = (uint32_t) n_e;
     }
+
+    // Bridge for the kv-cache's flat source-layer view (compressed-cache filters and the reuse
+    // callback) and the tier ratio pair: the GGUF carries the per-layer schema above, so derive
+    // the lists from it.
+    if (kv_src.size() > LLAMA_MAX_LAYERS || idx_src.size() > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error("DeepSeek-V4.1 kv/index source layer lists exceed LLAMA_MAX_LAYERS");
+    }
+    hparams.dsv41_n_kv_source    = (uint32_t) kv_src.size();
+    hparams.dsv41_n_index_source = (uint32_t) idx_src.size();
+    for (size_t i = 0; i < kv_src.size();  ++i) { hparams.dsv41_kv_source_layers[i]    = kv_src[i]; }
+    for (size_t i = 0; i < idx_src.size(); ++i) { hparams.dsv41_index_source_layers[i] = idx_src[i]; }
+    hparams.dsv41_candidate_src_layer = hparams.dsv41_cand_src >= 0 ? (uint32_t) hparams.dsv41_cand_src : 0;
+    hparams.dsv41_candidate_block     = hparams.dsv41_cand_block_size;
+    hparams.dsv41_candidate_topk      = hparams.dsv41_cand_topk_blocks;
+
+    // V4 runs one tier at ratio 4 with an indexer and one at 128.
+    // V4.1 runs 2 and 1, and declares them per layer, so take the pair from the array rather than assuming either.
+    uint32_t r_lo = 0, r_hi = 0;
+    for (uint32_t il = 0; il < n_layer; ++il) {
+        const uint32_t r = hparams.dsv4_compress_ratios[il];
+        if (r == 0 || r == r_lo || r == r_hi) {
+            continue;
+        }
+        if (r_hi == 0 || r > r_hi) {
+            r_lo = r_hi;
+            r_hi = r;
+        } else if (r_lo == 0 || r > r_lo) {
+            r_lo = r;
+        } else {
+            throw std::runtime_error("deepseek41: more than two compression ratios");
+        }
+    }
+    if (r_hi == 0) {
+        throw std::runtime_error("deepseek41: no compressed layers in compress_ratios");
+    }
+    hparams.dsv4_ratio_idx   = r_hi;
+    hparams.dsv4_ratio_plain = r_lo ? r_lo : r_hi;
 }
 
 void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
@@ -163,6 +200,7 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         }
         per_layer_tok_embd = create_tensor(tn(LLM_TENSOR_PER_LAYER_TOKEN_EMBD, "weight"), {(int64_t) hparams.ple_head_dim, n_rows}, TENSOR_READ_LAZY);
     }
+    // V4.1 folds the hyper-connection copies with the mix of the last layer, so it carries no output_hc_* head tensors of its own.
 
     for (int i = 0; i < n_layer; ++i) {
         auto & layer = layers[i];
@@ -207,6 +245,7 @@ void llama_model_deepseek41::load_arch_tensors(llama_model_loader & ml) {
         // the reference computes the router in F32: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/blob/1bae0e1088993b9b82de08f59de5be5a34e42170/inference/model.py#L813
         prec_policy.set_acc(layer.ffn_gate_inp, GGML_PREC_F32);
         layer.ffn_exp_probs_b = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B, "bias",   i), {n_expert}, 0);
+        // image-span tokens route with their own bias (training noaux_tc_for_vl), only present in files made for mtmd
         layer.ffn_exp_probs_b_vl = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B_VL, "bias", i), {n_expert}, TENSOR_NOT_REQUIRED);
         layer.ffn_norm        = create_tensor(tn(LLM_TENSOR_FFN_NORM,        "weight", i), {n_embd}, 0);
 
@@ -460,7 +499,9 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
     const auto * comp_ctx   = ratio == 2 ? inp_dsv4->mctx->get_csa()       : inp_dsv4->mctx->get_hca();
     const auto * comp_state = ratio == 2 ? inp_dsv4->mctx->get_csa_state() : inp_dsv4->mctx->get_hca_state();
 
-    const int32_t rd = inp_dsv4->mctx->get_comp_read_layer(il);
+    // the kv source whose compressed storage this layer reads; the kv-cache reuse callback maps
+    // a non-source layer onto its source's storage, so reading the source directly is equivalent
+    const int32_t rd = hparams.dsv41_kv_src[il] >= 0 ? hparams.dsv41_kv_src[il] : il;
 
     if (ratio != 0) {
         GGML_ASSERT(hparams.dsv41_kv_src[il] >= 0 && (int64_t) comp_state->get_ratio() == ratio);
@@ -512,11 +553,6 @@ ggml_tensor * llama_model_deepseek41::graph::build_attention41(
             }
             ggml_build_forward_expand(gf, comp_state->cpy_kv   (ctx0, ggml_get_rows(ctx0, state_kv,    ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
             ggml_build_forward_expand(gf, comp_state->cpy_score(ctx0, ggml_get_rows(ctx0, state_score, ci.state_persist_src_idxs), ci.state_persist_dst_idxs, il));
-        }
-
-        if (rd == il && hparams.dsv41_kv_src[il] != il && comp_row_of[hparams.dsv41_kv_src[il]]) {
-            // first consumer on this device: append the source's new rows to the local mirror
-            ggml_build_forward_expand(gf, comp_ctx->cpy_k(ctx0, comp_row_of[hparams.dsv41_kv_src[il]], ci.state_write_idxs, il));
         }
     }
 
@@ -990,9 +1026,12 @@ void llm_graph_input_engram::set_input(const llama_ubatch * ubatch) {
     std::vector<int32_t> idx(n_cols*n_tokens*n_eng);
     std::vector<int64_t> tok(n_gram);
 
+    // the graph builds no engram for an embd ubatch, as the reference gives image spans no engram contribution
+    // image cells keep a null token, so the look-back of the text after an image stops there, like the DEAD marker of the reference
+    GGML_ASSERT(ubatch->token != nullptr);
+
     for (int64_t i = 0; i < n_tokens; ++i) {
-        // an embd ubatch carries no ids; the reference gives image spans no engram contribution at all, and until that mask exists here, hashing them as padding is the closest stand-in
-        tok[0] = ubatch->token ? compress(ubatch->token[i]) : pad;
+        tok[0] = compress(ubatch->token[i]);
 
         // look-back stops at the start of the sequence, and everything at or before the cut pads
         bool cut = false;
