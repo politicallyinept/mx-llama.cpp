@@ -2776,6 +2776,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool spec_timing      = false;
     bool prefilling       = false;
     bool deferred_prefill_failed = false;
+    // Set when a deferred prefill replay failed for the current request: the draft KV
+    // for this prompt could not be built, so drafting is skipped for exactly this
+    // request (cleared at the next begin()). deferred_prefill itself is turned off so
+    // every later request rebuilds the draft KV through the per-chunk process() hook
+    // (upstream's native path). The old behavior latched deferred_prefill_failed and
+    // killed MTP drafting for the whole process lifetime: only the first request
+    // after load ever drafted.
+    bool draft_kv_missing = false;
     float * prefill_accum_base = nullptr;      // pinned position-indexed [n_ctx][n_embd], owned by ctx_tgt
     struct prefill_chunk {
         std::vector<llama_token>   tok;
@@ -2965,6 +2973,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        draft_kv_missing = false;
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2985,8 +2994,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // per-chunk path.
         if (deferred_prefill && prefilling) {
             if (!finish_deferred_prefill()) {
-                deferred_prefill_failed = true;
-                SPC_ERR("%s", "deferred MTP prefill replay failed; disabling MTP drafts\n");
+                // Do not kill MTP for the process lifetime: drop deferred prefill and
+                // let the per-chunk process() hook rebuild the draft KV for every
+                // later request. Only this request loses drafting, because its draft
+                // KV is missing; drafting from an empty draft KV would be garbage.
+                deferred_prefill = false;
+                deferred_rearm   = false;
+                draft_kv_missing = true;
+                SPC_WRN("%s", "deferred MTP prefill replay failed; per-chunk draft KV resumes next request\n");
             }
         }
 
@@ -3180,12 +3195,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_set_mtp_prefill_kv_only(ctx_dft, true);
         }
 
-        bool ok = base != nullptr || prefill_chunks.empty();
+        // With dev_rows the replay feeds the MTP head from the target's device h-row
+        // buffer (process_decode ignores h_tgt_in and uses set_embd_state_row), so a
+        // null host accum base is NOT a failure in that mode. The old check treated it
+        // as one: after the first request disarms the accum (rearm path below), the
+        // context-side re-arm can never run under dev_rows (it lives inside the
+        // !write_h_nextn host-extraction block in llama-context.cpp), so every request
+        // after the first "failed" here and latched MTP off for the process lifetime.
+        bool ok = base != nullptr || prefill_chunks.empty() || dev_rows;
         const size_t hidden_cap = llama_n_ctx(ctx_tgt);
         std::vector<float> hidden_scratch;
         // process_decode reads only the entry list, so this batch is never rendered
         common_batch chunk_batch(ctx_dft);
-        if (base != nullptr) {
+        if (base != nullptr || dev_rows) {
             for (auto & ch : prefill_chunks) {
                 const int32_t nt = (int32_t) ch.tok.size();
                 if (nt <= 0) {
@@ -3199,7 +3221,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const float * h_tgt = nullptr;
-                if (contiguous) {
+                if (dev_rows) {
+                    // process_decode reads the target's device h rows; h_tgt is unused
+                } else if (contiguous) {
                     h_tgt = base + (size_t) ch.pos[0] * n_embd;
                 } else {
                     hidden_scratch.resize((size_t) nt * n_embd);
@@ -3329,7 +3353,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void draft_impl(common_speculative_draft_params_vec & dparams) {
         auto & ctx_dft = params.ctx_dft;
 
-        if (deferred_prefill_failed) {
+        if (deferred_prefill_failed || draft_kv_missing) {
             return;
         }
 
