@@ -1760,6 +1760,11 @@ struct llama_model_dflash : public llama_model_base {
         graph_dsv4(const llm_graph_params & params);
     };
 
+    // DeepSeek-V4.1 DSpark: single-pass mHC (lagged pre-mix, no hc_head), no per-head q norm
+    struct graph_dsv41 : public llama_model_deepseek41::graph {
+        graph_dsv41(const llm_graph_params & params);
+    };
+
     // Mistral Large 4 DSpark: dense MLA stages, non-causal, rnn markov head
     struct graph_mistral_large4 : public llm_graph_context {
         graph_mistral_large4(const llm_graph_params & params);
