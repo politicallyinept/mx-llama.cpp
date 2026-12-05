@@ -2879,6 +2879,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
 
+        // shared memory and chained heads keep the host rows
+        if (!is_mem_shared && !chain_heads) {
+            dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
+            if (!dev_rows) {
+                llama_set_ctx_state_src(ctx_dft, nullptr);
+                llama_set_embeddings_nextn_dev(ctx_tgt, false);
+            }
+        }
+        SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
         if (chain_heads) {
             this->params.n_max = std::min(this->params.n_max, n_mtp_layers);
 
@@ -2908,7 +2918,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // handles the single-head, non-shared-KV draft path (qwen35 / qwen35moe): the
         // chain_heads (multi-head) and is_mem_shared (gemma4) paths keep upstream's native
         // per-chunk prefill unchanged.
-        deferred_prefill = n_seq == 1 && !is_mem_shared && !chain_heads;
+        // dev_rows also keeps the native per-chunk path: the context fills and re-arms the
+        // pre-norm accum only inside the !write_h_nextn host-extraction block in
+        // src/llama-context.cpp (write_h_nextn == cparams.embeddings_nextn_dev &&
+        // h_nextn_dev), so under dev_rows the accum is never filled. A deferred replay would
+        // then feed every buffered chunk the device h rows of the LAST prefill ubatch -
+        // stale hidden for all earlier chunks, degraded draft acceptance on multi-chunk
+        // prompts. Gating the feature off here (before the accum arm below) leaves the
+        // feature intact for the host-extraction modes; the process() re-arm is transitively
+        // gated because it requires deferred_prefill.
+        deferred_prefill = n_seq == 1 && !is_mem_shared && !chain_heads && !dev_rows;
         if (const char * env = std::getenv("LLAMA_MTP_DEFERRED_PREFILL")) {
             deferred_prefill = deferred_prefill && (std::strcmp(env, "0") != 0);
         }
@@ -2940,16 +2959,6 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
-
-        // shared memory and chained heads keep the host rows
-        if (!is_mem_shared && !chain_heads) {
-            dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
-            if (!dev_rows) {
-                llama_set_ctx_state_src(ctx_dft, nullptr);
-                llama_set_embeddings_nextn_dev(ctx_tgt, false);
-            }
-        }
-        SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
     ~common_speculative_impl_draft_mtp() override {
