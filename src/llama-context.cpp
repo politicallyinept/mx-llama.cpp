@@ -914,14 +914,6 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
-    // Tiny-ubatch multi-GPU pipelining can race split-input reuse on ROCm.
-    // Keep the policy local to this context. An explicit environment value
-    // remains a diagnostic override sampled when the scheduler is created.
-    bool sync_non_graph_inputs = cparams.n_ubatch < 64;
-    if (const char * value = getenv("GGML_SCHED_SYNC_NONGRAPH")) {
-        sync_non_graph_inputs = atoi(value) != 0;
-    }
-    ggml_backend_sched_set_sync_non_graph_inputs(sched.get(), sync_non_graph_inputs);
 
     sched_params_cur = params;
 }
