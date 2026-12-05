@@ -68,15 +68,21 @@ llama-swap GET /logs/stream/<entry> (server stdout is captured by llama-swap,
 not journalled).
 
 ## Results
+[SCRUB-REPAIR 2026-12-03 (OPEN-ITEMS item 19): the 2026-11-18 scrub collapsed
+two distinct entry names into "MoE fine-tune", so they could no longer be told
+apart. Relabeled from the pre-scrub working copy: "MoE fine-tune-A" = the O1.5
+entry (also appears as MoE fine-tune-A-35B-A3B-abliterated); "MoE fine-tune-B"
+= the MTPv2-trial entry (the scrub rendered it "MoE fine-tune trial").
+Mapping preserved for the record: A = O1.5, B = MTPv2-trial.]
 Pre baselines (stock): OA 124.23/124.38 (MTP 170/170 accept);
-MoE fine-tune 108.25/108.05; MoE fine-tune trial 138.67/138.88 (168/168 accept).
-Pre banners (MoE fine-tune, MTPv2): "gate inactive (env mode 0)" + "STOCK_ACC ACTIVE",
+MoE fine-tune-A 108.25/108.05; MoE fine-tune-B 138.67/138.88 (168/168 accept).
+Pre banners (MoE fine-tune-A, MTPv2): "gate inactive (env mode 0)" + "STOCK_ACC ACTIVE",
 both TP ranks. OA pre-banner not captured (journal-based capture failed
 before the logs/stream discovery); pre-state proven by live-process env
 witness (no REPACK_Q8_0 vars).
 
 Post (repack arm):
-  MoE fine-tune-35B-A3B-abliterated: banners "REPACK_Q8_0 gate ACTIVE (mode 1)" +
+  MoE fine-tune-A-35B-A3B-abliterated: banners "REPACK_Q8_0 gate ACTIVE (mode 1)" +
     "REPACK_Q8_0_YIELD gate ACTIVE" + q8_repack on devices 1+2; greedy
     BITID PASS 5/5; tg256 109.40/109.53 -> +1.22% vs pre median. ADOPTED.
   ft-q36moe-mtp: banner showed q8_repack on all 3 devices with shape hint
@@ -86,7 +92,7 @@ Post (repack arm):
     seq_id=0 (non-finite draft probability)" on every request; draft stats
     0 accepted; tg256 69.2/76.6 = -41.4%. REVERTED. Post-revert: greedy EQ
     to pre, tg 124.1 (rep2), banner gate OFF, no repack lines. HEALTHY.
-  MoE fine-tune trial: banners ACTIVE (gate+YIELD, both layouts witnessed); greedy
+  MoE fine-tune-B: banners ACTIVE (gate+YIELD, both layouts witnessed); greedy
     BITID PASS 5/5; tg256 131.17/132.33 -> -5.06% vs pre (within-arm spreads
     0.15%/0.88%, draft 168/168 identical both arms -> resolved, not noise).
     REVERTED. Post-revert: greedy EQ to pre, tg 137.6 (rep2). HEALTHY.
