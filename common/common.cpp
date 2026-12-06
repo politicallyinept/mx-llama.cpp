@@ -1544,6 +1544,38 @@ common_init_result_ptr common_init_from_params(common_params & params, bool mode
             std::vector<float> zeros;
             common_batch_set_zero_state(batch, model, zeros);
             llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+            // [warmup-prefill] the decode-shaped pass above (M <= 2) routes every mul_mat to
+            // the MMVQ / MMVF / few-row-MMQ kernels and never calls hipblasGemmEx. The first
+            // prefill-shaped request then pays a one-time per-device tax when its first
+            // hipblasGemmEx forces the rocBLAS/Tensile code-object load (rocprofv3 hip-runtime
+            // trace on the MI50/gfx906 TP fleet: ~200-280 ms hipModuleLoadData per device,
+            // 929 ms total on the first pp2048). Run one prefill-shaped pass here so that load
+            // happens at startup instead of on the first real request.
+            //
+            // n_tokens=256 clears every custom-kernel cap that gates the cublas fallthrough:
+            //   - MMVQ / MMVF: ne11 <= 8 (MMVQ_MAX_BATCH_SIZE, MMVF_MAX_BATCH_SIZE)
+            //   - few-row MMQ: ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS = 3*8 = 24
+            //   - dense MMQ: ggml_cuda_should_use_mmq() returns true for all ne11 on gfx906
+            //     (non-CDNA fallthrough, mmq.cu), so quantized dense GEMMs never reach cublas
+            //     on this fleet; the f16/f32 mul_mats (FA-fallback attention KQ/KV, f32
+            //     projections) fall through to cublas once ne11 > 8. On CDNA the mfma branch
+            //     adds a ne11 > 128 threshold for quantized -> cublas; 256 clears that too.
+            // There is no dispatch threshold in (256, 2048], so a 256-token pass exercises the
+            // same cublas routing set as any real prefill >= 256 tokens, on every TP rank
+            // (each device runs its shard of the mul_mats within the same pass).
+            //
+            // The pass writes dummy (zero-state) tokens into the KV cache; the existing
+            // llama_memory_clear() + reset_samplers() below discard it, so real-request
+            // numerics are unchanged. Cost at load: ~1 prefill ubatch (~250 ms on the fleet).
+            const int32_t n_prefill = std::min<int32_t>(params.n_batch,
+                    std::min<int32_t>((int32_t) llama_n_ctx(lctx) - 2, 256));
+            if (n_prefill > 8) {
+                tmp.assign(n_prefill, tmp.front());
+                common_batch batch_pp = common_batch_get_one(lctx, tmp);
+                common_batch_set_zero_state(batch_pp, model, zeros);
+                llama_process(lctx, LLAMA_PROCESS_TYPE_DECODE, batch_pp.get());
+            }
         }
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_synchronize(lctx);
