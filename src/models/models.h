@@ -1579,9 +1579,13 @@ struct llama_model_xing4_0 : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
-
+// DeepSeek-V4.1 is not V4 plus a lookup: its KV compressor and sparse indexer sit on explicit source layers that the layers between them reuse, its compression ratios are 1 and 2, and it folds the hyper-connection copies with the mix the last layer already computed.
+// Only the parts V4 gets right are inherited.
 struct llama_model_deepseek41 : public llama_model_deepseek4 {
-    llama_model_deepseek41(const struct llama_model_params & params) : llama_model_deepseek4(params) {}
+    llama_model_deepseek41(const struct llama_model_params & params) : llama_model_deepseek4(params) {
+        head_hc_flags = TENSOR_NOT_REQUIRED;
+    }
+
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     bool lid_k_hdmd() const override { return false; }
@@ -1627,6 +1631,7 @@ struct llama_model_deepseek41 : public llama_model_deepseek4 {
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
+
 
 struct llama_model_deepseek2ocr : public llama_model_base {
     llama_model_deepseek2ocr(const struct llama_model_params & params) : llama_model_base(params) {}

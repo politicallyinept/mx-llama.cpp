@@ -1191,9 +1191,9 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
                 "comp_state_compress",
                 il);
 
-        if (inp_dsv4->get_hca().k_rot[il]) {
-            kv_comp_hca = llama_mul_mat_hadamard(ctx0, kv_comp_hca, inp_dsv4->get_hca().k_rot[il]);
-            cb(kv_comp_hca, "hca_state_compress_rot", il);
+        if (tier.k_rot[il]) {
+            kv_comp_hca = llama_mul_mat_hadamard(ctx0, kv_comp_hca, tier.k_rot[il]);
+            cb(kv_comp_hca, "comp_state_compress_rot", il);
         }
 
         const auto * tier_kv = (v41 && tier_idx) ? inp_dsv4->mctx->get_csa() : inp_dsv4->mctx->get_hca();
@@ -1321,8 +1321,9 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
     }();
 
     // one row index per hash column per table, hashed host side from the token history
+    // an embd ubatch is an image span, which the reference masks out of the engram entirely (gate 0, so the residual passes through)
     ggml_tensor * inp_engram = nullptr;
-    if (hparams.engram_n_layers > 0 && !engram_off) {
+    if (hparams.engram_n_layers > 0 && !engram_off && ubatch.token) {
         inp_engram = build_inp_engram(model);
         ggml_build_forward_expand(gf, inp_engram);
     }
@@ -1338,7 +1339,7 @@ llama_model_deepseek4::graph::graph(const llm_graph_params & params) :
         }
 
         // the engram writes into the residual before the block body, so the whole layer sees it.
-        if (!engram_off && model.layers[il].engram_embed) {
+        if (inp_engram && model.layers[il].engram_embed) {
             inpL = build_engram(model, inpL, inp_engram, il);
             cb(inpL, "engram_out", il);
         }
@@ -1538,12 +1539,14 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(inpL, "mtp_eh_proj", il);
 
     ggml_tensor * residual = inpL;
-    hc_pre attn_hc = build_hc_pre(inpL,
+    ggml_tensor * post = nullptr;
+    ggml_tensor * comb = nullptr;
+
+    ggml_tensor * cur = build_hc_pre(inpL,
             layer.hc_attn_fn,
             layer.hc_attn_scale,
             layer.hc_attn_base,
-            il);
-    ggml_tensor * cur = attn_hc.cur;
+            &post, &comb, il);
     cb(cur, "mtp_hc_attn_pre", il);
 
     cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
@@ -1551,16 +1554,15 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     cur = build_attention(inp_attn, cur, inp_pos, il);
 
-    inpL = build_hc_post(cur, residual, attn_hc.post, attn_hc.comb, il);
+    inpL = build_hc_post(cur, residual, post, comb, il);
     cb(inpL, "mtp_hc_attn_post", il);
 
     residual = inpL;
-    hc_pre ffn_hc = build_hc_pre(inpL,
+    cur = build_hc_pre(inpL,
             layer.hc_ffn_fn,
             layer.hc_ffn_scale,
             layer.hc_ffn_base,
-            il);
-    cur = ffn_hc.cur;
+            &post, &comb, il);
     cb(cur, "mtp_hc_ffn_pre", il);
 
     cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
@@ -1590,7 +1592,7 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cur = ggml_add(ctx0, moe_out, ffn_shexp);
     cb(cur, "mtp_ffn_out", il);
 
-    inpL = build_hc_post(cur, residual, ffn_hc.post, ffn_hc.comb, il);
+    inpL = build_hc_post(cur, residual, post, comb, il);
     inpL = build_cvec(inpL, il);
     cb(inpL, "mtp_l_out", il);
 

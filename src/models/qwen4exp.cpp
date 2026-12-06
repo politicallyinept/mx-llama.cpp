@@ -1457,12 +1457,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         bool                 keep_snapshots) {
     const auto * mctx_cur = inp->mctx;
 
-    const auto kv_head = mctx_cur->get_head();
-
     if (cparams.rs_replay) {
         return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
     }
-
     const int64_t n_seqs    = ubatch.n_seqs;
     const int64_t row_total = conv_states_all->ne[0];
 
@@ -1480,7 +1477,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
 
     ggml_tensor * conv_input = ggml_concat(ctx0, state, ggml_transpose(ctx0, x), 0);
 
-    const size_t row_size = ggml_row_size(conv_states_all->type, row_total);
     const int64_t n_new_cols = conv_input->ne[0] - state_cols;
 
     if (keep_snapshots && inp->s_write_conv != nullptr) {
@@ -1503,59 +1499,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         return conv_input;
     }
 
-    // Parallel contexts deliberately retain the plane-indexed implementation until ring histories can be migrated when seq_cp() descendants diverge into different cells.
-    // Preserve all bounded-rollback snapshots here:
-    // newest windows come from this ubatch and the older survivors are staged before the destination planes are overwritten.
-    if (keep_snapshots && cparams.n_rs_seq > 0) {
-        const int64_t  K            = (int64_t) cparams.n_rs_seq + 1;
-        const uint32_t mem_size     = mctx_cur->get_size();
-        const int64_t  n_from_input = std::max<int64_t>(1, std::min<int64_t>(K, n_new_cols));
-        const int64_t  n_keep       = K - n_from_input;
-
-        ggml_tensor * shifted = nullptr;
-        if (n_keep > 0) {
-            ggml_tensor * old_planes = ggml_view_3d(ctx0, conv_states_all,
-                    row_total, n_seqs, n_keep,
-                    conv_states_all->nb[1],
-                    (size_t) mem_size * row_size,
-                    (size_t) kv_head * row_size);
-            shifted = ggml_cont(ctx0, old_planes);
-            ggml_build_forward_expand(gf, shifted);
-        }
-
-        for (int64_t snap = 0; snap < n_from_input; ++snap) {
-            ggml_tensor * window = ggml_view_3d(ctx0, conv_input,
-                    state_cols, channels, n_seqs,
-                    conv_input->nb[1], conv_input->nb[2],
-                    ggml_row_size(conv_input->type, n_new_cols - snap));
-            ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
-                    row_total, n_seqs, conv_states_all->nb[1],
-                    ((size_t) snap * mem_size + kv_head) * row_size);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, window), dst));
-        }
-
-        if (shifted != nullptr) {
-            ggml_tensor * dst = ggml_view_3d(ctx0, conv_states_all,
-                    row_total, n_seqs, n_keep,
-                    conv_states_all->nb[1],
-                    (size_t) mem_size * row_size,
-                    (size_t) (kv_head + (uint32_t) n_from_input * mem_size) * row_size);
-            ggml_build_forward_expand(gf, ggml_cpy(ctx0, shifted, dst));
-        }
-
-        return conv_input;
-    }
-
-    ggml_tensor * tail = ggml_view_3d(ctx0, conv_input,
-            state_cols, channels, n_seqs,
-            conv_input->nb[1], conv_input->nb[2],
-            ggml_row_size(conv_input->type, n_new_cols));
-
-    ggml_tensor * dst = ggml_view_2d(ctx0, conv_states_all,
-            row_total, n_seqs, conv_states_all->nb[1],
-            kv_head * row_size);
-
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, tail), dst));
+    build_conv_state_store(inp, conv_states_all, conv_input, state_cols, 0);
 
     return conv_input;
 }

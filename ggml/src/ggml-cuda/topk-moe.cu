@@ -354,7 +354,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
 #pragma unroll
         for (int i = 0; i < experts_per_thread; i++) {
-            group_sums[i] = warp_reduce_sum(output_weights[i]);
+            group_sums[i] = warp_reduce_sum<warp_size>(output_weights[i]);
         }
 
         float wt_sum = 0.f;
@@ -366,8 +366,8 @@ __global__ void topk_moe_cuda(const float *         logits,
             }
         }
 
-        wt_sum = warp_reduce_sum(wt_sum);
-        wt_sum = max(wt_sum, clamp_val) + config.norm_bias;
+        wt_sum = warp_reduce_sum<warp_size>(wt_sum);
+        wt_sum = fmaxf(wt_sum, clamp_val) + config.norm_bias;
 
         for (int i = 0; i < experts_per_thread; i++) {
             output_weights[i] /= wt_sum;

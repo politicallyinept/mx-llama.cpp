@@ -8,6 +8,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -900,9 +903,6 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
-    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
-
     // Tiny-ubatch multi-GPU pipelining can race split-input reuse on ROCm.
     // Keep the policy local to this context. An explicit environment value
     // remains a diagnostic override sampled when the scheduler is created.
@@ -911,6 +911,10 @@ void llama_context::sched_new(const sched_params & params) {
         sync_non_graph_inputs = atoi(value) != 0;
     }
     ggml_backend_sched_set_sync_non_graph_inputs(sched.get(), sync_non_graph_inputs);
+
+    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
 
     sched_params_cur = params;
 }
@@ -976,9 +980,9 @@ void llama_context::sched_reserve() {
     // replaces that drain with the event dependency in graph_compute. This is
     // especially important for deferred DSpark prefill. LLAMA_TAP_STATIC=0
     // restores in-arena taps for all split modes.
-    layer_inp_taps.assign(cparams.embeddings_layer_inp.size(), nullptr);
-    buf_layer_inp_taps.reset();
-    ctx_layer_inp_taps.reset();
+    layer_tap_dev.assign(cparams.embeddings_layer_inp.size(), nullptr);
+    buf_layer_tap_dev.reset();
+    ctx_layer_tap_dev.reset();
     {
         static const char * s_tap_static = getenv("LLAMA_TAP_STATIC");
         const bool want_static = s_tap_static == nullptr || atoi(s_tap_static) != 0;
@@ -992,21 +996,21 @@ void llama_context::sched_reserve() {
                 /*.mem_buffer =*/ nullptr,
                 /*.no_alloc   =*/ true,
             };
-            ctx_layer_inp_taps.reset(ggml_init(ip));
+            ctx_layer_tap_dev.reset(ggml_init(ip));
             for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
                 if (cparams.embeddings_layer_inp[il]) {
-                    ggml_tensor * t = ggml_new_tensor_2d(ctx_layer_inp_taps.get(), GGML_TYPE_F32,
+                    ggml_tensor * t = ggml_new_tensor_2d(ctx_layer_tap_dev.get(), GGML_TYPE_F32,
                             model.hparams.n_embd, cparams.n_ubatch);
-                    ggml_format_name(t, "layer_inp_taps-%u", il);
-                    layer_inp_taps[il] = t;
+                    ggml_format_name(t, "layer_tap_dev-%u", il);
+                    layer_tap_dev[il] = t;
                 }
             }
             auto * buft = ggml_backend_dev_buffer_type(model.dev_output());
-            buf_layer_inp_taps.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_inp_taps.get(), buft));
-            if (!buf_layer_inp_taps) {
+            buf_layer_tap_dev.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx_layer_tap_dev.get(), buft));
+            if (!buf_layer_tap_dev) {
                 LLAMA_LOG_WARN("%s: failed to allocate persistent tap buffer, falling back to in-arena taps\n", __func__);
-                layer_inp_taps.assign(cparams.embeddings_layer_inp.size(), nullptr);
-                ctx_layer_inp_taps.reset();
+                layer_tap_dev.assign(cparams.embeddings_layer_inp.size(), nullptr);
+                ctx_layer_tap_dev.reset();
             } else {
                 LLAMA_LOG_INFO("%s: %d persistent tap tensors on %s (%zu x %u each)\n", __func__,
                         n_taps, ggml_backend_buft_name(buft), (size_t) model.hparams.n_embd, cparams.n_ubatch);
@@ -3386,6 +3390,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t token_offset, const llama_ubatch & ubatch) {
     const size_t n_tokens = ubatch.n_tokens;
     bool extracted = false;
+
     if (cparams.embeddings_layer_inp_dev) {
         return extracted;
     }
@@ -3441,6 +3446,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
     bool accum_complete = accum_ok;
     bool taps_static = true;
     std::vector<ggml_backend_t> accum_backends;
+
     for (uint32_t il = 0; il < cparams.embeddings_layer_inp.size(); ++il) {
         if (!cparams.embeddings_layer_inp[il]) {
             continue;
@@ -3484,7 +3490,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
             if (std::find(accum_backends.begin(), accum_backends.end(), backend) == accum_backends.end()) {
                 accum_backends.push_back(backend);
             }
-            if (il >= layer_inp_taps.size() || layer_inp_taps[il] == nullptr) {
+            if (il >= layer_tap_dev.size() || layer_tap_dev[il] == nullptr) {
                 taps_static = false;
             }
         } else if (accum_ok) {
@@ -3566,7 +3572,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         // wrap every n_copies ubatches - bounding in-flight extracts to the ring
         // size is the right guard and it stays.
         //
-        // A persistent tap (layer_inp_dev) holds a SINGLE ubatch, so the correct
+        // A persistent tap (layer_tap_dev) holds a SINGLE ubatch, so the correct
         // bound is one, not n_copies: ubatch i+1 can overwrite the slot while
         // ubatch i's readback is still draining. That is why output varies run to
         // run once a drafter is attached while the same model without one is
@@ -3870,7 +3876,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
-        /*.layer_inp_dev =*/ &layer_inp_taps,
+        /*.layer_tap_dev =*/ &layer_tap_dev,
     };
 }
 
@@ -5609,6 +5615,22 @@ uint32_t llama_n_seq_max(const llama_context * ctx) {
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
     return ctx->get_cparams().n_rs_seq;
+}
+
+bool llama_memory_rs_ring_active(const llama_context * ctx) {
+    llama_memory_t mem = ctx->get_memory();
+    if (!mem) {
+        return false;
+    }
+    const llama_memory_recurrent * recr = dynamic_cast<const llama_memory_recurrent *>(mem);
+    if (!recr) {
+        if (auto * hyb = dynamic_cast<const llama_memory_hybrid *>(mem)) {
+            recr = hyb->get_mem_recr();
+        } else if (auto * hyb_iswa = dynamic_cast<const llama_memory_hybrid_iswa *>(mem)) {
+            recr = hyb_iswa->get_mem_recr();
+        }
+    }
+    return recr && recr->uses_ring();
 }
 
 const llama_model * llama_get_model(const llama_context * ctx) {

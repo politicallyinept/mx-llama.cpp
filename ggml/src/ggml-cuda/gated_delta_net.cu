@@ -1,6 +1,7 @@
 #include "gated_delta_net.cuh"
 #include "gated_delta_net_chunk.cuh"
 #include "gated-delta-net-mma.cuh"
+#include "gated_delta_net_colthread.cuh"
 #include "ggml-cuda/common.cuh"
 
 #include <cstdint>

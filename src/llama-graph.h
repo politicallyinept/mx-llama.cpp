@@ -929,7 +929,7 @@ struct llm_graph_params {
     // pinning it as an output, keeping the tap out of the galloc arena - taps in the
     // arena change the packing so runtime graphs stop fitting the reserved plan and
     // every prefill chunk pays a re-reserve plus an all-backend synchronize.
-    const std::vector<ggml_tensor *> * layer_inp_taps = nullptr;
+    const std::vector<ggml_tensor *> * layer_tap_dev = nullptr;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases

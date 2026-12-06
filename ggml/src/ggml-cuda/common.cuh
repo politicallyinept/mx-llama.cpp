@@ -1498,7 +1498,6 @@ struct ggml_backend_cuda_context {
     cudaEvent_t  pp_copy_event_a = nullptr; // src main -> pp_copy_stream
     cudaEvent_t  pp_copy_event_b = nullptr; // pp_copy_stream -> dst main
 
-    cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
 
     // Remember a smaller split flash-attention workspace after an allocation failure.
     // Retrying the known-too-large allocation in every layer would force a device-wide
@@ -1516,6 +1515,7 @@ struct ggml_backend_cuda_context {
     bool mmq_id_workspace_tokens_cap_logged = false;
     int64_t repack_workspace_cols_cap = 0;
     bool repack_workspace_cols_cap_logged = false;
+    cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
     // moe-vec port: arrival counters for the moe1 FFN / gemv1 epilogue kernels (see moe-vec.cu)
     int * moe1_counters = nullptr;
     int * gemv1_epi_counter = nullptr;
@@ -1547,7 +1547,6 @@ struct ggml_backend_cuda_context {
     // set once by an owner that captures and replays whole tokens itself
     bool graphs_owner_disabled = false;
 
-    int64_t last_graph_eviction_sweep = 0;
     int64_t next_graph_eviction_time = 0;
     int64_t last_graph_use_time = 0;
 

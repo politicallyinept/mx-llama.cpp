@@ -360,7 +360,6 @@ struct server_slot {
     std::vector<std::vector<llama_token_data>> spec_draft_q;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
-    std::vector<int32_t> spec_i_batch_last; // verify rows of the last sampled draft
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
@@ -5120,9 +5119,6 @@ private:
                 } else {
                     accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 }
-                // logits row of each verify position, kept for the token probabilities below
-                slot.spec_i_batch_last = slot.spec_i_batch;
-                slot.spec_i_batch.clear();
 
                 GGML_ASSERT(accepted.size() >= 1);
 
@@ -5173,7 +5169,6 @@ private:
             }
 
             const auto ids = std::move(slot.spec_draft);
-            const auto i_batch = std::move(slot.spec_i_batch_last);
 
             size_t n_accepted = ids.size() - 1;
             if (slot.spec_is_replay && n_accepted > 0) {
@@ -5211,14 +5206,14 @@ private:
                 result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
                 result.prob         = 1.0f;
 
-                if (slot.task->params.sampling.n_probs > 0 && i < i_batch.size()) {
+                if (slot.task->params.sampling.n_probs > 0 && i < spec_i_batch.size()) {
                     // Each accepted token was sampled from its own logits row of the
                     // verify batch, still resident until the next decode. The sampler
                     // candidates only describe the LAST position, so post-sampling
                     // probabilities are exact for the final token only and the earlier
                     // ones fall back to the model distribution at their row.
                     const bool post = slot.task->params.post_sampling_probs && i + 1 == ids.size();
-                    populate_token_probs(slot, result, post, params_base.special, i_batch[i]);
+                    populate_token_probs(slot, result, post, params_base.special, spec_i_batch[i]);
                 }
 
                 slot.stats.n_gen += 1;

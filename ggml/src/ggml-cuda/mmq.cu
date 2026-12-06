@@ -148,7 +148,7 @@ static ggml_prec ggml_cuda_mmq_get_prec_src1(const ggml_type type, const ggml_pr
 // Tile width in ne11 (dense) / ne12 (MoE) direction with the fewest tiles that fits into shared memory, 0 if there is none.
 static int ggml_cuda_mmq_get_J_best(
         const ggml_type type, const int64_t ncols, const bool fallback, const int cc, const size_t smpbo, const ggml_prec prec_src1,
-        int * nthreads_best = nullptr) {
+        int * nthreads_best = nullptr, const int64_t nrows_x = 0, const int64_t nbatch = 1, const int nsm = 0, const bool moe = false) {
     int J_best        = 0;
     int ntiles_J_best = INT_MAX;
 
@@ -163,6 +163,19 @@ static int ggml_cuda_mmq_get_J_best(
         }
 
         const int ntiles_x = (ncols + config.J - 1) / config.J;
+
+        // gfx906: do not widen J past 64 if the tile grid can no longer fill the CUs, which is what regresses -sm tensor (rows sharded) and MoE (tiny per-expert shapes).
+        // Only active when the caller passes nsm.
+        if (nsm > 0 && cc == GGML_CUDA_CC_VEGA20 && config.J > 64) {
+            // MoE never benefits from wide tiles and the total-tiles count overstates it, so it stays at J=64.
+            if (moe) {
+                continue;
+            }
+            const int64_t nty = (nrows_x + config.I - 1) / config.I;
+            if (nty * ntiles_x * nbatch < nsm) {
+                continue;
+            }
+        }
 
         if (ntiles_x < ntiles_J_best) {
             J_best = J;
@@ -416,6 +429,7 @@ void ggml_cuda_mul_mat_q(
                 iter_ne11 * ne10_padded * sizeof(block_fp4_mmq) / (QK_FP4_MMQ * sizeof(int)) :
                 iter_ne11 * ne10_padded * sizeof(block_q8_1) / (QK8_1 * sizeof(int));
             const int64_t ys13 = ne12*ys12;
+            const int64_t ntj_chunk = (iter_ne11 + J_best - 1) / J_best;
 
             const mmq_args args = {
                 src0_d, src0->type, (const int *) src1_q8_1_ptr, nullptr, nullptr, dst_d + col*s1,
@@ -423,7 +437,7 @@ void ggml_cuda_mul_mat_q(
                 ne00, ne01, iter_ne11, s01, iter_ne11, s1,
                 ne02, ne12, s02, ys12, s2,
                 ne03, ne13, s03, ys13, s3,
-                (iter_ne11 + J_best - 1) / J_best, J_best, fusion_device};
+                ntj_chunk, J_best, fusion_device};
             ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         }
         return;
@@ -471,7 +485,7 @@ void ggml_cuda_mul_mat_q(
         }
         if (ok) ok = ids_src1.try_alloc(chunk_rows) != nullptr;
         if (ok) ok = ids_dst.try_alloc(chunk_rows + J_best-1) != nullptr; // padded for unconditional memory access
-        if (ok) ok = tile_spec.try_alloc((ne12*n_expert_used + J_best - 1) / J_best + ne02) != nullptr;
+        if (ok) ok = tile_spec.try_alloc((chunk_rows + J_best - 1) / J_best + ne02) != nullptr;
         if (!ok) {
             reset_workspaces();
         }
@@ -554,13 +568,14 @@ void ggml_cuda_mul_mat_q(
         const int64_t workspace_s13 = iter_ne12*workspace_s12;
         // ne02 is used instead of iter_ne12 because the number of y channels
         // determines the z dimension of the CUDA grid.
+        const int64_t ntj_chunk = (iter_rows + J_best - 1) / J_best + ne02;
         const mmq_args args = {
             src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_chunk,
             src1_scale.ptr,
             ne00, ne01, iter_rows, s01, iter_rows, s1,
-            ne02, 1, s02, workspace_s12, s2,
+            ne02,    1, s02, workspace_s12, s2,
             ne03, ne13, s03, workspace_s13, s3,
-            (iter_rows + J_best - 1) / J_best + ne02, J_best, fusion_device};
+            ntj_chunk, J_best, fusion_device};
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
     }
 }

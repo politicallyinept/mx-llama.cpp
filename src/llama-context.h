@@ -445,11 +445,11 @@ private:
 
     // Persistent device tensors for the layer-input taps (non-tensor split modes),
     // indexed by lid. The graph copies each tap here (see llm_graph_params
-    // layer_inp_dev), keeping the taps out of the galloc arena so runtime graphs
+    // layer_tap_dev), keeping the taps out of the galloc arena so runtime graphs
     // keep fitting the reserved plan. Rebuilt by sched_reserve.
-    ggml_context_ptr        ctx_layer_inp_taps;
-    ggml_backend_buffer_ptr buf_layer_inp_taps;
-    std::vector<ggml_tensor *> layer_inp_taps;
+    ggml_context_ptr        ctx_layer_tap_dev;
+    ggml_backend_buffer_ptr buf_layer_tap_dev;
+    std::vector<ggml_tensor *> layer_tap_dev;
 
     struct sampling_info {
         // !samplers.empty() to check if any samplers are active

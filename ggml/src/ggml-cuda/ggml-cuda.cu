@@ -41,8 +41,8 @@
 #include "ggml-cuda/mmf.cuh"
 #include "ggml-cuda/mmq.cuh"
 #include "ggml-cuda/moe-vec.cuh"
-#include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/q8_repack/repack.cuh"
+#include "ggml-cuda/mmq-few.cuh"
 
 #include <atomic>
 
@@ -3346,7 +3346,7 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
     return true;
 }
 
-static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
+static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, const ggml_tensor * gate = nullptr) {
     ggml_tensor *       src0 = tensor->src[0];
     ggml_tensor *       src1 = tensor->src[1];
     const ggml_tensor * dst  = tensor;
@@ -3358,7 +3358,8 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     const bool is_mul_mat_id = tensor->op == GGML_OP_MUL_MAT_ID;
 
     bool use_mul_mat_vec_f =
-        (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16) &&
+        (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 ||
+         src0->type == GGML_TYPE_F8_E4M3) &&
         src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32;
 
     const int cc      = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
@@ -3367,6 +3368,12 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor) {
     // same MUL_MAT_ID rule as the canonical fusion.cu predicate
     const bool mmvf_mul_mat_id_rule = is_mul_mat_id && src1->type == GGML_TYPE_BF16;
     use_mul_mat_vec_f = use_mul_mat_vec_f && ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, mmvf_ne11, mmvf_mul_mat_id_rule);
+
+    // mx: the gate operand of a fused up/gate pair must satisfy mmvf criteria too,
+    // else the fusion would run the gate matmul on a slow path (gfx906 dpp reductions)
+    if (gate && !ggml_cuda_should_use_mmvf(gate->src[0], src1->type, cc, warp_size, mmvf_ne11, mmvf_mul_mat_id_rule)) {
+        return false;
+    }
 
     //we only support fusion for ncols_dst = 1
     if (tensor->op == GGML_OP_MUL_MAT && dst->ne[1] != 1) {
@@ -4836,31 +4843,28 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 }
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
-static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
-#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-    std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
-    if (instance.clusters != clusters) {
-        if (ggml_cuda_graph_debug_enabled()) {
-            GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
-        }
-        CUDA_CHECK(cudaGraphExecDestroy(instance));
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-        instance.clusters = std::move(clusters);
-        return;
+// Instantiate a captured chunk, returning false when the executable does not fit in device memory.
+static bool ggml_cuda_graph_try_instantiate(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+    const cudaError_t stat = cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0);
+    if (stat == cudaErrorMemoryAllocation) {
+        (void) cudaGetLastError();
+        instance.handle = nullptr;
+        return false;
     }
+    CUDA_CHECK(stat);
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    instance.clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
 #else
     GGML_UNUSED(device);
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+    return true;
+}
 
+static bool ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, std::vector<const void *> & kernel_funcs, int device) {
 #if defined(GGML_USE_HIP)
-    // hipGraphExecUpdate applies a kernel-function change without validating
-    // launch geometry. When the kernel choice shifts between captures (e.g.
-    // MUL_MAT_ID crossing the MMVQ batch threshold swaps quantize_mmq_q8_1
-    // (128 threads) and quantize_q8_1<32>), the exec ends with block dims
-    // over the new kernel's launch bounds - undefined behavior at replay.
-    // Pointer-only updates with an unchanged function set are safe and much
-    // cheaper than re-instantiating, so compare the captured kernel functions
-    // against the previous capture and only re-instantiate on a change.
+    // hipGraphExecUpdate applies a kernel-function change without validating launch geometry.
+    // When the kernel choice shifts between captures (e.g. MUL_MAT_ID crossing the MMVQ batch threshold swaps quantize_mmq_q8_1 and quantize_q8_1<32>), the exec ends with block dims over the new kernel's launch bounds, which is undefined behavior at replay.
+    // Pointer-only updates with an unchanged function set are safe and much cheaper than re-instantiating, so compare the chunk's kernel functions against its previous capture and only re-instantiate on a change.
     bool funcs_changed = false;
     {
         size_t n_nodes = 0;
@@ -4881,30 +4885,42 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
             CUDA_CHECK(hipGraphKernelNodeGetParams(nodes[i], &p));
             funcs.push_back(p.func);
         }
-        funcs_changed = funcs != instance.kernel_funcs;
-        instance.kernel_funcs = std::move(funcs);
+        funcs_changed = funcs != kernel_funcs;
+        kernel_funcs = std::move(funcs);
     }
     if (funcs_changed) {
         GGML_LOG_DEBUG("%s: HIP: kernel set changed, re-instantiating graph exec\n", __func__);
-        CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
+        CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-        return;
+        return ggml_cuda_graph_try_instantiate(instance, cuda_graph, device);
     }
     {
         hipGraphNode_t errorNode;
         hipGraphExecUpdateResult result_info;
-        hipError_t stat = hipGraphExecUpdate(instance.handle, cuda_graph, &errorNode, &result_info);
+        hipError_t stat = hipGraphExecUpdate(instance, cuda_graph, &errorNode, &result_info);
         if (stat != hipSuccess) {
             (void)hipGetLastError();
-            CUDA_CHECK(cudaGraphExecDestroy(instance.handle));
+            CUDA_CHECK(cudaGraphExecDestroy(instance));
             instance.handle = nullptr;
-            CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
-            return;
+            return ggml_cuda_graph_try_instantiate(instance, cuda_graph, device);
         }
     }
-    return;
+    return true;
 #else
+    GGML_UNUSED(kernel_funcs);
+#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
+    std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
+    if (instance.clusters != clusters) {
+        if (ggml_cuda_graph_debug_enabled()) {
+            GGML_LOG_DEBUG("%s: cluster dims changed, re-instantiating CUDA graph\n", __func__);
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(instance));
+        return ggml_cuda_graph_try_instantiate(instance, cuda_graph, device);
+    }
+#else
+    GGML_UNUSED(device);
+#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+
 #if CUDART_VERSION >= 12000
     cudaGraphExecUpdateResultInfo result_info;
     cudaError_t stat = cudaGraphExecUpdate(instance, cuda_graph, &result_info);
@@ -4924,7 +4940,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(instance));
         instance.handle = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+        return ggml_cuda_graph_try_instantiate(instance, cuda_graph, device);
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
@@ -4942,23 +4958,29 @@ static int ggml_cuda_graph_chunk_size() {
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
-static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+// returns false, with nothing launched, when the chunk's executable does not fit in device memory
+static bool ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
+    if (graph->kernel_funcs.size() <= idx) {
+        graph->kernel_funcs.resize(idx + 1);
+    }
+    bool ready;
     if (idx < graph->instances.size()) {
-        ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, cuda_ctx->device);
+        ready = ggml_cuda_graph_update_executable(graph->instances[idx], cuda_graph, graph->kernel_funcs[idx], cuda_ctx->device);
     } else {
         GGML_ASSERT(idx == graph->instances.size());
         graph->instances.emplace_back();
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instances[idx].handle, cuda_graph, nullptr, nullptr, 0));
-#ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
-        graph->instances[idx].clusters = ggml_cuda_graph_get_clusters(cuda_graph, cuda_ctx->device);
-#endif // USE_CUDA_GRAPH_CLUSTER_CHECK
+        ready = ggml_cuda_graph_try_instantiate(graph->instances[idx], cuda_graph, cuda_ctx->device);
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
+    if (!ready) {
+        return false;
+    }
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
+    return true;
 }
 #endif // USE_CUDA_GRAPH
 
@@ -6110,6 +6132,26 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int) ops.size(), out_nodes, 1);
     }
 
+    // scale_out*sigmoid(scale_in*post) as the hc_post weights (qwen4exp hc_combine)
+    std::initializer_list<enum ggml_op> hc_post_gate_ops = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+    if (is_equal(hc_post_gate_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+        const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 2];
+
+        // the chain must feed hc_post->src[2]; a bias on either scale is not handled
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 2, 2}}) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_in, 1) == 0.0f && ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            scale_in->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(scale_in->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 3 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
@@ -7034,7 +7076,7 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
             const ggml_tensor * src1 = up_n->src[1];
             const ggml_tensor * ids  = up_n->src[2];
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up_n, gate_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate_n->src[0];
                 fusion_data.x_bias    = up_bias_tensor;
@@ -7180,7 +7222,7 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
                 }
             }
 
-            if (ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
+            if (ggml_cuda_should_fuse_mul_mat_vec_f(up, gate)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate      = gate->src[0];
                 fusion_data.glu_op    = ggml_get_glu_op(glu);
@@ -7436,8 +7478,10 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     return 0;
 }
 
-static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
+static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, bool use_cuda_graph, bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
+    // first node to evaluate, moved back to a chunk start when a chunk executable does not fit
+    int first_node = 0;
 
     // flag used to determine whether it is an integrated_gpu
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
@@ -7451,7 +7495,32 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
+    int               chunk_beg  = 0;
     size_t            n_chunks   = 0;
+
+    // A chunk executable did not fit: the chunks before it already ran, so stop capturing,
+    // drop every executable and evaluate the rest of the graph directly from that chunk's first node.
+    const auto abandon_capture = [&]() {
+        GGML_LOG_WARN("%s: device %d graph executable did not fit, using direct execution for this graph\n",
+                __func__, cuda_ctx->device);
+        for (cudaGraphExec_t instance : graph->instances) {
+            if (instance != nullptr) {
+                CUDA_CHECK(cudaGraphExecDestroy(instance));
+            }
+        }
+        graph->instances.clear();
+        graph->kernel_funcs.clear();
+        graph->disable_due_to_memory = true;
+        // the abandoned chunk's kernels did not run, drop the activation-cache entries they prepared
+        cuda_ctx->q8_1_cache_reset();
+        use_cuda_graph             = false;
+        cuda_graph_update_required = false;
+        first_node                 = chunk_beg;
+        std::lock_guard<std::mutex> lock(ggml_cuda_lock);
+        if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
+            ggml_cuda_lock_cv.notify_all();
+        }
+    };
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
@@ -7541,15 +7610,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
-            for (int i = 0; i < cgraph->n_nodes; i++) {
+            for (int i = first_node; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
-                    ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    if (!ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++)) {
+                        abandon_capture();
+                        i = chunk_beg - 1;
+                        continue;
+                    }
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
+                    chunk_beg = i;
                 }
 #endif // USE_CUDA_GRAPH
 
@@ -7685,7 +7759,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
         if (use_cuda_graph && cuda_graph_update_required) { // End CUDA graph capture
-            ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+            if (!ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++)) {
+                // the last chunk did not run, evaluate it directly on the next pass
+                abandon_capture();
+                continue;
+            }
 
             // drop the chunks left over from a longer graph
             for (size_t i = n_chunks; i < graph->instances.size(); ++i) {
@@ -9457,6 +9535,11 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_cpy_tensor_async_dedicated_drain") == 0) {
         return (void *)ggml_backend_cuda_cpy_tensor_async_dedicated_drain;
     }
+#ifdef GGML_USE_NCCL
+    if (strcmp(name, "ggml_backend_comm_init_rank") == 0) {
+        return (void *)ggml_backend_cuda_comm_init_rank;
+    }
+#endif // GGML_USE_NCCL
     if (strcmp(name, "ggml_backend_register_host_buffer") == 0) {
         return (void *)ggml_backend_cuda_register_host_buffer;
     }
