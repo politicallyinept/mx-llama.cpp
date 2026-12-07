@@ -2459,7 +2459,9 @@ public:
 
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
-    int32_t selector_top_k = 0;
+    // dflash2-restore: the shadowing selector_top_k member was deleted - the single field
+    // lives in the base class (common_speculative_impl_draft_dflash), set there from
+    // llama_model_dflash_selector_top_k(); every walk below reads the base field.
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
@@ -2468,7 +2470,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
-        selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+        // dflash2-restore: selector_top_k is set by the base ctor from the same metadata key;
+        // the duplicate read into a shadowing member was removed (single base-class field).
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
 
@@ -2493,9 +2496,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        // dflash2-restore: the factory routes every DFlash2 GGUF to this override, so the
+        // base draft() - and with it the adaptive-depth read, the GGML_DFLASH_PROF timers
+        // and the GGML_DFLASH_LATTICE dump - was unreachable for DFlash2. Ported here;
+        // every addition is inert when its env knob is unset, so the default path stays
+        // upstream-identical (fixed depth, no prof lines).
+        static const bool dprof = [] () { const char * e = getenv("GGML_DFLASH_PROF"); return e != nullptr && atoi(e) != 0; }();
+        const int64_t hp_t0 = dprof ? ggml_time_us() : 0;
+        int64_t hp_flush = 0, hp_batch = 0, hp_fwd = 0, hp_readnx = 0, hp_walk = 0;
+
         if (!draft_prepare(dparams)) {
             return;
         }
+        hp_flush = dprof ? ggml_time_us() - hp_t0 : 0;
+        const int64_t hp_tb = dprof ? ggml_time_us() : 0;
 
         batch.clear();
 
@@ -2514,7 +2528,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            // dflash2-restore: adaptive per-request depth (LLAMA_DFLASH_ADAPTIVE), the same
+            // gate expression as the base draft(). dctl is initialized by the shared init()
+            // (this subclass's ctor calls it) and its per-request depth is computed by the
+            // base begin(), which the subclass begin() chains to; accept() bookkeeping is the
+            // base's. With the knob unset (the default) dctl.on is false and this evaluates
+            // to exactly the upstream fixed-depth params.n_max.
+            const int32_t n_draft = (dctl.on && seq_id >= 0 && seq_id < (llama_seq_id) dctl.seq.size())
+                ? dctl.seq[seq_id].depth : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -2528,7 +2549,25 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        // dflash2-restore: GGML_DFLASH_PROF forward timers, same lines/format as the base draft().
+        int ret;
+        {
+            hp_batch = dprof ? ggml_time_us() - hp_tb : 0;
+            const int64_t dprof_t0 = dprof ? ggml_time_us() : 0;
+            if (dprof) {
+                // log-order marker: every [DFLASH-PROF] cuda-graph line between this
+                // and the draft-fwd line belongs to the draft-phase launch window
+                fprintf(stderr, "[DFLASH-PROF] draft-fwd-begin n_tokens=%d\n", (int) batch.size());
+            }
+            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            hp_fwd = dprof ? ggml_time_us() - dprof_t0 : 0;
+            if (dprof) {
+                static std::atomic<unsigned long long> dprof_n_fwd = 0;
+                fprintf(stderr, "[DFLASH-PROF] draft-fwd call=%llu n_tokens=%d us=%lld rc=%d\n",
+                        ++dprof_n_fwd, (int) batch.size(),
+                        (long long) (ggml_time_us() - dprof_t0), ret);
+            }
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -2545,7 +2584,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
+            // dflash2-restore: hp_readnx timer around the lattice (h_nextn) read, as in the base draft().
+            const int64_t hp_tr = dprof ? ggml_time_us() : 0;
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+            hp_readnx += dprof ? ggml_time_us() - hp_tr : 0;
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
@@ -2563,6 +2605,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
+            // dflash2-restore: lattice-dump gate and walk timer, as in the base draft().
+            static const bool dlatt = [] () { const char * e = getenv("GGML_DFLASH_LATTICE"); return e != nullptr && atoi(e) != 0; }();
+
+            const int64_t hp_tw = dprof ? ggml_time_us() : 0;
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
@@ -2571,6 +2617,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
+                // dflash2-restore: GGML_DFLASH_LATTICE=1 per-position selector-walk dump
+                // (same format as the base draft() branch); inert unless the env knob is set.
+                if (dlatt) {
+                    float dsum = 0.0f;
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        dsum += std::exp(scores[k] - scores[predecessor]);
+                    }
+                    fprintf(stderr, "[DFLASH-LATTICE] seq=%d pos0=%d w=%d i=%d tok=%d top1=%d conf=%.4f topk=",
+                            (int) seq_id, (int) dp.pos0, (int) n_block_tokens, (int) i,
+                            (int) (llama_token) row[predecessor], (int) (llama_token) row[0], 1.0f / dsum);
+                    for (int32_t k = 0; k < top_k; ++k) {
+                        fprintf(stderr, "%d%s", (int) (llama_token) row[k], k + 1 < top_k ? "," : "\n");
+                    }
+                }
                 if (params.p_min > 0.0f || sample) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
@@ -2612,6 +2672,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
                 result.push_back((llama_token) row[predecessor]);
             }
+            hp_walk += dprof ? ggml_time_us() - hp_tw : 0;
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
@@ -2619,6 +2680,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     dp.result_q->clear();
                 }
             }
+        }
+
+        // dflash2-restore: draft-host summary, same gate and format as the base draft().
+        if (dprof) {
+            static std::atomic<unsigned long long> dprof_n_host = 0;
+            fprintf(stderr, "[DFLASH-PROF] draft-host call=%llu total_us=%lld flush_us=%lld batch_us=%lld fwd_us=%lld readnx_us=%lld walk_us=%lld\n",
+                    ++dprof_n_host,
+                    (long long) (ggml_time_us() - hp_t0),
+                    (long long) hp_flush, (long long) hp_batch, (long long) hp_fwd,
+                    (long long) hp_readnx, (long long) hp_walk);
         }
     }
 };
