@@ -31,21 +31,53 @@
 #include "ggml-cuda.h"         // GGML_LOG_WARN for the gate-engagement marker
 
 #include <cstdlib>
+#include <cstring>          // strcmp for the auto|on|off env parse
+
+// Resolve GGML_CUDA_REPACK_Q4_0_TILED into a three-state mode
+// (taskABC/tiled-model-gate, 2026-12-07):
+//   on  (1)  : legacy blanket tiled — dense AND MoE-id fire gcn_u4_gemm.
+//   off (-1) : legacy TILED=0 — generic MMQ loop everywhere.
+//   auto (0) : default/unset — DENSE keeps tiled (templated-false unchanged);
+//              the MoE-id path (templated-true) does NOT engage tiled and
+//              degrades to the generic MMQ loop.
+// Shape rationale: the MoE-id expert GEMM is a grouped shape (ne02 experts,
+// sparse per-expert tokens). Measured on Qwen3.6-35B-A3B / Qwen4-35B-A3B
+// (256 experts, 8 used, ub1024 -> ~32 tokens/expert, half the 64-token tile
+// width) gcn_u4_gemm<true> runs 6-8x slower per call than the generic MMQ
+// loop (pp2048 prefill 1092 vs 2143.6 t/s; taskABC/q36-prefill-regression +
+// taskABC/tiled-model-gate matrix). No MoE shape has a measured win, so auto
+// never engages it there — it degrades to the generic MMQ loop, the proven
+// fast path (+13.1% over master). The dense path (full-batch tokens fill the
+// 64-token tile) is a different shape class and is out of this gate's scope.
+// Numeric 0/non-zero are preserved for back-compat (0=off, non-zero=on).
+int ggml_cuda_repack_q4_0_tiled_mode() {
+    static const int s_mode = [] {
+        const char * e = getenv("GGML_CUDA_REPACK_Q4_0_TILED");
+        int mode = 0; // auto (default)
+        if (e != nullptr) {
+            if      (strcmp(e, "on")   == 0) mode =  1;
+            else if (strcmp(e, "off")  == 0) mode = -1;
+            else if (strcmp(e, "auto") == 0) mode =  0;
+            else { int v = atoi(e); mode = (v != 0) ? 1 : -1; }
+        }
+        if (mode == 1) {
+            // tier3-adopt: default ON. The zero-divergence seal (tier3-tiledfix
+            // rerun 2026-10-31: q40 seal 12/12 bit-identical to promoted
+            // baselines, ladder mean 0.003992 <= 0.0044) holds with the
+            // ksplit-yield gate + PINNED epilogue.
+            GGML_LOG_WARN("CUDA repack: GGML_CUDA_REPACK_Q4_0_TILED=on gate ACTIVE: dense AND MoE-id repacked Q4_0 GEMMs run the gfx906 tiled gcn_u4_gemm (128x64 tiles, LDS-staged). PINNED epilogue + ksplit yield make output bit-identical to the generic MMQ regime (tier3-adopt).\n");
+        } else if (mode == 0) {
+            GGML_LOG_WARN("CUDA repack: GGML_CUDA_REPACK_Q4_0_TILED=auto (default): dense Q4_0 GEMMs run the tiled gcn_u4_gemm; MoE-id expert GEMMs use the generic MMQ loop (shape-gated: sparse-expert tiled MoE measured 6-8x slower/call, taskABC/tiled-model-gate).\n");
+        }
+        return mode;
+    }();
+    return s_mode;
+}
 
 bool ggml_cuda_repack_q4_0_tiled_on() {
-    static const bool s_on = [] {
-        const char * e = getenv("GGML_CUDA_REPACK_Q4_0_TILED");
-        // tier3-adopt: default ON. The zero-divergence seal (tier3-tiledfix rerun
-        // 2026-10-31: q40 seal 12/12 bit-identical to promoted baselines, ladder
-        // mean 0.003992 <= 0.0044) holds with the ksplit-yield gate + PINNED epilogue.
-        // Set GGML_CUDA_REPACK_Q4_0_TILED=0 to force the generic MMQ loop.
-        const bool on = e == nullptr || atoi(e) != 0;
-        if (on) {
-            GGML_LOG_WARN("CUDA repack: GGML_CUDA_REPACK_Q4_0_TILED gate ACTIVE: repacked Q4_0 GEMMs run the gfx906 tiled gcn_u4_gemm (128x64 tiles, LDS-staged). PINNED epilogue + ksplit yield make output bit-identical to the generic MMQ regime (tier3-adopt).\n");
-        }
-        return on;
-    }();
-    return s_on;
+    // DENSE-path helper: tiled unless explicitly off. auto and on both => true
+    // (dense keeps the sealed, adopted tiled path; the gate only restricts MoE).
+    return ggml_cuda_repack_q4_0_tiled_mode() != -1;
 }
 
 static constexpr int GU4_BM  = 128; // weight rows per block

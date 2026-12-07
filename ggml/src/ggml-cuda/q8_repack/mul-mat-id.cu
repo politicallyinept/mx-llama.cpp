@@ -538,7 +538,21 @@ void ggml_cuda_mul_mat_id_repacked(ggml_backend_cuda_context & ctx,
             // rounding vs the generic MMQ loop: the PINNED epilogue
             // (gcn-u4-gemm.cu) makes the tiled MoE path bit-identical to the
             // shipped generic regime (tier3-tiledfix seal 2026-10-31, 12/12).
-            if (ggml_cuda_repack_q4_0_tiled_on()) {
+            //
+            // SHAPE GATE (taskABC/tiled-model-gate, 2026-12-07): this MoE-id path
+            // is a grouped expert GEMM (ne02 experts, sparse per-expert tokens).
+            // Measured on Qwen3.6-35B-A3B / Qwen4-35B-A3B (256 experts, 8 used,
+            // ub1024 -> ~32 tokens/expert = half the 64-token tile width) the
+            // tiled kernel runs 6-8x slower per call than the generic MMQ loop
+            // below (pp2048 prefill 1092 vs 2143.6 t/s; see the win/loss matrix in
+            // taskABC/tiled-model-gate/REPORT.md). No MoE shape has a measured win,
+            // so in AUTO mode (the default) the tiled kernel is NOT engaged here —
+            // the call degrades to the generic MMQ loop, the proven-fast path. Only
+            // an explicit GGML_CUDA_REPACK_Q4_0_TILED=on engages it (legacy
+            // blanket behavior); =off forces generic everywhere. The dense path
+            // (mul-mat.cu, templated-false) is a different shape class (full-batch
+            // tokens fill the 64-token tile) and keeps its own gate, unchanged.
+            if (ggml_cuda_repack_q4_0_tiled_mode() == 1) {
                 const int64_t max_tiles = n_assign / 64 + ne02;
                 ggml_cuda_pool_alloc<int32_t>          tile_off_t (ctx.pool(), ne02 + 1);
                 ggml_cuda_pool_alloc<repack_tile_meta> tile_meta_t(ctx.pool(), max_tiles);

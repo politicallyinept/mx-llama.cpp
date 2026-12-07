@@ -16,8 +16,16 @@
 struct repack_tile_meta;
 struct block_q8_1_mmq_ds_h;
 
-// Gate: GGML_CUDA_REPACK_Q4_0_TILED (default ON; set =0 to disable). When on, the repacked Q4_0
-// dense and MoE-id tiled GEMMs run gcn_u4_gemm instead of the generic MMQ loop.
+// Gate: GGML_CUDA_REPACK_Q4_0_TILED = auto|on|off (numeric 0/non-zero back-compat).
+//   on  (1) : dense AND MoE-id tiled GEMMs run gcn_u4_gemm (legacy blanket default).
+//   off (-1): generic MMQ loop everywhere (legacy =0).
+//   auto (0): default — dense keeps tiled; MoE-id expert GEMMs fall back to the
+//             generic MMQ loop (shape-gated: sparse-expert tiled MoE measured
+//             6-8x slower/call than generic MMQ; taskABC/tiled-model-gate).
+// Returns the resolved mode: 1=on, 0=auto, -1=off.
+int ggml_cuda_repack_q4_0_tiled_mode();
+// DENSE-path helper: true unless mode==off (auto and on both => tiled). The MoE-id
+// call site (mul-mat-id.cu) gates on ggml_cuda_repack_q4_0_tiled_mode() == 1 instead.
 bool ggml_cuda_repack_q4_0_tiled_on();
 
 // Dense: M weight rows x N tokens, K = ne00 values. xmmq is the block_q8_1_mmq
