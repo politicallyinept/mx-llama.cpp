@@ -4148,7 +4148,24 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         filter_recr = [&](uint32_t il) {
                             return hparams.is_recr(il) && hparams.n_ff(il) == 0;
                         };
-                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_MINIMAX_01 ||
+                    } else if (arch == LLM_ARCH_MINIMAX_01) {
+                        // review-20261207 S2: MiniMax-01's lightning-attention layers carry no
+                        // ssm_out.weight (the output projection is wo/attn_output, and
+                        // minimax-01.cpp never creates an ssm_out tensor), so the
+                        // tensor-presence filter used by the group below rejects EVERY
+                        // recurrent layer. The graph still walks is_recr() arithmetically and
+                        // asks the hybrid memory for per-layer rs states that were never
+                        // registered -> null ggml_tensor* into build_rs -> SIGSEGV at context
+                        // creation (test-llama-context rc=139 on minimax-01-moe). Use the
+                        // upstream arithmetic filter for this arch; it has no MTP head-only
+                        // export, so the head-only concern below does not apply to it.
+                        filter_attn = [&](uint32_t il) {
+                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                        };
+                        filter_recr = [&](uint32_t il) {
+                            return il < hparams.n_layer() && hparams.is_recr(il);
+                        };
+                    } else if (arch == LLM_ARCH_QWEN3NEXT || arch == LLM_ARCH_QWEN35 || arch == LLM_ARCH_QWEN35MOE || arch == LLM_ARCH_CLOVER_MOE || arch == LLM_ARCH_QWEN4EXP ||
                                arch == LLM_ARCH_ZONOS3) {
                         // Key the filters on which tensors the FILE actually has, not on
                         // layer arithmetic alone. A head-only export carries just the MTP

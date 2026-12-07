@@ -902,6 +902,12 @@ static const char * fdg_unsupported(const ggml_tensor * dst, const int min_t, co
     if (dst->src[4] != nullptr || max_bias != 0.0f || softcap != 0.0f) {
         return "sinks/alibi/softcap";
     }
+    // review-20261207 S10.1: with kv_rows (dst->src[5]) the op iterates the mask
+    // columns and reads K/V through the row list; this kernel reads rows
+    // 0..K->ne[1] directly. Reject so a kv_rows-capable kernel takes the op.
+    if (dst->src[5] != nullptr) {
+        return "kv_rows";
+    }
     if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst)) {
         return "dst type/layout";
     }

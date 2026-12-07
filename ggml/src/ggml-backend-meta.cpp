@@ -3126,7 +3126,8 @@ struct ggml_backend_meta_context {
     bool skip_rebuild = false;
     struct meta_fp {
         int32_t op; int32_t type; void * data; void * buf;
-        int64_t ne[GGML_MAX_DIMS]; int64_t nb[GGML_MAX_DIMS];
+        int64_t ne[GGML_MAX_DIMS];
+        size_t  nb[GGML_MAX_DIMS]; // review-20261207 S10.4: ggml_tensor::nb is size_t - match its type (was int64_t, sign-compare warning at the fp_match cmp)
     };
     std::vector<meta_fp> fp;
 
@@ -6008,7 +6009,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                                    __func__, (size_t) cgraph->uid, tge->runs.size(),
                                    backend_ctx->tps, tge->covered, backend_ctx->n_subgraphs);
                     if (dprof) {
-                        static unsigned long long dprof_cap_ok = 0;
+                        // review-20261207 S10.4: dead dprof_cap_ok counter removed (declared, never read)
                         fprintf(stderr, "[DFLASH-PROF] tg-capture uid=%zu ok=1 runs=%zu lanes=%zu covered=%zu/%zu us=%lld\n",
                                 (size_t) cgraph->uid, tge->runs.size(), backend_ctx->tps,
                                 tge->covered, backend_ctx->n_subgraphs,

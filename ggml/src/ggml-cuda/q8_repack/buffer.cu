@@ -573,6 +573,35 @@ void ggml_cuda_repack_set_tensor_async(int device, cudaStream_t stream,
     }
 }
 
+// ---- partial-write staging --------------------------------------------------
+// The meta splitter under -sm tensor delivers lane slices as partial writes.
+// Accumulate them into a persistent per-device host staging buffer - grown on
+// demand, never zero-filled, never freed between tensors - then repack once
+// complete. Two measured wrong shapes for this path: a fresh zero-filled vector
+// per lane tensor (~74 s of a 96 s MoE load: ~35 GB of value-init), and
+// streaming segments to the device scratch (207 s: tens of thousands of tiny
+// pageable H2D driver round-trips). The segments must stay host-side and cheap;
+// the tensor uploads once.
+// Completed tensors go to the DEVICE repack path - one big async H2D of
+// canonical bytes from pinned staging plus the repack kernel, the same
+// machinery that put -sm layer loads at vanilla parity. Two pinned slots per
+// device, event-guarded, so the next tensor's segments never overwrite an
+// upload still in flight. (Streaming individual segments there instead
+// measured 207 s - the granularity matters, not the path.)
+// review-20261207 S6: these declarations moved UP ahead of
+// ggml_cuda_repack_async_release, whose barrier now drains the stage events.
+struct repack_dev_staging {
+    uint8_t *    buf     = nullptr;   // pinned
+    size_t       cap     = 0;
+    const void * key     = nullptr;
+    size_t       filled  = 0;
+    cudaEvent_t  ev      = nullptr;
+    bool         ev_live = false;
+};
+static std::mutex s_stage_mutex;
+static repack_dev_staging s_stage[GGML_CUDA_MAX_DEVICES][2];
+static int s_stage_turn[GGML_CUDA_MAX_DEVICES] = {};
+
 bool ggml_cuda_repack_try_release_scratch(int device) {
     // The scratch is sized to the largest repacked tensor of this device, which on a MoE layer split is a whole expert tensor.
     // Compute reserves run before the first graph compute, so an allocation that fails for lack of VRAM can retry after this frees it.
@@ -602,6 +631,25 @@ void ggml_cuda_repack_async_release(int device) {
             }
         }
     }
+    // review-20261207 S6: staged uploads (repack_stage_write) record their events
+    // on s_upl_stream[dev] too, and the repack kernels run on that stream. The
+    // s_upl drain above never touched the s_stage slots, and the scratch == nullptr
+    // early return below skips even the implicit sync of cudaFree - a staged H2D +
+    // repack kernel still in flight could then read freed scratch. Drain the stage
+    // events AND hard-sync the upload stream BEFORE any early return.
+    {
+        std::lock_guard<std::mutex> lock(s_stage_mutex);
+        for (int k = 0; k < 2; k++) {
+            repack_dev_staging & d = s_stage[device][k];
+            if (d.ev_live) {
+                CUDA_CHECK(cudaEventSynchronize(d.ev));
+                d.ev_live = false;
+            }
+        }
+    }
+    if (s_upl_stream[device] != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(s_upl_stream[device]));
+    }
     if (s_async[device].scratch == nullptr) {
         return;
     }
@@ -617,32 +665,9 @@ void ggml_cuda_repack_async_release(int device) {
     }
 }
 
-// ---- partial-write staging --------------------------------------------------
-// The meta splitter under -sm tensor delivers lane slices as partial writes.
-// Accumulate them into a persistent per-device host staging buffer - grown on
-// demand, never zero-filled, never freed between tensors - then repack once
-// complete. Two measured wrong shapes for this path: a fresh zero-filled vector
-// per lane tensor (~74 s of a 96 s MoE load: ~35 GB of value-init), and
-// streaming segments to the device scratch (207 s: tens of thousands of tiny
-// pageable H2D driver round-trips). The segments must stay host-side and cheap;
-// the tensor uploads once.
-// Completed tensors go to the DEVICE repack path - one big async H2D of
-// canonical bytes from pinned staging plus the repack kernel, the same
-// machinery that put -sm layer loads at vanilla parity. Two pinned slots per
-// device, event-guarded, so the next tensor's segments never overwrite an
-// upload still in flight. (Streaming individual segments there instead
-// measured 207 s - the granularity matters, not the path.)
-struct repack_dev_staging {
-    uint8_t *    buf     = nullptr;   // pinned
-    size_t       cap     = 0;
-    const void * key     = nullptr;
-    size_t       filled  = 0;
-    cudaEvent_t  ev      = nullptr;
-    bool         ev_live = false;
-};
-static std::mutex s_stage_mutex;
-static repack_dev_staging s_stage[GGML_CUDA_MAX_DEVICES][2];
-static int s_stage_turn[GGML_CUDA_MAX_DEVICES] = {};
+// (repack_dev_staging + s_stage/s_stage_turn declarations live above
+//  ggml_cuda_repack_try_release_scratch now - review-20261207 S6 moved them so
+//  the async-release barrier can drain the stage events.)
 
 // Accumulate n_copies strided segments of canonical bytes (segment i: `size`
 // bytes from data + i*stride_data into tensor offset + i*stride_tensor) in the

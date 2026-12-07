@@ -1964,7 +1964,6 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         const char * e = getenv("GGML_SCHED_STABLE_UID");
         return e != NULL && atoi(e) != 0;
     }();
-    uint64_t whole_h = 0;
     if (s_stable_uid) {
         uint64_t h = 1469598103934665603ULL; // FNV-1a 64
         auto mix = [&h](uint64_t v) {
@@ -2037,7 +2036,6 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 mix((uint64_t) (uintptr_t) graph->nodes[i]->src[s]);
             }
         }
-        whole_h = h;
         graph->uid = 0;
         for (int i = 0; i < ggml_backend_sched::UID_CACHE_SIZE; i++) {
             if (sched->uid_cache[i].hash == h && h != 0) {
@@ -3723,13 +3721,13 @@ enum ggml_status ggml_backend_sched_graph_compute(ggml_backend_sched_t sched, st
     return err;
 }
 
-static int64_t g_st_t_alloc = 0, g_st_t_splits = 0, g_st_n = 0, g_st_splits_sum = 0, g_st_nodes_sum = 0;
-static int64_t g_st_t_reset = 0;
+// review-20261207 S10.4: dead GGML_SCHED_TIMING accumulators removed (defined but
+// never read); g_st_n is the only one with live readers.
+static int64_t g_st_n = 0;
 
 enum ggml_status ggml_backend_sched_graph_compute_async(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     GGML_ASSERT(sched);
     static const bool st_on = [] { const char * e = getenv("GGML_SCHED_TIMING"); return e && atoi(e) != 0; }();
-    const int64_t t0 = st_on ? ggml_time_us() : 0;
     if (!sched->is_reset && !sched->is_alloc) {
         ggml_backend_sched_reset(sched);
     }

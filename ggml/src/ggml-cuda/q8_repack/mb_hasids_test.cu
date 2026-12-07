@@ -2,6 +2,16 @@
 // GEMM bit-diff: repacked mmq_gemm_repacked*<true,...> vs stock mmq-id (mul_mat_q with
 // ids_dst/expert_bounds + MoE tile map), on IDENTICAL input bytes at routed-token widths.
 //
+// review-20261207 S10.3 STALENESS NOTE (do not build as-is): this harness calls
+// mmq_build_tile_map<<<...>>> / MMQ_TILE_MAP_THREADS (see ~L173), which were REMOVED
+// from the tree in the v110 master-sync merge. The current tile-map mechanism is the
+// static kernel gkq_moe_tile_map in ggml/src/ggml-cuda/gcn-q8-gemm.cu (~L2257), not
+// callable from outside that TU. The file is therefore EXCLUDED from every build by
+// ggml/src/ggml-cuda/CMakeLists.txt (the q8_repack/*_test.cu EXCLUDE REGEX, ~L120-123)
+// and a standalone hipcc build of it will fail to compile until it is re-targeted at
+// gkq_moe_tile_map or the tile-map call is dropped. Kept for the bit-diff methodology
+// notes below; NOT part of any CI or library build.
+//
 // Feeds the same logical matrix (src1 fp32 -> q8_1 D4 bytes quantized ONCE on the host,
 // bit-mirror of quantize_mmq_q8_1<DS_LAYOUT_D4>, quantize.cu:908) and the same Q8_0
 // expert weights (canonical blocks for stock, repack_q8_0_host byte permutation for the
