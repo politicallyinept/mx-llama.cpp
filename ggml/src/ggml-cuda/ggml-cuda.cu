@@ -7848,7 +7848,24 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         // The repack upload scratch lives only between model load and the first
         // compute; once released this is a single pointer test.
         ggml_backend_cuda_context * ctx0 = (ggml_backend_cuda_context *) backend->context;
-        ggml_cuda_repack_async_release(ctx0->device);
+        // crashfix-2ac3590102: skip the release while an OUTER token capture
+        // (whole-token graph, ThreadLocal mode - ggml_backend_cuda_token_capture_begin)
+        // is recording on this thread. The review-20261207 S6 barrier inside
+        // ggml_cuda_repack_async_release issues blocking cudaEventSynchronize /
+        // cudaStreamSynchronize, which are illegal during capture: the first
+        // --spec-type draft-mtp completion aborted with "ROCm error: operation
+        // not permitted when stream is capturing" (q8_repack/buffer.cu:651
+        // hipStreamSynchronize(s_upl_stream[device])) from a nested subgraph
+        // graph_compute under the fast-draft token capture. Skipping is safe
+        // and preserves the S6 guarantee: staged uploads are load-time only,
+        // the first (uncaptured, warmup-first) compute already drained them
+        // and freed the scratch, and no free can run while the call is
+        // skipped. The barrier itself is unchanged - still explicit, still
+        // drains the stage events and syncs the upload stream before the
+        // early return, at every uncaptured compute.
+        if (!g_cuda_outer_capture) {
+            ggml_cuda_repack_async_release(ctx0->device);
+        }
     }
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
