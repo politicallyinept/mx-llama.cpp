@@ -84,5 +84,5 @@
 ## 5. Sequencing + labor
 
 1. Subagents (CPU): per-file-group conflict resolution + invariants grep + clean build (est. half day)
-2. Brad/me: Phase A-C on GPU (est. half day; Phase A alone ~1h)
+2. Operator/me: Phase A-C on GPU (est. half day; Phase A alone ~1h)
 3. After gates: rebase the three D3 upstream-PR candidates (nranks-3 twoshot, Q4_0 repack entry, dense-MXFP4 mode) onto the merged tree and submit - the prec-policy discussion shows upstream moving fast; submit before they restructure again
