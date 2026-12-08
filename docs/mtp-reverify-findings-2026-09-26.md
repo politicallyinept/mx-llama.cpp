@@ -1,3 +1,5 @@
+> **SUPERSEDED-BY (2026-12-08):** September snapshot on a retired branch/binary (`perf/w4a4-dot8-gfx906`, build-10956 era); the MTP head was re-adopted 20261207 (MY-OPEN-ITEMS addendum 68). Kept as a historical record; body not rewritten. Current state: `docs/current_state.md`; measurement record: `docs/BENCH.md`.
+
 # MTP lossless re-verification + fix (2026-09-25/26)
 
 **Slot A brief** (`docs/mtp-reverify-brief.md`). Box mi50 (3x MI50, gfx906),

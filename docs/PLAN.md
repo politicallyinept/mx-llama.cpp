@@ -1,60 +1,53 @@
-# mx-llama.cpp → 123B-dense-ft-v2 q4_0 on 3× MI50 (gfx906, ROCm 7.14)
+# Forward Plan
+**Date:** 2026-12-08 · Supersedes the 2026-09 plan (disposition table at bottom; the
+verbatim September text is preserved in git history — parent of this rewrite).
+State index: `docs/current_state.md`. Open-item canonical list: workstation
+`~/workspace/MY-OPEN-ITEMS.md`.
 
-Status: PLANNING (awaiting fork-analysis + bench-matrix subagent outputs, then SSH key)
+## In flight
+- **KV sweep** [per 2026-12-08 mission brief; no ledger pointer located — pointer UNVERIFIED].
+- **i8narrow correctness closure** — m3-i8narrow-q40 gate-ON arm measured +19.5% pp4096 /
+  +15.6% tg256, but gate-ON and control smoke outputs are degenerate repeats → NOT
+  adoption-grade until greedy-identity + ≥80-token coherence probe closes on the current
+  tip (build 13380). → MY-OPEN-ITEMS §97 addendum 86.
+- **A2 DSpark KLD lane** — divergence reproduces at tip (greedy first-divergence token 1/3,
+  spec live, acceptance 0.669/0.603); next session: KLD + upstream-control +
+  kernel-routing-log; keep the ledger warning, do NOT un-flag; n-max 1 is not a remedy.
+  → MY-OPEN-ITEMS §96 addendum 85.
 
-## Goal
-Tune the mx-llama.cpp fork for 123B-dense-ft-v2 (ML-123B-base-Instruct-2407 arch) q4_0
-on 3× MI50 32GB, ROCm/HIP backend, comparing `-sm layer` vs `-sm tensor`. All work lands
-in local Gitea (root/mx-llama.cpp) with benchmark evidence.
+## Queued
+- **taskL4 Q8_0 DFlash2 chat entry live load test** on build 13380 — QUEUED (separate GPU
+  agent; not run as of 2026-12-08; do not claim it ran). Determines whether the draft-load
+  OOM at `-c 65536` TP2 is binary-independent VRAM capacity or a real regression. If it
+  fails again the entry stays out and that is documented as intentional.
+  → `taskL4-LEDGER.md` §4.3/§4.5/§5.2/§7.1; `docs/reviews/REVIEW-LEDGER.md` 2026-12-08
+  addendum.
+- **B1 units audit** [per 2026-12-08 mission brief; no repo/ledger pointer found —
+  details UNVERIFIED].
+- **D5 config validator** [per 2026-12-08 mission brief; no repo/ledger pointer found —
+  details UNVERIFIED].
+- **Optional history rewrite** (filter-repo / metadata scrub) — optional; requires human
+  approval before any push or rewrite.
 
-## Fixed facts
-- Hardware: 3× MI50 32GB (gfx906), ROCm 7.14, PCIe. 96GB total VRAM.
-- Model: 123B-dense-ft-v2 q4_0 = 69.32GB (split GGUF dir from bartowski).
-  Arch: 88 layers, 96 attn heads, 8 KV heads (GQA), head_dim 128, hidden 12288,
-  intermediate 28672, vocab 32768, rope 1M, max_pos 131072. Dense Mistral.
-- VRAM math @ full offload: 69.32/3 = 23.1GB weights + KV + compute per GPU.
-  KV f16 @ 32k ctx ≈ 2.0GB total (8 KV heads × 128 × 88 layers × 2(K+V) × 2B × 32768
-  = 2.147e9 B ≈ 2.0GiB) → tiny thanks to GQA-8. Headroom is comfortable (~7-8GB/GPU).
-- Fork runtime requirements (FEATURES.md): `-lm dio` (mmap hangs),
-  GGML_ENABLE_CUSTOM_AR=1, HSA_FORCE_FINE_GRAIN_PCIE=1, GPU_MAX_HW_QUEUES=8,
-  HSA_OVERRIDE_GFX_VERSION=9.0.6 if the ROCm 7.14 runtime is trimmed.
-- Build: cmake -DGGML_HIP=ON -DGGML_HIP_GRAPHS=ON -DGGML_HIP_RCCL=ON
-  -DAMDGPU_TARGETS=gfx906 -DLLAMA_OPENSSL=ON -DHIP_COMPILER=clang
-  -DCMAKE_CXX_FLAGS="-O3 -Wno-unused-command-line-argument"
+## Standing constraints (still in force)
+- Upstream-PR discipline: any upstream PR must be human-authored by the user; agents only
+  prepare patches (ASCII style, no auto-PR). [carried from September plan]
+- Every perf claim needs a measured baseline vs control; root-cause/verify first.
+  [carried from September plan]
+- Ledger discipline: BENCH.md + task-star LEDGERs are append-only historical records.
+- Privacy-scrub rules of `0c7fa2328e` apply to every doc change (no LAN IPs, no home-dir
+  usernames; `~` / REDACTED placeholders).
 
-## Repo state
-- Gitea root/mx-llama.cpp master = 1f4cdc5 (our Aug-22 merge of upstream 3f545be + brace fix)
-- Fork upstream has since: merged llama.cpp b10760 itself (0fdda7f1d, Sep 2) and added
-  gfx906 work through Sep 7 (50d5fdeb HEAD), incl.:
-  - 2e9d29fe7 q8_repack gfx906 path for IQ4_NL/Q6_K/Q4_K/Q5_K (prefill) — NOT q4_0
-  - b8baef09f fused K-quant + IQ4_NL MoE up/gate mat-vec on gfx906 (+6-8% decode)
-  - 50d5fdeba fused MoE witness safety under parallel meta dispatch
-  (MoE-focused commits are inert for dense Mistral; K-quant mat-vec fusion is relevant
-  background for our q4_0 work.)
-- DECISION (pending): re-point Gitea master to fork 50d5fdeb (their upstream merge is
-  authoritative), keep 1f4cdc5 on an archive branch. Avoids duplicate-merge conflicts.
-
-## Tuning opportunity (hypothesis)
-Fork's kernel work is q8_0/K-quant-centric. 123B-dense-ft q4_0 decode (batch 1 mat-vec) and
-prefill (mmq) on gfx906 have no fork-specific tuning yet. Levers:
-1. mmq tile config for q4_0 at our N,K shapes (row length 12288 / 28672 / 32768 vocab).
-2. q8_repack-style path for q4_0 (fork did Q4_K etc. — q4_0 structurally simpler).
-3. -sm tensor viability: 96 heads / 3 GPUs = 32 per GPU ✓ but 8 KV heads / 3 ✗ —
-   behavior TBD by fork-analysis agent (replicate? error?).
-4. AllReduce: hidden 12288 × f32 = 49KB/msg per layer ×88 — custom AR should cover.
-
-## Phases
-- P0 sync Gitea master to fork 50d5fdeb; push branch gfx906-w4a4 off it.
-- P1 SSH onto MI50 box: env audit (ROCm 7.14 gfx906 detection, disk space for 70GB),
-  build baseline binaries (fork @50d5fdeb + upstream llama.cpp control).
-- P2 download bartowski Q4_0 split dir (69.32GB) — hf CLI or aria2c.
-- P3 run bench matrix (subagent-designed harness) — establishes layer vs tensor, fa,
-  KV quant, batch, env toggles, ctx scaling baselines.
-- P4 quality gate: determinism + greedy-output parity between split modes.
-- P5 tuning iterations on q4_0 kernels; every change re-benched against P3 baseline.
-- P6 land tuned branch in Gitea with BENCH.md results doc.
-
-## Constraints
-- Upstream llama.cpp AGENTS.md: our private-Gitea commits are exempt; any upstream PR
-  must be human-authored by Brad (we only prepare patches, ASCII style, no auto-PR).
-- Every perf claim needs a measured baseline vs control (Brad: root-cause/verify first).
+## Disposition of the 2026-09 plan (nothing deleted — each item marked)
+| September-plan item | Disposition |
+|---|---|
+| Goal: tune fork for 123B-dense-ft-v2 q4_0 on 3× MI50, `-sm layer` vs `-sm tensor` | SUPERSEDED as a planning goal — program moved on; the layer-vs-tensor question was re-answered repeatedly since (BENCH §83 corrected TP matrix, §87 tensor sharding activated); measurement record lives in BENCH.md §30+ |
+| Fixed facts (hardware, model arch, VRAM math, runtime env, cmake flags) | SUPERSEDED as planning inputs — historical rig/model facts; current fleet facts are in `docs/current_state.md` §1 |
+| Repo state (Gitea master @ `1f4cdc5`, fork @ `50d5fdeb`) | SUPERSEDED — current lineage is `merge-int4-noquant-20261207` @ `114d7c1d83` (current_state §1) |
+| DECISION: re-point Gitea master to fork `50d5fdeb` | DONE/superseded by later syncs — see BENCH §41 (post-upstream-merge baseline) and later merge records |
+| Tuning lever 1 (mmq tile config for q4_0) | SUPERSEDED — Q4_0 repack/tiled-gate work shipped since (README flag table; MY-OPEN-ITEMS addenda 70–71) |
+| Tuning lever 2 (q8_repack-style path for q4_0) | SUPERSEDED — same Q4_0 repack lineage; tile-table port measured neutral (BENCH §88) |
+| Tuning lever 3 (`-sm tensor` viability) | SUPERSEDED — answered: tensor sharding activated with one-line fix, peer-write loses to RCCL ring (BENCH §87) |
+| Tuning lever 4 (AllReduce / custom AR) | SUPERSEDED — custom AR active on fleet; bf16 wire port neutral at TP2; transport gap decomposed (BENCH §86, §89; addendum 85 CHECK 1) |
+| Phases P0–P6 | SUPERSEDED — planning phases served their purpose; everything after them is recorded in BENCH.md (§30+) and the campaign LEDGERs |
+| Constraints (upstream-PR authorship; measured baselines) | STILL IN FORCE (see standing constraints above) |

@@ -1,3 +1,5 @@
+> **SUPERSEDED-BY (2026-12-08):** plan executed — the merge deployed 2026-09-26 (BENCH §41) and the program lineage has since moved to INT4-noquant (fleet build 13380 @ `114d7c1d83`). Kept as a historical record; body not rewritten. Current state: `docs/current_state.md`.
+
 # Upstream Merge Plan: ggml-org master -> gfx906-production-123b
 
 **Date:** 2026-09-26 · **Status:** PLANNED (not started)

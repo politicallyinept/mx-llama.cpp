@@ -791,3 +791,42 @@ CROSS-CUTTING NOTES FOR THE REVIEWER
 ================================================================================
 END taskREVIEW-LEDGER
 ================================================================================
+
+================================================================================
+ADDENDUM 2026-12-08 — taskL4 Q8_0 DFlash2 CHAT ENTRY: RESOLUTION STATUS
+(CPU-only docs pass: no GPU work, no config change, no build; append-only)
+================================================================================
+
+REVIEWER CLAIM
+  taskL4 (2026-11-16 fleet config update, then-fleet binary ab115415bf) recorded
+  that the Qwen3.8-27B Q8_0 DFlash2 chat entry failed to load — draft-model OOM
+  ("allocating 1033.21 MiB on device 1: cudaMalloc failed: out of memory" ->
+  "failed to load draft model Qwen3.8-27B-DFlash2-Q4_0.gguf") at -c 65536 TP2,
+  reproducible at the ORIGINAL config too (taskL4-LEDGER.md §4.3, §4.5) — and the
+  entry was reverted (§5.2: "Entry restored to pre-L4 state"). Open item §7.1
+  demanded a shape decision. No resolution record existed since; the external
+  reviewer flagged this as UNRESOLVED.
+
+VERIFIED LIVE STATE (2026-12-08, CPU-only checks)
+  - The entry is ABSENT from the current /llama-swap/config.yaml (no Qwen3.8-27B
+    Q8_0 DFlash2 chat entry among the served entries; 21 entries served).
+  - The fleet binary has moved on since ab115415bf: the llama-server macro now
+    points at /root/build-int4-ports/bin/llama-server = build 13380 @ 114d7c1d83
+    (BUILD-PROVENANCE.txt "SWAP 2026-12-08" section). The §4.5 failure is a
+    record about the OLD binary; the mechanism has NOT been retested on 13380.
+  - Replaced DE-FACTO by: Qwen3.8-27B-DFlash2-ownhead-adaptive (Q4_0 target +
+    DFlash2 ownhead-Q4_0 draft, LLAMA_DFLASH_ADAPTIVE=1 + LLAMA_DFLASH_SHALLOW=2,
+    champion re-baseline 2026-12-07, +17.9% tg8k vs fixed-4) and
+    Huihui-Qwen3.8-27B-abliterated (Q8_0 + draft-mtp, n-max 2).
+
+WHAT REMAINS
+  - A live load test of the Q8_0 DFlash2 shape on build 13380 is QUEUED (separate
+    GPU agent; had not run as of this addendum — do not claim it ran). Purpose:
+    determine whether the draft-load OOM at -c 65536 TP2 is binary-independent
+    VRAM capacity or a real regression since ab115415bf.
+  - If the test fails again, the entry STAYS OUT and that is documented as
+    intentional (de-facto superseded), not an oversight. If it passes, an owner
+    shape decision is still required before re-adoption (taskL4-LEDGER §7.1:
+    lower -c, q4_0 KV (-ctk/-ctv q4_0), or drafter placement change).
+
+STATUS: DE-FACTO SUPERSEDED · live load test QUEUED on 13380.
