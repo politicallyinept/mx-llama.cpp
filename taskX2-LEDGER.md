@@ -1,7 +1,7 @@
 # taskX2 — AR qwire prefill bench (first measurement ever)
 
 Date: 2026-11-15 (PST). Lane: X2. Branch: `int4-x2-qwire` @ b0230dc386 (tip 204739d62d + qwire port).
-Build: `/mnt/old/home/brad/builds/build-x2-qwire` (llama-server md5 f198f9896595376c2b7c29bcddead719).
+Build: `/mnt/old/home/REDACTED-USER/builds/build-x2-qwire` (llama-server md5 f198f9896595376c2b7c29bcddead719).
 Model: Qwen3.8-27B-Q4_0 + borrowed DFlash2 d4 (taskW3 stack). TP2 pair 1,2 (GPU0 quarantined).
 Data: `/root/taskX2/` (per-leg jsonl + witnesses), driver `/root/taskX2-drive.sh`, aggregator `/root/taskX2-agg.py`.
 
@@ -56,7 +56,7 @@ routing by itself. Hence the three-arm design in §3.
   (`-DGGML_HIP_RCCL=ON -DGGML_CUDA_NCCL=ON -Drccl_DIR=$TR/lib/cmake/rccl`, mirroring the
   CV-port build's cache) + disk guard fixed to measure the build-dir filesystem instead
   of `/` unconditionally (/ is at 98%; /mnt/old has 149G). Shared `mi50-build.sh`
-  untouched. Fresh dir `/mnt/old/home/brad/builds/build-x2-qwire`, TheRock amdclang++
+  untouched. Fresh dir `/mnt/old/home/REDACTED-USER/builds/build-x2-qwire`, TheRock amdclang++
   pinned (verified in CMakeCache), `BUILD-PROVENANCE.txt`: src_sha=b0230dc386, dirty=0.
   `librccl.so.1` linked (resolves from TheRock `_rocm_sdk_libraries` at runtime —
   witnessed from /proc/PID/maps per leg); `strings libggml-hip.so | grep -c "quantized

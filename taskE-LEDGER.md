@@ -4,7 +4,7 @@ Date: 2026-11-11 (PST). Performed with the already-built binary in this worktree
 no builds, no GPU work, no other files touched.
 
 ## Source
-- Path: /mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+- Path: /mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
 - Size: 2,056,414,816 bytes
 - sha256: c18e800daedc59ca68fd13b6a856d795746af6d399a9279ac6a277d1d422f87e
 - Arch KV: general.architecture = dflash (LLM_ARCH_DFLASH), 51 KV pairs, 81 tensors
@@ -12,15 +12,15 @@ no builds, no GPU work, no other files touched.
 
 ## Command (exact)
     /root/int4-noquant-wt/build/bin/llama-quantize --allow-requantize \
-      /mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q8_0.gguf \
-      /mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q4_0.gguf Q4_0
+      /mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q8_0.gguf \
+      /mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q4_0.gguf Q4_0
 
 Exit 0, no warnings/errors. Full stdout: taskE-logs/requant.log (untracked).
 llama-quantize reported: model size 1950.71 MiB (8.50 BPW) -> quant size 1033.21 MiB (4.50 BPW), 2.2 s.
 No fallback flags were needed (--tensor-type-file etc. not used).
 
 ## Output
-- Path: /mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
+- Path: /mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
 - Size: 1,094,346,336 bytes
 - sha256: 92d2e2d5755e8a7fcaff21a3152f67d2333f781200e190c0727db28c09f42677
 - Verified via gguf-py GGUFReader (header/metadata only, no tensor-data reads):

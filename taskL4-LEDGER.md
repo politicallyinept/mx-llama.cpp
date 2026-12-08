@@ -17,7 +17,7 @@ No repo changes; ledger-only commit; NOT pushed.
   GGML_CUDA_REPACK_Q8_0, GGML_CUDA_REPACK_Q8_0_STOCK_ACC, GGML_CUDA_W4A4_MIN_TOKENS,
   GGML_CUDA_FA_DOT8, LLAMA_DFLASH_ADAPTIVE, LLAMA_DFLASH_SHALLOW.
   (GGML_META_TG_INNER_PER_UID present but NOT adopted; stays OFF per H.)
-- Drafter file: /mnt/old/home/brad/models/DFlash2-Q4_0-ownhead-q4.gguf,
+- Drafter file: /mnt/old/home/REDACTED-USER/models/DFlash2-Q4_0-ownhead-q4.gguf,
   sha256 7920500c27e09edb99f46b02659c2074ad42c9619415323435f911b476f64578
   (byte-identical to /root/taskR/draft/ source; copied for path stability).
 

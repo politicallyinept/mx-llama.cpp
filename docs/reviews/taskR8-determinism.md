@@ -5,7 +5,7 @@ Date         : 2026-11-23 (runs 21:00-21:23 PST)
 Host         : mi50  (3x AMD MI50 32GB gfx906, ROCm LXC; ROCm0/1/2 live)
 Binary       : /root/build-g4p2b/bin/llama-server  (17888 B, 2026-11-17 13:16)
 Target       : /root/bench-quants/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
-Drafter      : /mnt/old/home/brad/models/DFlash2-Q4_0-ownhead-q4.gguf (STOCK, not pruned-v2)
+Drafter      : /mnt/old/home/REDACTED-USER/models/DFlash2-Q4_0-ownhead-q4.gguf (STOCK, not pruned-v2)
 Env          : /root/w4a4-env.sh (TheRock libs first on LD_LIBRARY_PATH)
 Champion     : --spec-type draft-dflash --spec-draft-n-max 4 -ctk q4_0 -ctv q4_0
                -ngl 99 -fa on --fit off -c 8192 -ub 1024 -t 16 -np 1 -lm dio

@@ -99,3 +99,9 @@ Build log: build-gate3.log; final: DONE, rocm_devices=3, 0 errors.
 2. vendored expert-bounds mm_ids_helper - preserves repack MoE GEMM.
 3. layer_inp_taps rename - preserves both tap persistence and TP staging.
 4. engram base-class restore - preserves V4.1 engram on the V4 graph loop.
+
+## History note (2026-12-07, external review item 11: cherry-pick twins)
+- 62b343a9 and dc43be2c share patch-id 94566e26c5e3a003d278a44b4a1b388ad8f55550 (same
+  change "spec: keep deferred prefill off when draft hidden rows live on the device",
+  committed 2026-12-04 / 2026-12-05); both are ancestors of INT4-noquant. Noted for
+  history hygiene only; no action taken.

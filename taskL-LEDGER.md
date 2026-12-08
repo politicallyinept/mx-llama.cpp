@@ -17,9 +17,9 @@ than its draft-time gain is a FAIL even if draft-fwd drops.
 
 ## 2. Drafter artifacts (no new requant needed)
 
-- Q8_0 control: /mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q8_0.gguf (2,056,414,816 B,
+- Q8_0 control: /mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q8_0.gguf (2,056,414,816 B,
   identical to incoai/Qwen3.8-27B-DFlash2-GGUF Qwen3.8-27B-DFlash2-Q8_0.gguf).
-- Q4_0 arm: /mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q4_0.gguf (1,094,346,336 B).
+- Q4_0 arm: /mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q4_0.gguf (1,094,346,336 B).
   Already on-box (2026-11-11, used by taskG3 A1 on the Q4_0-main stack). HF publishes only
   BF16/Q8_0/Q4_K_M for this drafter - no upstream Q4_0 - so this local file IS the standard
   Q4_0 requant. VERIFIED this session: 81 tensors, names+order identical to the Q8_0 file;

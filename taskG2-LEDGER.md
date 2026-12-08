@@ -120,7 +120,7 @@ repack path), and re-A/B spec-decode entries separately before widening.
   still reported DONE; B2-f16's same-second DONE at 03:10:59 predates the
   watcher and is unrelated). Watcher stopped and rewritten to TERM only
   llama-swap children after >=1500 s of zero llama-swap completion traffic.
-- Real user traffic (192.168.50.23, AsyncOpenAI -> ft-q38-27b) was
+- Real user traffic (REDACTED-LAN-IP, AsyncOpenAI -> ft-q38-27b) was
   never disturbed beyond the reload bounce noted above.
 
 ## Rollback

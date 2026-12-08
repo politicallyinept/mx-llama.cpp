@@ -1892,7 +1892,7 @@ build-merge binary carries the dense floor only per section 65-era
 validation; any MoE floor claim must come from a build at/after
 or its scrubbed descendant 2992b4275.
 
-## 67. NVFP4 repack port, Phase 0: identity sealed exact on CPU; NO-GO for Phase 1 (2026-10-21, branch perf/int4-next-20261021, seals/seal_nvfp4_identity.cc, /home/brad/workspace/nvfp4-phase0/)
+## 67. NVFP4 repack port, Phase 0: identity sealed exact on CPU; NO-GO for Phase 1 (2026-10-21, branch perf/int4-next-20261021, seals/seal_nvfp4_identity.cc, ~/workspace/nvfp4-phase0/)
 
 Phase 0 (CPU-only, per plan; full note + per-regime tables in the workspace
 dir): the E2M1 x UE4M3 integer identity for an NVFP4 repack path is derived,

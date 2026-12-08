@@ -135,7 +135,7 @@ paths untouched.
 ### GAUNTLET (Slot A — runs on /root/build-w4a4/bin, NOT production)
 
 Model: 123B-dense-ft 123B Q4_0 repack:
-`MON=/mnt/old/home/brad/models/123B-dense-ft-v2-Q4_0/123B-dense-ft-v2-Q4_0-00001-of-00002.gguf`
+`MON=/mnt/old/home/REDACTED-USER/models/123B-dense-ft-v2-Q4_0/123B-dense-ft-v2-Q4_0-00001-of-00002.gguf`
 Env (prod stack, same as baseline-plx.sh): `source /root/therock-venv/bin/activate;
 export LD_LIBRARY_PATH=/opt/rocm-7.2.3/lib HSA_XNACK=0 GGML_ENABLE_CUSTOM_AR=1
 HSA_FORCE_FINE_GRAIN_PCIE=1 GPU_MAX_HW_QUEUES=8 GGML_TP_AR_SKIP_XBAR=1

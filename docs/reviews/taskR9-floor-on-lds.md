@@ -8,7 +8,7 @@ My cards     : ROCm0 + ROCm1 ONLY (ROCm2 never touched; observed idle throughout
 Binary       : /root/build-g4p2b/bin/llama-server  md5 c93c4df35191af8416b85c81ff32fa77
                BUILD-PROVENANCE: src_sha 94d1dbaa38de72600000c9b080dbe2eda43b6631, dirty_files=0
 Target       : /root/bench-quants/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf (16.3 GB)
-Drafter      : /mnt/old/home/brad/models/DFlash2-Q4_0-ownhead-q4.gguf (STOCK, 2.85 GB)
+Drafter      : /mnt/old/home/REDACTED-USER/models/DFlash2-Q4_0-ownhead-q4.gguf (STOCK, 2.85 GB)
 Env          : /root/w4a4-env.sh (TheRock libs first on LD_LIBRARY_PATH)
 Placement    : --device ROCm0,ROCm1 -devd ROCm0 -sm tensor
 Flags        : --spec-type draft-dflash --spec-draft-n-max 4 -ctk q4_0 -ctv q4_0 -ngl 99

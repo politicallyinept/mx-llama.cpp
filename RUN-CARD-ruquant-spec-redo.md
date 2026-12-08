@@ -6,9 +6,9 @@ while authoring this card. When a GPU window opens, execute legs 5-7 verbatim: z
 further design work is required.
 
 Canonical program refs:
-- /home/brad/.hermes/skills/gfx906-w4a4-program/references/ruquant-h2h-2026-11-05.md
-- /home/brad/.hermes/skills/gfx906-w4a4-program/references/foreign-fork-h2h.md
-- /home/brad/workspace/ruquant-bench/RESULTS-h2h.md (mi50 copy: /root/ruquant-bench/RUN-PLAN.md)
+- ~/.hermes/skills/gfx906-w4a4-program/references/ruquant-h2h-2026-11-05.md
+- ~/.hermes/skills/gfx906-w4a4-program/references/foreign-fork-h2h.md
+- ~/workspace/ruquant-bench/RESULTS-h2h.md (mi50 copy: /root/ruquant-bench/RUN-PLAN.md)
 
 ## 0. Why this redo exists
 
@@ -30,7 +30,7 @@ a harness acceptance-math artifact, explains the 0.230/1.46 figure outright.
 | rq W4A4 target (OST+GPTQ) | /root/bench-quants/ruquant/Qwen3.8-27B-W4A4-OST-GPTQ-wg64-rb4.gguf | 17190149440 | b1015b212068a2838f23a68985065352e337d9e4e0f40abab3832e610a6a5ef8 |
 | rq DFlash2 drafter, CONVERTED (W4A4H) | /root/bench-quants/ruquant/Qwen3.8-27B-DFlash2-W4A4H-drafter-rb4.gguf | 2654431456 | b174a526c134a5b2a68b13a239bae961e6c14b81b5ebf43670c86ed90adc6ad2 |
 | stock Q4_0 target (unsloth) | /root/bench-quants/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf | 16348767968 | 5eb1de39e9b42aa7f99f1a4fe149d1952cc8103c698cf380b15a43d47e72b7c7 |
-| stock DFlash2 drafter Q8_0 (z-lab/incoai original) | /mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q8_0.gguf | 2056414816 | c18e800daedc59ca68fd13b6a856d795746af6d399a9279ac6a277d1d422f87e |
+| stock DFlash2 drafter Q8_0 (z-lab/incoai original) | /mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q8_0.gguf | 2056414816 | c18e800daedc59ca68fd13b6a856d795746af6d399a9279ac6a277d1d422f87e |
 | DFlash2 drafter Q4_K_M (unconverted, NOT used) | /root/bench-quants/dflash/Qwen3.8-27B-DFlash2-Q4_K_M.gguf | 1143006560 | ebd3a84f4fd056af9870401ef3b7ae8cd78020ffb78393fb0c3acd2273725d12 |
 
 Both ruquant GGUFs match /root/bench-quants/ruquant/SHA256SUMS exactly (published
@@ -51,7 +51,7 @@ $ ... Qwen3.8-27B-DFlash2-Q4_K_M.gguf   (unconverted: NO ruquant.* keys)
 
 The header-KV dumper is inline in section 4 (W2).
 
-/mnt/old/home/brad/models/rq-probe/ also holds conv-rtn.gguf (16516541600 B, RTN-only
+/mnt/old/home/REDACTED-USER/models/rq-probe/ also holds conv-rtn.gguf (16516541600 B, RTN-only
 convert, NOT the OST+GPTQ file) and moe-w4a4-test.gguf (20836243232 B). Neither is
 used by this redo.
 
@@ -320,7 +320,7 @@ the z-lab drafter borrows the target lm_head and cannot be pinned under TP):
 ```bash
 BIN=/root/int4-noquant-wt/build/bin
 M=/root/bench-quants/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
-D=/mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+D=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
 source /root/w4a4-env.sh
 export GGML_CUDA_ALLREDUCE=internal GGML_CUDA_REPACK_KQUANT=0 GGML_GDN_COLTHREAD=1
 export HIP_VISIBLE_DEVICES=$DEVS HSA_KERNARG_POOL_SIZE=67108864 GPU_MAX_HW_QUEUES=8
