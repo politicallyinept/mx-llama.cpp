@@ -501,9 +501,17 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 return 2;
             case 2:
             case 3:
-                return type == GGML_TYPE_Q3_K ? 1 : 2;
             case 4:
-                return type == GGML_TYPE_Q6_K? 1 : 2;
+                // Width-invariance fix (q6k-widthfix, external review item 9): the v110
+                // merge dropped Q3_K (ncols_dst 2-3) and Q6_K (ncols_dst 4) to 1 warp.
+                // The widthinv probe (/root/taskABC/q6k-widthinv/REPORT.md) showed 1-warp
+                // geometry breaks bit-exactness vs width-1 at exactly those cells
+                // (Q6_K@4: 36-66% of columns differ, up to 524288 ULP; Q3_K@2-3 K=8192:
+                // 60%, 2048 ULP), while the pre-merge 2-warp geometry (bc9719f952) was
+                // memcmp-exact (live greedy verify width 4 vs 1 diverged on the fleet
+                // Q6_K LM head). Restore 2 warps for exactly those three cells; every
+                // other cell stays as the tip has it (incl. Q8_0@5 and widths 6-8).
+                return 2;
             case 5:
                 // On gfx906, Q8_0 5-column MMVQ needs the same warp topology
                 // as <=4 columns to keep batched greedy MTP verification exact.
