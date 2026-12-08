@@ -3050,18 +3050,26 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         // handles the single-head, non-shared-KV draft path (qwen35 / qwen35moe): the
         // chain_heads (multi-head) and is_mem_shared (gemma4) paths keep upstream's native
         // per-chunk prefill unchanged.
-        // dev_rows also keeps the native per-chunk path: the context fills and re-arms the
-        // pre-norm accum only inside the !write_h_nextn host-extraction block in
-        // src/llama-context.cpp (write_h_nextn == cparams.embeddings_nextn_dev &&
-        // h_nextn_dev), so under dev_rows the accum is never filled. A deferred replay would
-        // then feed every buffered chunk the device h rows of the LAST prefill ubatch -
-        // stale hidden for all earlier chunks, degraded draft acceptance on multi-chunk
-        // prompts. Gating the feature off here (before the accum arm below) leaves the
-        // feature intact for the host-extraction modes; the process() re-arm is transitively
-        // gated because it requires deferred_prefill.
-        deferred_prefill = n_seq == 1 && !is_mem_shared && !chain_heads && !dev_rows;
+        // dev_rows no longer excludes the feature (fix 2026-12-07, review item 8): the
+        // context fills the position-indexed pre-norm accum from the host extraction of
+        // t_h_nextn even while the device rows are active (src/llama-context.cpp: the
+        // extraction block runs whenever the accum routes the ubatch, re-armed on each
+        // fresh prompt), so the deferred replay reads fresh per-position hidden for every
+        // buffered chunk instead of the device buffer's last-ubatch rows. The device rows
+        // keep serving the decode catch-up; the replay injects host rows via
+        // set_embd_state and decode resumes on the device rows afterwards.
+        deferred_prefill = n_seq == 1 && !is_mem_shared && !chain_heads;
         if (const char * env = std::getenv("LLAMA_MTP_DEFERRED_PREFILL")) {
+            // Real kill switch everywhere: =0 forces the native per-chunk path.
             deferred_prefill = deferred_prefill && (std::strcmp(env, "0") != 0);
+        }
+        if (dev_rows) {
+            // Under device-rows the fixed deferred path is OPT-IN until the fleet A/B
+            // (taskABC/deferpp-fix, review item 8) is signed off: unset keeps the
+            // default path unchanged (native per-chunk). Host-rows models keep the
+            // historical default ON. =1 enables the fixed deferred path here.
+            const char * env = std::getenv("LLAMA_MTP_DEFERRED_PREFILL");
+            deferred_prefill = deferred_prefill && env && std::strcmp(env, "0") != 0;
         }
         {
             // Default ON (unset or non-zero = enabled, =0 escape hatch). Evidence
@@ -3079,8 +3087,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             // position-indexed host buffer so the whole prompt hidden survives across
             // decode calls without a per-chunk synchronize. The prefill process() calls
             // (before begin()) then only buffer their tokens; begin() replays them into
-            // the draft context in one pass. Single-request scope for now (the buffer is
-            // cleared after the first replay; re-arming per request is a follow-up).
+            // the draft context in one pass. Single-request scope per replay; the
+            // LLAMA_MTP_DEFERRED_REARM re-arm (default ON) keeps the buffer alive and
+            // re-arms routing at the start of each new prompt prefill.
             const int32_t n_ctx_tgt = (int32_t) llama_n_ctx(ctx_tgt);
             prefill_accum_base = llama_set_embeddings_pre_norm_accum(ctx_tgt, n_ctx_tgt);
             if (prefill_accum_base == nullptr) {
@@ -3093,7 +3102,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
-        // The deferred prefill replay reads host rows from the pre-norm accum, which the device rows would bypass, so they are turned on once it has run.
+        // Device rows serve the decode catch-up in both modes. The deferred replay reads
+        // host rows from the pre-norm accum, which the context fills in parallel with the
+        // device rows (accum routing), so dev_rows stays on for deferred prefill too.
         if (!deferred_prefill) {
             set_dev_rows();
         }
@@ -3348,19 +3359,19 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_set_mtp_prefill_kv_only(ctx_dft, true);
         }
 
-        // With dev_rows the replay feeds the MTP head from the target's device h-row
-        // buffer (process_decode ignores h_tgt_in and uses set_embd_state_row), so a
-        // null host accum base is NOT a failure in that mode. The old check treated it
-        // as one: after the first request disarms the accum (rearm path below), the
-        // context-side re-arm can never run under dev_rows (it lives inside the
-        // !write_h_nextn host-extraction block in llama-context.cpp), so every request
-        // after the first "failed" here and latched MTP off for the process lifetime.
-        bool ok = base != nullptr || prefill_chunks.empty() || dev_rows;
+        // The replay always feeds the MTP head from the host accum (h_tgt_in), also under
+        // dev_rows: the context fills the accum from the host extraction of t_h_nextn in
+        // parallel with the device rows, and h_nextn_dev only ever holds the LAST ubatch's
+        // rows. The old dev_rows special case (ok even with a null base, replay reading the
+        // device buffer via set_embd_state_row) is what produced the stale pre-norm rows
+        // and the degraded first-rep acceptance under dev_rows. A null base with buffered
+        // chunks is a real failure again: the per-chunk path resumes next request.
+        bool ok = base != nullptr || prefill_chunks.empty();
         const size_t hidden_cap = llama_n_ctx(ctx_tgt);
         std::vector<float> hidden_scratch;
         // process_decode reads only the entry list, so this batch is never rendered
         common_batch chunk_batch(ctx_dft);
-        if (base != nullptr || dev_rows) {
+        if (base != nullptr) {
             for (auto & ch : prefill_chunks) {
                 const int32_t nt = (int32_t) ch.tok.size();
                 if (nt <= 0) {
@@ -3374,9 +3385,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 const float * h_tgt = nullptr;
-                if (dev_rows) {
-                    // process_decode reads the target's device h rows; h_tgt is unused
-                } else if (contiguous) {
+                if (contiguous) {
                     h_tgt = base + (size_t) ch.pos[0] * n_embd;
                 } else {
                     hidden_scratch.resize((size_t) nt * n_embd);

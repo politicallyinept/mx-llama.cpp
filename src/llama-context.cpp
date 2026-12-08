@@ -3045,30 +3045,40 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             const int64_t n_rows = masked ? n_outputs       : (int64_t) ubatch.n_tokens;
             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
 
-            // the device buffer replaces the host extraction, see build_h_nextn_dev()
-            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
+            // MTP deferred prefill re-arm: the spec hook released the accum after the
+            // previous request (kept allocated, routing inactive). A fresh prompt prefill
+            // (multi-token ubatch starting at pos 0, unmasked) re-arms routing here so
+            // even the first ubatch's hidden lands in the accum. Only reachable when the
+            // re-arm path kept the buffer allocated; a freed buffer has no base.
+            // This runs regardless of the device rows: under write_h_nextn it is what
+            // keeps the deferred replay fed after the first request (the replay reads the
+            // accum, while h_nextn_dev only ever holds the last ubatch's rows).
+            if (!embd_pre_norm_accum && embd_pre_norm_accum_base && !masked && ubatch.pos
+                    && ubatch.n_tokens > 1 && ubatch.pos[0] == 0) {
+                embd_pre_norm_accum    = embd_pre_norm_accum_base;
+                embd_pre_norm_accum_ub = 0;
+            }
+
+            // The deferred-prefill accum routes this ubatch's hidden to the pinned host
+            // buffer (set while the unmasked target prefills a prompt).
+            const bool accum_active = embd_pre_norm_accum && !masked && ubatch.pos;
+
+            // the device buffer replaces the host extraction, see build_h_nextn_dev() -
+            // except when the deferred-prefill accum needs the host rows: then both are
+            // fed from the same t_h_nextn output (the device rows stay live for the
+            // decode catch-up; the D2H into the accum is async and bounded-drained below).
+            if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE
+                    && (!write_h_nextn || accum_active)) {
                 ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
                 GGML_ASSERT(backend_h != nullptr);
 
                 const uint32_t n_embd = hparams.n_embd_out();
-
-                // MTP deferred prefill re-arm: the spec hook released the accum after the
-                // previous request (kept allocated, routing inactive). A fresh prompt prefill
-                // (multi-token ubatch starting at pos 0, unmasked) re-arms routing here so
-                // even the first ubatch's hidden lands in the accum. Only reachable when the
-                // re-arm path kept the buffer allocated; a freed buffer has no base.
-                if (!embd_pre_norm_accum && embd_pre_norm_accum_base && !masked && ubatch.pos
-                        && ubatch.n_tokens > 1 && ubatch.pos[0] == 0) {
-                    embd_pre_norm_accum    = embd_pre_norm_accum_base;
-                    embd_pre_norm_accum_ub = 0;
-                }
 
                 // MTP deferred prefill: when an accum buffer is set (unmasked target during
                 // prompt prefill), extract straight into the position-indexed accum buffer
                 // and skip the per-batch embd_nextn copy, which is unused during prefill.
                 // Sequential positions use one D2H; unusual non-contiguous positions are
                 // copied row-by-row so replay indexes the actual positions safely.
-                const bool accum_active = embd_pre_norm_accum && !masked && ubatch.pos;
                 if (accum_active) {
                     bool positions_valid = true;
                     bool positions_contiguous = true;
