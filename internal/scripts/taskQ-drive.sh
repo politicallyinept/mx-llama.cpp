@@ -13,7 +13,7 @@ set -u -o pipefail
 BASE=/root/taskQ
 BIN=${BIN:-/root/build-q-q4lds}
 M=/root/bench-quants/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
-D=/mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
+D=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
 GPROMPT="The engineer opened the notebook and began to write about the machine."
 WIKI=/root/mx-int-rebase/scripts/wikitext-2-raw/wiki.test.raw
 WSUB=$BASE/wiki-sub.txt

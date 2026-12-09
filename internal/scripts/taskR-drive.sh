@@ -11,9 +11,9 @@
 set -u -o pipefail
 BASE=/root/taskR
 BIN=/root/build-qmerge
-M4=/mnt/old/home/brad/models/Qwen3.8-27B-Q4_0.gguf
-M8=/mnt/old/home/brad/models/Qwen3.8-27B-Q8_0.gguf
-D=/mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
+M4=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-Q4_0.gguf
+M8=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-Q8_0.gguf
+D=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
 D4P=/root/taskR/draft/DFlash2-Q4_0-ownhead-q4.gguf
 D8P=/root/taskR/draft/DFlash2-Q4_0-ownhead-q8.gguf
 GPROMPT="The engineer opened the notebook and began to write about the machine."

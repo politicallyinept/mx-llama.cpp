@@ -13,8 +13,8 @@ set -u -o pipefail
 BASE=/root/taskL
 BIN=/root/build-jmerge
 M=/root/bench-quants/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q8_0.gguf
-D8=/mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
-D4=/mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
+D8=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+D4=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q4_0.gguf
 GPROMPT="The engineer opened the notebook and began to write about the machine."
 mkdir -p "$BASE"
 

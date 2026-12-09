@@ -63,8 +63,8 @@ Canonical running open-item ledger: workstation `~/workspace/MY-OPEN-ITEMS.md`
   the `Huihui-Qwen3.8-27B-abliterated` Q8_0 draft-mtp entry. Live load test on build
   13380 is QUEUED (separate GPU agent; had not run as of 2026-12-08) to determine whether
   the draft-load OOM at `-c 65536` TP2 is binary-independent VRAM capacity or a real
-  regression. → `taskL4-LEDGER.md` §4.3/§4.5, §5.2, §7 item 1;
-  `docs/reviews/REVIEW-LEDGER.md` 2026-12-08 addendum.
+  regression. → `internal/ledgers/taskL4-LEDGER.md` §4.3/§4.5, §5.2, §7 item 1;
+  `internal/reviews/REVIEW-LEDGER.md` 2026-12-08 addendum.
 - **A2 DSpark KLD lane** — queued: divergence reproduces at tip (first-divergence token 1
   / 3); KLD gate required before any spec-quality claim; ledger warning stays.
   → MY-OPEN-ITEMS §96 addendum 85.
@@ -78,11 +78,11 @@ Canonical running open-item ledger: workstation `~/workspace/MY-OPEN-ITEMS.md`
 ## 4. DOC MAP — which file is authoritative for what
 | Question | Authoritative source |
 |---|---|
-| Measurement history | `docs/BENCH.md` — ~94 numbered sections + dated entries, ends §94 (2026-11-09); append-only |
-| Per-campaign raw records | `task*-LEDGER.md` at repo root (63 files at audit time); append-only |
-| External review cycle | `docs/reviews/REVIEW-LEDGER.md` (compiled 2026-11-23 + CORRECTIONS + 2026-12-08 addendum) |
-| Current state index | `docs/current_state.md` (this file) |
-| Forward plan | `docs/PLAN.md` (rewritten 2026-12-08) |
+| Measurement history | `internal/bench/BENCH.md` — ~94 numbered sections + dated entries, ends §94 (2026-11-09); append-only |
+| Per-campaign raw records | `internal/ledgers/task*-LEDGER.md` (63 files at audit time; moved from repo root 2026-12-08); append-only |
+| External review cycle | `internal/reviews/REVIEW-LEDGER.md` (compiled 2026-11-23 + CORRECTIONS + 2026-12-08 addendum) |
+| Current state index | `internal/status/current_state.md` (this file) |
+| Forward plan | `internal/status/PLAN.md` (rewritten 2026-12-08) |
 | Running open-item ledger | workstation `~/workspace/MY-OPEN-ITEMS.md` (append-only, addenda) |
 | Fleet binary provenance | `/root/build-int4-ports/BUILD-PROVENANCE.txt` |
 | Live fleet config | `/llama-swap/config.yaml` (21 entries served, 2026-12-08) |
@@ -91,11 +91,11 @@ Ledger discipline: task-star LEDGERs and BENCH.md are historical records — nev
 existing content; append addenda only. Privacy-scrub rules of `0c7fa2328e` apply to every
 new doc (no LAN IPs, no home-dir usernames; `~` / REDACTED placeholders).
 
-## 5. Stale-doc audit (docs/ only, 2026-12-08, CPU-only)
+## 5. Stale-doc audit (docs/ only at audit time — those files now live under internal/notes/ and internal/data/; 2026-12-08, CPU-only)
 Flagged with a one-line SUPERSEDED-BY header at top (bodies untouched):
-- `docs/upstream-merge-plan-20260926.md` — "PLANNED (not started)" is stale: the merge
+- `internal/notes/upstream-merge-plan-20260926.md` — "PLANNED (not started)" is stale: the merge
   deployed 2026-09-26 (BENCH §41) and the lineage has since moved to INT4-noquant.
-- `docs/mtp-reverify-findings-2026-09-26.md` — September snapshot on a retired
+- `internal/notes/mtp-reverify-findings-2026-09-26.md` — September snapshot on a retired
   branch/binary; the MTP head was re-adopted 20261207 (addendum 68).
 
 Audited, NOT flagged (historical records or still-current, no contradiction):

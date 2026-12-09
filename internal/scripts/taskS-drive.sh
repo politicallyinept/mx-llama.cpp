@@ -8,7 +8,7 @@ set -u -o pipefail
 BASE=/root/taskS
 BIN=/root/build-qmerge
 M=/root/bench-quants/unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_0.gguf
-D=/mnt/old/home/brad/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
+D=/mnt/old/home/REDACTED-USER/models/Qwen3.8-27B-DFlash2-Q8_0.gguf
 WIKI=/root/mx-int-rebase/scripts/wikitext-2-raw/wiki.test.raw
 WSUB=/root/taskJ2/wiki-sub.txt
 DOC32=$BASE/doc32.txt
