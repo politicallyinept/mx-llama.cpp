@@ -26,6 +26,13 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
 void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+
+    // The router (ffn_gate_inp) is excluded from weight quantization (llama-quant.cpp),
+    // but unlike inkling2 it did not get the forced-F32 accuracy treatment: expert
+    // choice amplifies upstream drift, so compute the router logits in F32 as well.
+    // Mirrors src/models/inkling2.cpp exactly (unconditional, no env gate).
+    hparams.expert_router_f32 = true;
+    LLAMA_LOG_INFO("%s: expert_router_f32 = true (router logits computed in F32)\n", __func__);
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
 
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
