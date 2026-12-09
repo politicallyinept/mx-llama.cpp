@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.cuh"
+#include "mmvq-cache-policy.cuh"  // wave-2 lane A: cache-policy WEIGHT loads
 
 #include <cstdint>
 
@@ -1425,7 +1426,9 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+        // wave-2 lane A: policy WEIGHT load on the qs nibble lanes (the
+        // activation loads below stay stock); identical values in every mode.
+        const int aux_q4 = mmvq_cp_load((const int *) bq4->qs + (iqs + j));
         const int2 v = get_int_from_table_16(aux_q4, kvalues_iq4nl);
 
         const int u0 = get_int_b4(bq8_1[iqs/4].qs, j + 0);

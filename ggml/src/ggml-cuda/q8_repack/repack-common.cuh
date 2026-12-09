@@ -6,6 +6,7 @@
 #include "../quantize.cuh"
 #include "../vecdotq.cuh"   // get_int_from_table_16, for the MXFP4 nibble expand
 #include "sumw-plane.h"     // W4A4: repack-time precomputed SUMW plane (Q4_0 u4)
+#include "../mmvq-cache-policy.cuh"  // wave-2 lane A: cache-policy WEIGHT loads
 
 #include <cstddef>
 
@@ -264,7 +265,10 @@ static_assert(sizeof(sXq_row_q8) == (2 * MMQ_RP_Q8_BK + 1) * 16,
               "unexpected sXq row size");
 
 static __device__ __forceinline__ uint4 rp_ldcs_u4(const uint4 * __restrict__ p) {
-    return *p;
+    // wave-2 lane A: cache-policy gate (mode 1 = non-temporal dword loads;
+    // modes 0/2 compile to the stock cached uint4 load). Covers every rp_traits
+    // load_w/load_w_raw call site and the gcn-u4-gemm loaders.
+    return mmvq_cp_load_u4(p);
 }
 
 #if defined(GGML_USE_HIP) && defined(__gfx906__)
