@@ -5,6 +5,7 @@
 #include "ggml-cuda/allreduce.cuh"
 #include "ggml-cuda/ar-quant.cuh"
 #include "ggml-cuda/common.cuh"
+#include "ggml-cuda/mmvq-cache-policy.cuh"  // wave-2 lane A: cache-policy WEIGHT loads
 #include "ggml-cuda/graph.cuh"
 #include "ggml-cuda/acc.cuh"
 #include "ggml-cuda/add-id.cuh"
@@ -9653,6 +9654,33 @@ ggml_backend_reg_t ggml_backend_cuda_reg() {
     return &reg;
 }
 
+// ---- wave-2 lane A: cache-policy WEIGHT loads (GGML_CUDA_MMVQ_CACHEPOLICY) ----
+// Device symbol defined here (single TU); uploaded per device at backend init,
+// before any graph capture. Mode contract: see mmvq-cache-policy.cuh.
+__device__ int g_mmvq_cp_mode = 0;
+
+static int ggml_cuda_mmvq_cp_mode_resolve() {
+    static const int mode = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_CACHEPOLICY");
+        int m = e ? atoi(e) : 0;
+        // Visible load-time banners on stderr, following the w4a4-profile.h
+        // precedent: GGML_LOG_WARN is swallowed at backend-init time in the
+        // server (verified live 2026-12-08: the mode upload runs, the ggml-log
+        // banner does not surface, fprintf-stderr does).
+        if (m != 0 && m != 1 && m != 2) {
+            fprintf(stderr, "CUDA mmvq: GGML_CUDA_MMVQ_CACHEPOLICY=%d unrecognized; treating as OFF\n", m);
+            m = 0;
+        }
+        if (m == 1) {
+            fprintf(stderr, "CUDA mmvq: GGML_CUDA_MMVQ_CACHEPOLICY=1 ACTIVE: WEIGHT loads (MMVQ iq4_xs qs lanes + q8_repack rp_ldcs_u4/u4 traits) use non-temporal loads; value-neutral cache-hint probe, default OFF otherwise\n");
+        } else if (m == 2) {
+            fprintf(stderr, "CUDA mmvq: GGML_CUDA_MMVQ_CACHEPOLICY=2 ACTIVE: WEIGHT loads routed through the explicit cached-load wrapper (SLC bit not exposed by this toolchain; control arm, expected bit+perf neutral vs OFF)\n");
+        }
+        return m;
+    }();
+    return mode;
+}
+
 static ggml_backend_t ggml_backend_cuda_init_impl(int device, bool copy_only) {
     if (device < 0 || device >= ggml_backend_cuda_get_device_count()) {
         GGML_LOG_ERROR("%s: invalid device %d\n", __func__, device);
@@ -9680,6 +9708,16 @@ static ggml_backend_t ggml_backend_cuda_init_impl(int device, bool copy_only) {
     }();
     if (eager_blas_handle && !copy_only) {
         ctx->cublas_handle();
+    }
+
+    // wave-2 lane A: the cache-policy mode must reach the device symbol before any
+    // graph capture (a symbol memcpy inside a capture aborts); backend init is capture-free.
+    if (!copy_only) {
+        const int cp_mode = ggml_cuda_mmvq_cp_mode_resolve();
+        if (cp_mode != 0) {
+            ggml_cuda_set_device(device);
+            CUDA_CHECK(GGML_CUDA_CP_MEMCPY_TO_SYMBOL(g_mmvq_cp_mode, &cp_mode, sizeof(int)));
+        }
     }
 
     return cuda_backend;
