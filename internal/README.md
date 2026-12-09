@@ -17,6 +17,7 @@ No content was deleted; ledger bodies were not edited.
 | `internal/notes/` | design notes, findings, plans; `FIXLOG.md`, `PROF-PLAN-dflash-step.md`, `RESOLUTION-B7.md`, `RESULTS-*.md`, `RUN-CARD-*.md`, `FEATURES.md` | mixed — check headers for SUPERSEDED flags |
 | `internal/data/` | evidence/result data: E4/E5/E6 CSV+TXT, `w4a4-gauntlet-v2.txt`, task telemetry CSV/TSV/log files | raw data — do not edit |
 | `internal/scripts/` | 17 non-upstream task-harness scripts (`task*-drive.sh`, `task*-agg.py`, etc., from repo root) | historical tooling for past campaigns |
+| `internal/artifacts/` | 3 whole-bundle campaign artifact dirs moved from repo root (`taskD1-mb/`, `taskK2-mb/`, `taskPMC/`), internal structure preserved | bundles kept intact — do not split |
 
 ## Scrub status
 
@@ -27,10 +28,26 @@ this move (2026-12-08): zero residual LAN-IP / home-username hits across
 home-username model paths and were normalized to the `REDACTED-USER`
 convention in the same commit as this move.
 
-## Old path → new path (complete table, 116 files)
+## Old path → new path (complete table, 132 files)
 
 | Old path | New path |
 |---|---|
+| `taskD1-mb/d1-build-mb.sh` | `internal/artifacts/taskD1-mb/d1-build-mb.sh` |
+| `taskD1-mb/d1-cpu-seal.cpp` | `internal/artifacts/taskD1-mb/d1-cpu-seal.cpp` |
+| `taskD1-mb/d1-mmvq.cuh` | `internal/artifacts/taskD1-mb/d1-mmvq.cuh` |
+| `taskD1-mb/mb-full.log` | `internal/artifacts/taskD1-mb/mb-full.log` |
+| `taskD1-mb/mb-quick.log` | `internal/artifacts/taskD1-mb/mb-quick.log` |
+| `taskD1-mb/mb-quick2.log` | `internal/artifacts/taskD1-mb/mb-quick2.log` |
+| `taskD1-mb/rp_d1_vecdot_test.cu` | `internal/artifacts/taskD1-mb/rp_d1_vecdot_test.cu` |
+| `taskK2-mb/k2-mb-sweep.py` | `internal/artifacts/taskK2-mb/k2-mb-sweep.py` |
+| `taskK2-mb/mb_k2_head.cu` | `internal/artifacts/taskK2-mb/mb_k2_head.cu` |
+| `taskPMC/REPORT.md` | `internal/artifacts/taskPMC/REPORT.md` |
+| `taskPMC/trace-base/pp.json` | `internal/artifacts/taskPMC/trace-base/pp.json` |
+| `taskPMC/trace-base/srv_agent_info.csv` | `internal/artifacts/taskPMC/trace-base/srv_agent_info.csv` |
+| `taskPMC/trace-pmcA/pp.json` | `internal/artifacts/taskPMC/trace-pmcA/pp.json` |
+| `taskPMC/trace-pmcA/srv_agent_info.csv` | `internal/artifacts/taskPMC/trace-pmcA/srv_agent_info.csv` |
+| `taskPMC/trace-pmcB/pp.json` | `internal/artifacts/taskPMC/trace-pmcB/pp.json` |
+| `taskPMC/trace-pmcB/srv_agent_info.csv` | `internal/artifacts/taskPMC/trace-pmcB/srv_agent_info.csv` |
 | `docs/BENCH.md` | `internal/bench/BENCH.md` |
 | `docs/E4-step0-isa-evidence.txt` | `internal/data/E4-step0-isa-evidence.txt` |
 | `docs/E4-step0-results.csv` | `internal/data/E4-step0-results.csv` |
@@ -122,12 +139,12 @@ convention in the same commit as this move.
 | `docs/upstream-merge-plan-20260926.md` | `internal/notes/upstream-merge-plan-20260926.md` |
 | `docs/w4a4-kernel-notes.md` | `internal/notes/w4a4-kernel-notes.md` |
 | `docs/w4a8-census.md` | `internal/notes/w4a8-census.md` |
-| `docs/reviews/REVIEW-LEDGER.md` | `internal/reviews/reviews/REVIEW-LEDGER.md` |
-| `docs/reviews/hardware-events.md` | `internal/reviews/reviews/hardware-events.md` |
-| `docs/reviews/taskR10-mode-instability.md` | `internal/reviews/reviews/taskR10-mode-instability.md` |
-| `docs/reviews/taskR11-mode-clock.md` | `internal/reviews/reviews/taskR11-mode-clock.md` |
-| `docs/reviews/taskR8-determinism.md` | `internal/reviews/reviews/taskR8-determinism.md` |
-| `docs/reviews/taskR9-floor-on-lds.md` | `internal/reviews/reviews/taskR9-floor-on-lds.md` |
+| `docs/reviews/REVIEW-LEDGER.md` | `internal/reviews/REVIEW-LEDGER.md` |
+| `docs/reviews/hardware-events.md` | `internal/reviews/hardware-events.md` |
+| `docs/reviews/taskR10-mode-instability.md` | `internal/reviews/taskR10-mode-instability.md` |
+| `docs/reviews/taskR11-mode-clock.md` | `internal/reviews/taskR11-mode-clock.md` |
+| `docs/reviews/taskR8-determinism.md` | `internal/reviews/taskR8-determinism.md` |
+| `docs/reviews/taskR9-floor-on-lds.md` | `internal/reviews/taskR9-floor-on-lds.md` |
 | `taskJ2-agg.py` | `internal/scripts/taskJ2-agg.py` |
 | `taskL-agg.py` | `internal/scripts/taskL-agg.py` |
 | `taskL-chain.sh` | `internal/scripts/taskL-chain.sh` |
