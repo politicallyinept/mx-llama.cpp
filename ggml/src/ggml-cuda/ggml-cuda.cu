@@ -4407,7 +4407,13 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     if (ggml_backend_buft_is_cuda_repack(buf->buft)) {
         // Chunked canonical bytes stage into device scratch; the repack kernel
         // fires on the same stream once the tensor is complete.
-        ggml_cuda_repack_set_tensor_async(cuda_ctx->device, cuda_ctx->stream(), tensor, data, offset, size);
+        // Tensors that share the buffer but are not repackable (e.g. the F32 expert
+        // scales of a Q4_0 QAT MoE) are copied through unchanged, as in the sync path.
+        if (ggml_cuda_repack_tensor_supported(tensor)) {
+            ggml_cuda_repack_set_tensor_async(cuda_ctx->device, cuda_ctx->stream(), tensor, data, offset, size);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+        }
         return;
     }
 
