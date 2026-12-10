@@ -758,7 +758,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
 }
 
 // ---- flash attention of one query over the few KV rows its mask selects (gfx906 decode of sparse attention models) ----
-// D = 256, F16 KV, R query heads per KV head. A wave holds 4 values per lane: it scans every NW-th chunk of 32 mask entries and reads only the
+// D = 256, F16 KV, R query heads per KV head. A wave holds 4 values per lane: it scans every NW-th chunk of FA_SEL_C mask entries and reads only the
 // selected rows, 4 at a time. The waves of a block merge in shared memory, fa_sel_merge joins the blocks.
 struct __align__(8) fa_half4 {
     half x, y, z, w;
@@ -769,18 +769,20 @@ static __device__ __forceinline__ float4 fa_sel_f4(const fa_half4 v) {
 }
 
 #define FA_SEL_G 32 // blocks per KV head
+#define FA_SEL_W 8  // waves per block
+#define FA_SEL_C 16 // mask entries per chunk
 
 template <int R>
-__launch_bounds__(256)
+__launch_bounds__(64*FA_SEL_W)
 static __global__ void fa_sel_part(const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const half * __restrict__ mask,
         float * __restrict__ acc_out, float2 * __restrict__ ds_out, const int n_kv, const float scale, const int64_t qs2,
         const int64_t ks1, const int64_t ks2, const int64_t vs1, const int64_t vs2) {
-    __shared__ float4 lacc[4][R][64];
-    __shared__ float2 lds[4][R];
+    __shared__ float4 lacc[FA_SEL_W][R][64];
+    __shared__ float2 lds[FA_SEL_W][R];
     const int lane = threadIdx.x % 64;
     const int wave = threadIdx.x / 64;
     const int hk   = blockIdx.y;
-    const int NW   = FA_SEL_G*4;
+    const int NW   = FA_SEL_G*FA_SEL_W;
     k += hk*ks2;
     v += hk*vs2;
     float4 qv[R], acc[R];
@@ -793,9 +795,9 @@ static __global__ void fa_sel_part(const char * __restrict__ q, const char * __r
         mx[r]  = -INFINITY;
         sum[r] = 0.0f;
     }
-    for (int b = blockIdx.x*4 + wave; b*32 < n_kv; b += NW) {
-        const int  ir = b*32 + lane;
-        const bool on = lane < 32 && ir < n_kv && __half2float(mask[min(ir, n_kv - 1)]) > -65504.0f;
+    for (int b = blockIdx.x*FA_SEL_W + wave; b*FA_SEL_C < n_kv; b += NW) {
+        const int  ir = b*FA_SEL_C + lane;
+        const bool on = lane < FA_SEL_C && ir < n_kv && __half2float(mask[min(ir, n_kv - 1)]) > -65504.0f;
         unsigned bits = (unsigned) __ballot(on);
         while (bits) {
             int    row[4];
@@ -803,7 +805,7 @@ static __global__ void fa_sel_part(const char * __restrict__ q, const char * __r
             int n = 0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                row[i] = b*32 + (bits ? __ffs(bits) - 1 : 0);
+                row[i] = b*FA_SEL_C + (bits ? __ffs(bits) - 1 : 0);
                 if (bits) {
                     n++;
                     bits &= bits - 1;
@@ -858,13 +860,13 @@ static __global__ void fa_sel_part(const char * __restrict__ q, const char * __r
     for (int r = 0; r < R; ++r) {
         float M = -INFINITY;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < FA_SEL_W; ++w) {
             M = fmaxf(M, lds[w][r].x);
         }
         float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float  t = 0.0f;
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < FA_SEL_W; ++w) {
             const float2 d = lds[w][r];
             const float  f = d.y > 0.0f ? expf(d.x - M) : 0.0f;
             const float4 l = lacc[w][r][lane];
@@ -926,7 +928,7 @@ bool ggml_cuda_flash_attn_sel(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int nh = (int) Q->ne[2];
     ggml_cuda_pool_alloc<float>  acc(ctx.pool(), nh*FA_SEL_G*256);
     ggml_cuda_pool_alloc<float2> ds(ctx.pool(), nh*FA_SEL_G);
-    const ggml_cuda_kernel_launch_params lp(dim3(FA_SEL_G, (unsigned) K->ne[2], 1), dim3(256, 1, 1), 0, ctx.stream());
+    const ggml_cuda_kernel_launch_params lp(dim3(FA_SEL_G, (unsigned) K->ne[2], 1), dim3(64*FA_SEL_W, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(fa_sel_part<3>, lp, (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data,
         acc.get(), ds.get(), (int) K->ne[1], p[0], (int64_t) Q->nb[2], (int64_t) K->nb[1], (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
     const ggml_cuda_kernel_launch_params lm(dim3(nh, 1, 1), dim3(64, 1, 1), 0, ctx.stream());
