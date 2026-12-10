@@ -1178,7 +1178,9 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
                           && !u4p8 && !u4act && !u4x16
                           && ne11 >= 16 && ne11 <= 64
                           && ne00 / 32 >= 4 * (int64_t) ksplit_slices;
+    // below 128 columns the tiled kernel is 2-4x slower than the generic w32 GEMM (Qwen 27B and Gemma 4 31B/26B Q4_0)
     const bool tiled = ggml_cuda_repack_q4_0_tiled_on()
+                     && ne11 >= 128
                      && !u4act && !u4p8 && !u4x16 && !u4q41
                      && !ksplit_gate;
     const int  n_groups_t = (int) (GGML_PAD(ne00, MATRIX_ROW_PADDING) / (4 * QK8_1));
