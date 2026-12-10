@@ -17,3 +17,8 @@ void ggml_cuda_hc_down_inject(ggml_backend_cuda_context & ctx, const ggml_tensor
 bool ggml_cuda_hc_post_entry_supported(const ggml_tensor * post_w, const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul);
 void ggml_cuda_hc_post_entry(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * scale_out, const ggml_tensor * post,
         const ggml_tensor * norm, const ggml_tensor * mul, const ggml_tensor * down, const ggml_tensor * inject);
+
+// prefill: gated HC_POST -> RMS_NORM -> MUL
+bool ggml_cuda_hc_post_norm_supported(int cc, const ggml_tensor * post_w, const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul);
+void ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * scale_out, const ggml_tensor * post,
+        const ggml_tensor * norm, const ggml_tensor * mul);

@@ -6706,6 +6706,13 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
             ggml_cuda_hc_post_entry(*cuda_ctx, n[0], n[2], n[3], n[4], n[5], n[7], n[8]);
             return 8;
         }
+        const int hcp_outs[2] = { i + 3, i + 5 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 6, hce_ops, hcp_outs, 2) && n[1]->src[0] == n[0] && n[2]->src[0] == n[1] && n[3]->src[2] == n[2] &&
+                ggml_get_unary_op(n[1]) == GGML_UNARY_OP_SIGMOID && ggml_get_op_params_f32(n[0], 1) == 0.0f && ggml_get_op_params_f32(n[2], 1) == 0.0f &&
+                ggml_cuda_hc_post_norm_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, n[0]->src[0], n[3], n[4], n[5])) {
+            ggml_cuda_hc_post_norm(*cuda_ctx, n[0], n[2], n[3], n[4], n[5]);
+            return 5;
+        }
     }
     if (hc_fuse && node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_PRE) {
         // prefill: MUL_MAT(hc_up) -> RESHAPE -> HC_PRE

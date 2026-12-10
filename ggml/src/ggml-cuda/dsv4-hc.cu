@@ -648,3 +648,87 @@ void ggml_cuda_hc_post_entry(ggml_backend_cuda_context & ctx, const ggml_tensor 
         ggml_get_op_params_f32(scale_in, 0), ggml_get_op_params_f32(scale_out, 0), 1, ggml_get_op_params_f32(norm, 0));
     hc_down_inject_launch(ctx, down, inject, qs, ds);
 }
+
+// ---- prefill: gated HC_POST (identity comb) -> RMS_NORM -> MUL(gamma), one block per stream and token (gfx906) ----
+#define HC_PN_IT 3 // float4 per thread: streams of up to 3072 values
+
+static __global__ void hc_post_norm_n(
+        const float * __restrict__ x, const float * res, const float * __restrict__ post, const float * __restrict__ gamma,
+        float * dst, float * __restrict__ xn, const int E, const float g_in, const float g_out, const float eps) {
+    __shared__ float red[4];
+    const int tid  = threadIdx.x;
+    const int wave = tid / 64;
+    const int ih   = blockIdx.x;
+    const int64_t t    = blockIdx.y;
+    const int64_t base = t*4*E + ih*E;
+    const float p = g_out * (1.0f / (1.0f + expf(-(g_in * post[t*4 + ih]))));
+    const float4 * x4 = (const float4 *) (x + t*E);
+    const float4 * r4 = (const float4 *) (res + base);
+    float4 v[HC_PN_IT], r[HC_PN_IT], m[HC_PN_IT];
+    // all loads first, threads past the end load the last value again
+#pragma unroll
+    for (int k = 0; k < HC_PN_IT; ++k) {
+        const int j = min(tid + 256*k, E/4 - 1);
+        v[k] = x4[j];
+        r[k] = r4[j];
+        m[k] = ((const float4 *) (gamma + ih*E))[j];
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int k = 0; k < HC_PN_IT; ++k) {
+        v[k].x = v[k].x*p + r[k].x;
+        v[k].y = v[k].y*p + r[k].y;
+        v[k].z = v[k].z*p + r[k].z;
+        v[k].w = v[k].w*p + r[k].w;
+        if (tid + 256*k < E/4) {
+            ((float4 *) (dst + base))[tid + 256*k] = v[k];
+            ss += v[k].x*v[k].x + v[k].y*v[k].y + v[k].z*v[k].z + v[k].w*v[k].w;
+        }
+    }
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        ss += __shfl_xor(ss, off, 64);
+    }
+    if (tid % 64 == 0) {
+        red[wave] = ss;
+    }
+    __syncthreads();
+    const float n = rsqrtf((red[0] + red[1] + red[2] + red[3])/E + eps);
+#pragma unroll
+    for (int k = 0; k < HC_PN_IT; ++k) {
+        if (tid + 256*k < E/4) {
+            ((float4 *) (xn + base))[tid + 256*k] = make_float4(v[k].x*n*m[k].x, v[k].y*n*m[k].y, v[k].z*n*m[k].z, v[k].w*n*m[k].w);
+        }
+    }
+}
+
+bool ggml_cuda_hc_post_norm_supported(const int cc, const ggml_tensor * post_w, const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul) {
+    const ggml_tensor * x = post->src[0], * res = post->src[1], * gamma = mul->src[1];
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    const int64_t E = post->ne[0], T = post->ne[2];
+    if (!GGML_CUDA_CC_IS_GCN(cc) || T < 2 || T > 65535) {
+        return false;
+    }
+    for (const ggml_tensor * t : { x, res, gamma, post_w, post, (const ggml_tensor *) mul }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (t != post_w && ((uintptr_t) t->data) % 16 != 0)) {
+            return false;
+        }
+    }
+    return post->src[3] == nullptr && post->ne[1] == 4 && post->ne[3] == 1 && E % 4 == 0 && E <= 1024*HC_PN_IT &&
+        x->ne[0] == E && ggml_nelements(x) == E*T && ggml_nelements(res) == 4*E*T && post_w->ne[0] == 4 && ggml_nelements(post_w) == 4*T &&
+        norm->src[0] == post && mul->src[0] == norm && gamma->ne[0] == E && ggml_nelements(gamma) == 4*E && ggml_nelements(mul) == 4*E*T &&
+        (post->data == res->data || !overlaps(post, res)) && !overlaps(post, x) && !overlaps(post, post_w) &&
+        !overlaps(mul, x) && !overlaps(mul, post_w) && !overlaps(mul, res) && !overlaps(mul, post);
+}
+
+void ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * scale_out, const ggml_tensor * post,
+        const ggml_tensor * norm, const ggml_tensor * mul) {
+    const int E = (int) post->ne[0];
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3(4, (unsigned) post->ne[2], 1), dim3(256, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(hc_post_norm_n, lp, (const float *) post->src[0]->data, (const float *) post->src[1]->data, (const float *) scale_in->src[0]->data,
+        (const float *) mul->src[1]->data, (float *) post->data, (float *) mul->data, E, ggml_get_op_params_f32(scale_in, 0),
+        ggml_get_op_params_f32(scale_out, 0), ggml_get_op_params_f32(norm, 0));
+}
