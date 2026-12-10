@@ -910,6 +910,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    // GGML_QSA_IDX_FLOOR >= 1 (default off): below top_k + kpool cells the indexer keeps every
+    // cell, so on decode its scoring is dead work and the dense mask is the same attention.
+    // The key write and pooling above must still run, or pools completed below the floor would
+    // hold zeros when the full indexer resumes. Keyed on the padded n_kv that can_reuse checks.
+    static const int32_t idx_floor_env = [] {
+        const char * e = getenv("GGML_QSA_IDX_FLOOR");
+        const int32_t f = e != nullptr ? atoi(e) : 0;
+        if (f >= 1) {
+            LLAMA_LOG_WARN("qwen4exp: GGML_QSA_IDX_FLOOR=%d, decode below the floor skips the indexer scoring\n", f);
+        }
+        return f;
+    }();
+    const int64_t idx_floor = std::min<int64_t>(idx_floor_env, (int64_t) hparams.indexer_top_k + kpool);
+    if (idx_floor >= 1 && n_tokens == 1 && (int64_t) mctx_idx->get_n_kv() < idx_floor) {
+        return nullptr;
+    }
+
     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
     cb(pooled, "indexer_k", il);
