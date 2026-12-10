@@ -6221,6 +6221,28 @@ static void ggml_backend_meta_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// A lane fuses ops only if the layout of the meta graph happens to keep their inputs from overlapping the output. Without
+// these deps every reallocation can flip a fusion on or off and shift the results. GGML_META_FUSION_DEPS=1 (default off).
+static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_META_FUSION_DEPS");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!enabled) {
+        return;
+    }
+    auto * ctx = (ggml_backend_meta_context *) backend->context;
+    if (ctx->backend_configs.empty()) {
+        return;
+    }
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(ctx->backend_configs[0].backend));
+    auto * fn = (void (*)(ggml_cgraph *, ggml_backend_graph_optimize_params *))
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_fusion_alloc_deps");
+    if (fn) {
+        fn(cgraph, params);
+    }
+}
+
 static const ggml_backend_i ggml_backend_meta_i = {
     /* .get_name                = */ ggml_backend_meta_get_name,
     /* .free                    = */ ggml_backend_meta_free,
@@ -6237,7 +6259,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .graph_compute           = */ ggml_backend_meta_graph_compute,
     /* .event_record            = */ ggml_backend_meta_event_record,
     /* .event_wait              = */ ggml_backend_meta_event_wait,
-    /* .graph_optimize          = */ nullptr,
+    /* .graph_optimize          = */ ggml_backend_meta_graph_optimize,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {
