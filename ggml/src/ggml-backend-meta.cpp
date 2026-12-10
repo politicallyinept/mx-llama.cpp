@@ -2995,9 +2995,11 @@ struct ggml_backend_meta_context {
     static const int      tg_warm_needed = 2;
 
     tg_entry * tg_lookup(size_t uid) {
-        for (auto & e : tg_cache) {
-            if (e.uid == uid) {
-                return &e;
+        for (size_t i = 0; i < tg_cache.size(); i++) {
+            if (tg_cache[i].uid == uid) {
+                // most recently used last, so a run of one-off prompt shapes does not evict the decode graph
+                std::rotate(tg_cache.begin() + i, tg_cache.begin() + i + 1, tg_cache.end());
+                return &tg_cache.back();
             }
         }
         static const bool tg_diag = [] () { const char * e = getenv("GGML_GRAPH_DIAG"); return e != nullptr && atoi(e) != 0; }();
