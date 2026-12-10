@@ -696,6 +696,22 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         });
     }
 
+    // qwen4exp sparse attention with fewer KV heads than lanes: every lane takes an equal share of the Q heads of each KV head and keeps all of K and V.
+    // LLAMA_TP_QSA_QSPLIT=1, default off.
+    auto qsa_q_split = [&]() -> bool {
+        static const bool env = [] {
+            const char * e = getenv("LLAMA_TP_QSA_QSPLIT");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        if (!env || ud->model->arch != LLM_ARCH_QWEN4EXP || !mqa_cannot_head_split || tensor_name.compare(0, 4, "blk.") != 0 ||
+                !isdigit((unsigned char) tensor_name[4])) {
+            return false;
+        }
+        const uint32_t il = std::stoul(tensor_name.substr(4));
+        return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.n_head_kv(il) > 0 &&
+            hparams.n_head(il) % (hparams.n_head_kv(il) * tp_width_eff) == 0;
+    };
+
     const bool replicate_attention = llm_arch_sm_tensor_replicates_attention(ud->model->arch) ||
                                      dflash_dsv4_split || mqa_cannot_head_split;
 
@@ -954,6 +970,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 split_recr_layer = il < hparams.n_layer() && hparams.is_recr(il);
             }
         }
+        // the attention layers of qwen4exp can still split Q by heads while K, V and their cache stay mirrored, see get_split_segments
+        if (qsa_q_split()) {
+            if (std::regex_match(tensor_name, pattern_q_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "attn_output.weight");
+            }
+            if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
+            }
+        }
         if (replicate_attention && !split_recr_layer) {
             // split only the FFN/experts and the output projection, mirror all the rest
             const bool is_ffn =
@@ -1097,6 +1122,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
 
     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
+        if (qsa_q_split() && (std::regex_match(tensor_name, pattern_q_weight) || std::regex_match(tensor_name, pattern_attn_out_weight))) {
+            // one segment per KV head, so that the Q heads of a lane line up with the mirrored KV heads
+            return {{tensor->ne[axis] / hparams.n_head_kv(il), hparams.n_head_kv(il)}};
+        }
         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
             // the conv state holds the q, k and v windows one after the other
             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
@@ -1231,6 +1260,15 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
+        if (qsa_q_split()) {
+            // whole heads, Q carries [q|gate] per head
+            if (std::regex_match(tensor_name, pattern_q_weight)) {
+                return {std::lcm(int64_t(2*hparams.n_embd_head_k(il)), blck_size)};
+            }
+            if (std::regex_match(tensor_name, pattern_attn_out_weight)) {
+                return {std::lcm(int64_t(hparams.n_embd_head_v(il)), blck_size)};
+            }
+        }
         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
         if (is_glm5_next && hparams.is_recr(il)) {
             // KDA, each device holds whole heads
