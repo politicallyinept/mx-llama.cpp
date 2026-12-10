@@ -4554,20 +4554,24 @@ struct moe_she_up_t {
     int K, M, Ms, n_used;
 };
 
+// small blocks spread evenly over the compute units
+#define MOE_SHE_UP_WG 128
+
 template <bool G5, bool U5>
-__launch_bounds__(256)
+__launch_bounds__(MOE_SHE_UP_WG)
 static __global__ void moe_she_up(const block_q8_1 * __restrict__ vy, const moe_she_up_t a) {
     extern __shared__ int4 ys_raw[];
     block_q8_1 * ys = (block_q8_1 *) ys_raw;
     const int nyb = a.K / QK8_1;
-    for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += 256) {
+    for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += MOE_SHE_UP_WG) {
         ((int *) ys)[i] = ((const int *) vy)[i];
     }
-    const int gx   = (a.M + 15)/16;
+    const int rpb  = MOE_SHE_UP_WG/16;
+    const int gx   = (a.M + rpb - 1)/rpb;
     const int bx   = blockIdx.x;
     const bool sh  = bx >= gx*a.n_used;
     const int slot = sh ? 0 : bx / gx;
-    const int row  = (sh ? bx - gx*a.n_used : bx % gx)*16 + threadIdx.x / 16;
+    const int row  = (sh ? bx - gx*a.n_used : bx % gx)*rpb + threadIdx.x / 16;
     const int sub  = threadIdx.x % 16;
     __syncthreads();
     float ag = 0.0f, au = 0.0f;
@@ -4759,13 +4763,14 @@ void ggml_cuda_moe_she(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_she_
     u.sg_row = a.gate_exps->nb[1]; u.sg_exp = a.gate_exps->nb[2]; u.su_row = a.up_exps->nb[1]; u.su_exp = a.up_exps->nb[2];
     u.sgs_row = a.gate_sh->nb[1]; u.sus_row = a.up_sh->nb[1]; u.s1_dst = M;
     u.K = K; u.M = M; u.Ms = Ms; u.n_used = NU;
-    const dim3 gu(((M + 15)/16)*NU + (Ms + 15)/16);
+    const int rpb = MOE_SHE_UP_WG/16;
+    const dim3 gu(((M + rpb - 1)/rpb)*NU + (Ms + rpb - 1)/rpb);
     const size_t shm = (K / QK8_1)*sizeof(block_q8_1);
     const bool g5 = a.gate_exps->type == GGML_TYPE_Q5_K, u5 = a.up_exps->type == GGML_TYPE_Q5_K;
-    if (g5 && u5)  { moe_she_up<true,  true ><<<gu, 256, shm, stream>>>(y1.get(), u); }
-    else if (g5)   { moe_she_up<true,  false><<<gu, 256, shm, stream>>>(y1.get(), u); }
-    else if (u5)   { moe_she_up<false, true ><<<gu, 256, shm, stream>>>(y1.get(), u); }
-    else           { moe_she_up<false, false><<<gu, 256, shm, stream>>>(y1.get(), u); }
+    if (g5 && u5)  { moe_she_up<true,  true ><<<gu, MOE_SHE_UP_WG, shm, stream>>>(y1.get(), u); }
+    else if (g5)   { moe_she_up<true,  false><<<gu, MOE_SHE_UP_WG, shm, stream>>>(y1.get(), u); }
+    else if (u5)   { moe_she_up<false, true ><<<gu, MOE_SHE_UP_WG, shm, stream>>>(y1.get(), u); }
+    else           { moe_she_up<false, false><<<gu, MOE_SHE_UP_WG, shm, stream>>>(y1.get(), u); }
 
     moe_she_quantize<<<dim3(pad/256, NU + 1), 256, 0, stream>>>((const float *) a.glu->data, sh_up.get(), y2.get(), NU, M, Ms, M, pad);
 
