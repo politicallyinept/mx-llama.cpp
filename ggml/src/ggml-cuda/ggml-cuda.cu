@@ -6321,6 +6321,12 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             return false;
         }
 
+        // it reads src and writes dst as dense: a strided src (a half of inkling2's merged gate_up) comes out
+        // scrambled. Keep in step with the copy of this check in fusion.cu, which this one shadows.
+        if (!ggml_is_contiguous(scale->src[0]) || !ggml_is_contiguous(scale2)) {
+            return false;
+        }
+
         if (ggml_get_unary_op(tanh) != GGML_UNARY_OP_TANH) {
             return false;
         }
