@@ -343,7 +343,11 @@ typedef uint32_t hc_u32x4 __attribute__((vector_size(16), aligned(2)));
 
 static __global__ void hc_up_mix1_f32(
         const float * __restrict__ lo, const char * __restrict__ w, const float * __restrict__ xn, float * __restrict__ dst,
-        const int K, const int E, const int64_t w_stride, const int64_t sx1, const float s_lo, const float s_mix) {
+        const int K, const int E, const int64_t w_stride, const int64_t sx1, const int64_t sx2, const float s_lo, const float s_mix) {
+    // blockIdx.y: token
+    lo  += (int64_t) blockIdx.y*K;
+    xn  += (int64_t) blockIdx.y*sx2;
+    dst += (int64_t) blockIdx.y*E;
     __shared__ float v [HC_MIX1_KMAX];
     __shared__ int   qs[HC_MIX1_KMAX/4];
     __shared__ float ds[HC_MIX1_KMAX/32];
@@ -429,12 +433,12 @@ bool ggml_cuda_hc_up_mix1_supported(const int cc, const ggml_tensor * scale, con
         return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
     };
     return GGML_CUDA_CC_IS_GCN(cc) && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == scale && mm->src[1] == silu &&
-        ggml_get_op_params_f32(scale, 1) == 0.0f && lo->type == GGML_TYPE_F32 && ggml_is_contiguous(lo) && ggml_nrows(lo) == 1 &&
+        ggml_get_op_params_f32(scale, 1) == 0.0f && lo->type == GGML_TYPE_F32 && ggml_is_contiguous(lo) && ggml_nrows(lo) <= 8 && ggml_nrows(lo) == xn->ne[2] &&
         lo->ne[0] == w->ne[0] && lo->ne[0] % 32 == 0 && lo->ne[0] >= 128 && lo->ne[0] <= HC_MIX1_KMAX && w->type == GGML_TYPE_Q8_0 &&
         w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_get_op_params_i32(pre, 1) != 0 &&
-        xn->type == GGML_TYPE_F32 && xn->nb[0] == sizeof(float) && xn->ne[1] == 4 && xn->ne[2] == 1 && xn->ne[3] == 1 &&
+        xn->type == GGML_TYPE_F32 && xn->nb[0] == sizeof(float) && xn->ne[1] == 4 && xn->ne[3] == 1 &&
         w->ne[1] == 4*xn->ne[0] && pre->type == GGML_TYPE_F32 && pre->nb[0] == sizeof(float) && pre->ne[0] == xn->ne[0] &&
-        ggml_nrows(pre) == 1 && !overlaps(pre, xn) && !overlaps(pre, lo);
+        ggml_nrows(pre) == ggml_nrows(lo) && ggml_is_contiguous(pre) && !overlaps(pre, xn) && !overlaps(pre, lo);
 }
 
 void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, const ggml_tensor * mm, ggml_tensor * pre) {
@@ -442,9 +446,9 @@ void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     const ggml_tensor * xn = pre->src[0];
     const int E = (int) xn->ne[0];
     const int no = 64/((int) w->ne[0]/32) * HC_MIX1_IT; // outputs per block
-    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3((E + no - 1)/no, 1, 1), dim3(256, 1, 1), 0, ctx.stream());
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3((E + no - 1)/no, (unsigned) xn->ne[2], 1), dim3(256, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(hc_up_mix1_f32, lp, (const float *) scale->src[0]->data, (const char *) w->data, (const float *) xn->data,
-        (float *) pre->data, (int) w->ne[0], E, (int64_t) w->nb[1], (int64_t) (xn->nb[1]/sizeof(float)),
+        (float *) pre->data, (int) w->ne[0], E, (int64_t) w->nb[1], (int64_t) (xn->nb[1]/sizeof(float)), (int64_t) (xn->nb[2]/sizeof(float)),
         ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(pre, 0));
 }
 
@@ -461,6 +465,12 @@ static __global__ void hc_down_inject_f32(
     __shared__ float red[NI];
     const int tid = threadIdx.x;
     const int bx  = blockIdx.x;
+    // blockIdx.y: token
+    qs   += (int64_t) blockIdx.y*NI*64*32;
+    ds   += (int64_t) blockIdx.y*NI*64;
+    x    += (int64_t) blockIdx.y*NI*64*32;
+    dst  += (int64_t) blockIdx.y*M;
+    dsti += (int64_t) blockIdx.y*4;
     float acc = 0.0f;
     if (bx >= 4) {
         // one Q8_0 block of the row per thread
@@ -588,7 +598,7 @@ static __global__ void hc_quantize(const float * __restrict__ x, int8_t * __rest
 bool ggml_cuda_hc_down_inject_supported(const int cc, const ggml_tensor * down, const ggml_tensor * inject) {
     const ggml_tensor * w = down->src[0], * wi = inject->src[0], * x = down->src[1];
     return GGML_CUDA_CC_IS_GCN(cc) && inject->src[1] == x && w->type == GGML_TYPE_Q8_0 && wi->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
-        ggml_is_contiguous(x) && ggml_nrows(x) == 1 && ((uintptr_t) x->data) % 16 == 0 && x->ne[0] == HC_DI_VMAX*64*32 &&
+        ggml_is_contiguous(x) && ggml_nrows(x) <= 8 && ((uintptr_t) x->data) % 16 == 0 && x->ne[0] == HC_DI_VMAX*64*32 &&
         ggml_is_matrix(w) && ggml_is_matrix(wi) && w->ne[0] == x->ne[0] && wi->ne[0] == x->ne[0] && wi->ne[1] == 4 &&
         wi->nb[0] == sizeof(float) && wi->nb[1] % 16 == 0 && ((uintptr_t) wi->data) % 16 == 0 &&
         down->type == GGML_TYPE_F32 && inject->type == GGML_TYPE_F32 && ggml_is_contiguous(down) && ggml_is_contiguous(inject);
@@ -597,14 +607,14 @@ bool ggml_cuda_hc_down_inject_supported(const int cc, const ggml_tensor * down, 
 static void hc_down_inject_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * inject, const int8_t * qs, const float * ds) {
     const ggml_tensor * w = down->src[0], * wi = inject->src[0];
     const int M = (int) w->ne[1];
-    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3(M + 4, 1, 1), dim3(64*HC_DI_VMAX, 1, 1), 0, ctx.stream());
+    const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3(M + 4, (unsigned) ggml_nrows(down), 1), dim3(64*HC_DI_VMAX, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(hc_down_inject_f32<HC_DI_VMAX>, lp, (const char *) w->data, (const float *) wi->data, qs, ds, (const float *) down->src[1]->data,
         (float *) down->data, (float *) inject->data, M, (int64_t) w->nb[1], (int64_t) (wi->nb[1]/sizeof(float)));
 }
 
 void ggml_cuda_hc_down_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * inject) {
     const ggml_tensor * x = down->src[1];
-    const int K = (int) x->ne[0];
+    const int K = (int) ggml_nelements(x); // of all tokens
     ggml_cuda_pool_alloc<char> tmp(ctx.pool(), K + K/32*sizeof(float));
     int8_t * qs = (int8_t *) tmp.get();
     float  * ds = (float *) (tmp.get() + K);

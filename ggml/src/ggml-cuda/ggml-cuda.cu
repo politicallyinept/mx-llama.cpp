@@ -6571,7 +6571,7 @@ static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
         return cgraph->nodes[j++];
     };
     ggml_tensor * m0 = next(GGML_OP_MUL_MAT_ID);
-    if (!m0 || m0->src[1]->ne[1] != 1 || m0->src[1]->ne[2] != 1) {
+    if (!m0 || m0->src[1]->ne[1] != 1 || m0->src[1]->ne[2] > 4) {
         return 0;
     }
     ggml_tensor * m1  = next(GGML_OP_MUL_MAT_ID);

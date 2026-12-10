@@ -4528,7 +4528,7 @@ static __device__ __forceinline__ float moe_she_q8_item(const char * __restrict_
     return d * __low2float(y[b].ds) * (float) s;
 }
 
-// rows 0 .. n - 1: x1 + row*s1 (ne1 values), row n: x2 (ne2 values); both padded to ne_pad
+// rows 0 .. n - 1: x1 + row*s1 (ne1 values), then the rows of x2 (ne2 values each); both padded to ne_pad
 static __global__ void moe_she_quantize(const float * __restrict__ x1, const float * __restrict__ x2, block_q8_1 * __restrict__ y,
         const int n, const int ne1, const int ne2, const int64_t s1, const int ne_pad) {
     const int i   = blockIdx.x*256 + threadIdx.x;
@@ -4536,7 +4536,7 @@ static __global__ void moe_she_quantize(const float * __restrict__ x1, const flo
     if (i >= ne_pad) {
         return;
     }
-    const float xi = row < n ? (i < ne1 ? x1[row*s1 + i] : 0.0f) : (i < ne2 ? x2[i] : 0.0f);
+    const float xi = row < n ? (i < ne1 ? x1[row*s1 + i] : 0.0f) : (i < ne2 ? x2[(row - n)*ne2 + i] : 0.0f);
     const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
     const float sum  = warp_reduce_sum<QK8_1>(xi);
     const float d = amax / 127.0f;
@@ -4551,7 +4551,8 @@ struct moe_she_up_t {
     const char * vg; const char * vu; const char * vgs; const char * vus;
     const int32_t * ids; float * dst; float * dst_sh;
     int64_t sg_row, sg_exp, su_row, su_exp, sgs_row, sus_row, s1_dst;
-    int K, M, Ms, n_used;
+    int K, M, Ms, n_used, T;
+    int64_t ids_s1;
 };
 
 // small blocks spread evenly over the compute units
@@ -4563,15 +4564,18 @@ static __global__ void moe_she_up(const block_q8_1 * __restrict__ vy, const moe_
     extern __shared__ int4 ys_raw[];
     block_q8_1 * ys = (block_q8_1 *) ys_raw;
     const int nyb = a.K / QK8_1;
-    for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += MOE_SHE_UP_WG) {
-        ((int *) ys)[i] = ((const int *) vy)[i];
-    }
     const int rpb  = MOE_SHE_UP_WG/16;
-    const int gx   = (a.M + rpb - 1)/rpb;
+    const int gx   = (a.M  + rpb - 1)/rpb; // blocks of a routed slot
+    const int gs   = (a.Ms + rpb - 1)/rpb; // blocks of a token's shared expert
     const int bx   = blockIdx.x;
-    const bool sh  = bx >= gx*a.n_used;
-    const int slot = sh ? 0 : bx / gx;
-    const int row  = (sh ? bx - gx*a.n_used : bx % gx)*rpb + threadIdx.x / 16;
+    const int nr   = gx*a.n_used*a.T;
+    const bool sh  = bx >= nr;
+    const int slot = sh ? 0 : bx / gx;     // over all tokens
+    const int tok  = sh ? (bx - nr) / gs : slot / a.n_used;
+    const int row  = (sh ? (bx - nr) % gs : bx % gx)*rpb + threadIdx.x / 16;
+    for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += MOE_SHE_UP_WG) {
+        ((int *) ys)[i] = ((const int *) (vy + (int64_t) tok*nyb))[i];
+    }
     const int sub  = threadIdx.x % 16;
     __syncthreads();
     float ag = 0.0f, au = 0.0f;
@@ -4579,7 +4583,7 @@ static __global__ void moe_she_up(const block_q8_1 * __restrict__ vy, const moe_
         return;
     }
     if (!sh) {
-        const int expert = a.ids[slot];
+        const int expert = a.ids[tok*a.ids_s1 + slot % a.n_used];
         const char * rg = a.vg + expert*a.sg_exp + row*a.sg_row;
         const char * ru = a.vu + expert*a.su_exp + row*a.su_row;
         const int nit = (a.K / QK_K)*8;
@@ -4603,7 +4607,7 @@ static __global__ void moe_she_up(const block_q8_1 * __restrict__ vy, const moe_
     if (sub == 0) {
         const float v = moe_glu(ag, au, INFINITY);
         if (sh) {
-            a.dst_sh[row] = v;
+            a.dst_sh[(int64_t) tok*a.Ms + row] = v;
         } else {
             a.dst[slot*a.s1_dst + row] = v;
         }
@@ -4614,15 +4618,16 @@ struct moe_she_down_t {
     const char * vd; const char * vds;
     const int32_t * ids; float * dst; float * dst_sh;
     int64_t s_row, s_exp, ss_row, s1_dst;
-    int M, Ms, N, n_used, s_col;
+    int M, Ms, N, n_used, s_col, T;
+    int64_t ids_s1;
 };
 
 __launch_bounds__(256)
 static __global__ void moe_she_down(const block_q8_1 * __restrict__ vy, const moe_she_down_t a) {
     const int gx   = (a.N + 31)/32;
     const int bx   = blockIdx.x;
-    const bool sh  = bx >= gx*a.n_used;
-    const int slot = sh ? a.n_used : bx / gx;
+    const int slot = bx / gx; // the routed slots of all tokens, then the tokens' shared experts
+    const bool sh  = slot >= a.n_used*a.T;
     const int row  = (bx % gx)*32 + threadIdx.x / 8;
     const int sub  = threadIdx.x % 8;
     if (row >= a.N) {
@@ -4631,7 +4636,7 @@ static __global__ void moe_she_down(const block_q8_1 * __restrict__ vy, const mo
     const block_q8_1 * y = vy + (int64_t) slot*a.s_col;
     float acc = 0.0f;
     if (!sh) {
-        const char * xr = a.vd + a.ids[slot]*a.s_exp + row*a.s_row;
+        const char * xr = a.vd + a.ids[(slot / a.n_used)*a.ids_s1 + slot % a.n_used]*a.s_exp + row*a.s_row;
         const int nb = a.M / QK5_1;
 #pragma unroll 4
         for (int kb = sub; kb < nb; kb += 8) {
@@ -4656,7 +4661,7 @@ static __global__ void moe_she_down(const block_q8_1 * __restrict__ vy, const mo
     }
     if (sub == 0) {
         if (sh) {
-            a.dst_sh[row] = acc;
+            a.dst_sh[(int64_t) (slot - a.n_used*a.T)*a.N + row] = acc;
         } else {
             a.dst[slot*a.s1_dst + row] = acc;
         }
@@ -4670,6 +4675,12 @@ static __global__ void moe_she_sum(const float * __restrict__ experts, const flo
     __shared__ float red[4];
     const int tid = threadIdx.x;
     const int c4  = blockIdx.x*256 + tid;
+    const int64_t tok = blockIdx.y;
+    experts += tok*NU*s1;
+    weights += tok*NU;
+    sh      += tok*N;
+    x       += tok*K;
+    dst     += tok*N;
     float acc = 0.0f;
 #pragma unroll 4
     for (int k = tid; k < K/4; k += 256) {
@@ -4720,9 +4731,9 @@ bool ggml_cuda_moe_she_supported(int cc, const ggml_cuda_moe_she_args & a) {
     const auto overlap = [](const ggml_tensor * p, const ggml_tensor * q) {
         return (const char *) p->data < (const char *) q->data + ggml_nbytes(q) && (const char *) q->data < (const char *) p->data + ggml_nbytes(p);
     };
-    const int64_t K = a.gate_exps->ne[0], M = a.gate_exps->ne[1], N = a.down_exps->ne[1], Ms = a.gate_sh->ne[1], NU = a.ids->ne[0];
-    if (!kq(a.gate_exps) || !kq(a.up_exps) || a.down_exps->type != GGML_TYPE_Q5_1 || a.gate_sh->type != GGML_TYPE_Q8_0 ||
-            a.up_sh->type != GGML_TYPE_Q8_0 || a.down_sh->type != GGML_TYPE_Q8_0 || NU != 10 || a.ids->ne[1] != 1 || a.ids->type != GGML_TYPE_I32 ||
+    const int64_t K = a.gate_exps->ne[0], M = a.gate_exps->ne[1], N = a.down_exps->ne[1], Ms = a.gate_sh->ne[1], NU = a.ids->ne[0], T = a.ids->ne[1];
+    if (T < 1 || T > 4 || !kq(a.gate_exps) || !kq(a.up_exps) || a.down_exps->type != GGML_TYPE_Q5_1 || a.gate_sh->type != GGML_TYPE_Q8_0 ||
+            a.up_sh->type != GGML_TYPE_Q8_0 || a.down_sh->type != GGML_TYPE_Q8_0 || NU != 10 || ggml_nelements(a.ids) != NU*T || a.ids->type != GGML_TYPE_I32 ||
             a.ids->nb[0] != sizeof(int32_t)) {
         return false;
     }
@@ -4733,9 +4744,9 @@ bool ggml_cuda_moe_she_supported(int cc, const ggml_cuda_moe_she_args & a) {
     }
     if (K % 256 != 0 || K > 8192 || M > 4096 || M % 32 != 0 || Ms % 32 != 0 || N % 32 != 0 || M <= 0 || Ms <= 0 ||
             !ggml_are_same_shape(a.gate_exps, a.up_exps) || !ggml_are_same_shape(a.gate_sh, a.up_sh) || a.gate_sh->ne[0] != K ||
-            a.down_exps->ne[0] != M || a.down_sh->ne[0] != Ms || a.down_sh->ne[1] != N || ggml_nelements(a.x) != K ||
-            ggml_nelements(a.weights) != NU || ggml_nelements(a.gate_inp) != K || ggml_nelements(a.glu) != M*NU || a.glu->ne[0] != M ||
-            ggml_nelements(a.down) != N*NU || a.down->ne[0] != N || ggml_nelements(a.dst) != N ||
+            a.down_exps->ne[0] != M || a.down_sh->ne[0] != Ms || a.down_sh->ne[1] != N || a.x->ne[0] != K || ggml_nelements(a.x) != K*T ||
+            ggml_nelements(a.weights) != NU*T || ggml_nelements(a.gate_inp) != K || ggml_nelements(a.glu) != M*NU*T || a.glu->ne[0] != M ||
+            ggml_nelements(a.down) != N*NU*T || a.down->ne[0] != N || ggml_nelements(a.dst) != N*T ||
             !ggml_is_matrix(a.gate_sh) || !ggml_is_matrix(a.up_sh) || !ggml_is_matrix(a.down_sh)) {
         return false;
     }
@@ -4747,14 +4758,14 @@ bool ggml_cuda_moe_she_supported(int cc, const ggml_cuda_moe_she_args & a) {
 void ggml_cuda_moe_she(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_she_args & a) {
     cudaStream_t stream = ctx.stream();
     const int K = (int) a.gate_exps->ne[0], M = (int) a.gate_exps->ne[1], N = (int) a.down_exps->ne[1], Ms = (int) a.gate_sh->ne[1];
-    const int NU  = (int) a.ids->ne[0];
+    const int NU  = (int) a.ids->ne[0], T = (int) a.ids->ne[1];
     const int pad = GGML_PAD(std::max(M, Ms), 256);
-    ggml_cuda_pool_alloc<block_q8_1> y1(ctx.pool(), K/QK8_1);
-    ggml_cuda_pool_alloc<block_q8_1> y2(ctx.pool(), (NU + 1)*(pad/QK8_1));
-    ggml_cuda_pool_alloc<float>      sh_up(ctx.pool(), Ms);
-    ggml_cuda_pool_alloc<float>      sh_down(ctx.pool(), N);
+    ggml_cuda_pool_alloc<block_q8_1> y1(ctx.pool(), T*(K/QK8_1));
+    ggml_cuda_pool_alloc<block_q8_1> y2(ctx.pool(), T*(NU + 1)*(pad/QK8_1));
+    ggml_cuda_pool_alloc<float>      sh_up(ctx.pool(), T*Ms);
+    ggml_cuda_pool_alloc<float>      sh_down(ctx.pool(), T*N);
 
-    moe_vec_quantize_gather<<<dim3(K/256, 1), 256, 0, stream>>>((const float *) a.x->data, nullptr, y1.get(), K, K, K);
+    moe_vec_quantize_gather<<<dim3(K/256, T), 256, 0, stream>>>((const float *) a.x->data, nullptr, y1.get(), K, K, K);
 
     moe_she_up_t u;
     u.vg = (const char *) a.gate_exps->data; u.vu = (const char *) a.up_exps->data;
@@ -4762,9 +4773,9 @@ void ggml_cuda_moe_she(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_she_
     u.ids = (const int32_t *) a.ids->data; u.dst = (float *) a.glu->data; u.dst_sh = sh_up.get();
     u.sg_row = a.gate_exps->nb[1]; u.sg_exp = a.gate_exps->nb[2]; u.su_row = a.up_exps->nb[1]; u.su_exp = a.up_exps->nb[2];
     u.sgs_row = a.gate_sh->nb[1]; u.sus_row = a.up_sh->nb[1]; u.s1_dst = M;
-    u.K = K; u.M = M; u.Ms = Ms; u.n_used = NU;
+    u.K = K; u.M = M; u.Ms = Ms; u.n_used = NU; u.T = T; u.ids_s1 = a.ids->nb[1]/sizeof(int32_t);
     const int rpb = MOE_SHE_UP_WG/16;
-    const dim3 gu(((M + rpb - 1)/rpb)*NU + (Ms + rpb - 1)/rpb);
+    const dim3 gu(T*(((M + rpb - 1)/rpb)*NU + (Ms + rpb - 1)/rpb));
     const size_t shm = (K / QK8_1)*sizeof(block_q8_1);
     const bool g5 = a.gate_exps->type == GGML_TYPE_Q5_K, u5 = a.up_exps->type == GGML_TYPE_Q5_K;
     if (g5 && u5)  { moe_she_up<true,  true ><<<gu, MOE_SHE_UP_WG, shm, stream>>>(y1.get(), u); }
@@ -4772,16 +4783,16 @@ void ggml_cuda_moe_she(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_she_
     else if (u5)   { moe_she_up<false, true ><<<gu, MOE_SHE_UP_WG, shm, stream>>>(y1.get(), u); }
     else           { moe_she_up<false, false><<<gu, MOE_SHE_UP_WG, shm, stream>>>(y1.get(), u); }
 
-    moe_she_quantize<<<dim3(pad/256, NU + 1), 256, 0, stream>>>((const float *) a.glu->data, sh_up.get(), y2.get(), NU, M, Ms, M, pad);
+    moe_she_quantize<<<dim3(pad/256, T*(NU + 1)), 256, 0, stream>>>((const float *) a.glu->data, sh_up.get(), y2.get(), T*NU, M, Ms, M, pad);
 
     moe_she_down_t d;
     d.vd = (const char *) a.down_exps->data; d.vds = (const char *) a.down_sh->data;
     d.ids = (const int32_t *) a.ids->data; d.dst = (float *) a.down->data; d.dst_sh = sh_down.get();
     d.s_row = a.down_exps->nb[1]; d.s_exp = a.down_exps->nb[2]; d.ss_row = a.down_sh->nb[1]; d.s1_dst = N;
-    d.M = M; d.Ms = Ms; d.N = N; d.n_used = NU; d.s_col = pad/QK8_1;
-    moe_she_down<<<dim3(((N + 31)/32)*(NU + 1)), 256, 0, stream>>>(y2.get(), d);
+    d.M = M; d.Ms = Ms; d.N = N; d.n_used = NU; d.s_col = pad/QK8_1; d.T = T; d.ids_s1 = a.ids->nb[1]/sizeof(int32_t);
+    moe_she_down<<<dim3(((N + 31)/32)*(NU + 1)*T), 256, 0, stream>>>(y2.get(), d);
 
-    moe_she_sum<10><<<dim3((N/4 + 255)/256), 256, 0, stream>>>((const float *) a.down->data, (const float *) a.weights->data, sh_down.get(),
+    moe_she_sum<10><<<dim3((N/4 + 255)/256, T), 256, 0, stream>>>((const float *) a.down->data, (const float *) a.weights->data, sh_down.get(),
         (const float *) a.gate_inp->data, (const float *) a.x->data, (float *) a.dst->data, N, K, N);
     CUDA_CHECK(cudaGetLastError());
 }
