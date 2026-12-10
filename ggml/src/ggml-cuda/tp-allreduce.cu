@@ -1497,6 +1497,9 @@ bool tp_custom_ar_prepare(CustomARContext * ctx,
             return false;
         }
         if (ctx->width_transition_seen) {
+            // this message only: the pooled broadcast path stays safe, so one multi-token batch must not
+            // take the custom path away from every later decode step
+            plan->transient_refusal = true;
             return false;
         }
     }
