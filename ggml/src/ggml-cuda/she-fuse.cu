@@ -196,8 +196,11 @@ bool ggml_cuda_gcn_f32_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor
     static const int env_ks = she_fuse_env("GGML_CUDA_SHE_FUSE_KS", 0);
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    // the hyper-connection inject (4 rows of 10240): opt in with GGML_CUDA_HC_INJECT=1
+    static const int env_hc = she_fuse_env("GGML_CUDA_HC_INJECT", 0);
+    const bool hc_inject = env_hc && M == 4 && K >= 4096;
     if (!env || !GGML_CUDA_CC_IS_GCN(cc) || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
-            dst->type != GGML_TYPE_F32 || N < 1 || N > 4 || M <= 64 || M > 8192 || K % 4 != 0 || K < 1024 || K > INT_MAX ||
+            dst->type != GGML_TYPE_F32 || N < 1 || N > 4 || (M <= 64 && !hc_inject) || M > 8192 || K % 4 != 0 || K < 1024 || K > INT_MAX ||
             src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
             src0->nb[0] != sizeof(float) || src0->nb[1] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0 ||
             src1->nb[0] != sizeof(float) || (N > 1 && src1->nb[1] % 16 != 0) || ((uintptr_t) src1->data) % 16 != 0 ||
