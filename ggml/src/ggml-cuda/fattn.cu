@@ -5,6 +5,7 @@
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
+#include "lightning-indexer.cuh"
 #include "rq-fattn.cuh"
 
 #if !defined(GGML_USE_MUSA)
@@ -862,6 +863,9 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     // CV port: GCN prefill with D = 256, f32 accumulation (env gate GGML_CUDA_FA_DENSE_GCN=1, default off)
+    if (ggml_cuda_flash_attn_sel(ctx, dst)) {
+        return;
+    }
     if (ggml_cuda_flash_attn_ext_dense_gcn(ctx, dst)) {
         return;
     }

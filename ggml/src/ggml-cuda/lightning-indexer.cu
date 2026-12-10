@@ -1,4 +1,6 @@
 #include "common.cuh"
+#include <cstdlib>
+#include <cstring>
 #include "lightning-indexer.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
@@ -753,4 +755,182 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         default:
             return false;
     }
+}
+
+// ---- flash attention of one query over the few KV rows its mask selects (gfx906 decode of sparse attention models) ----
+// D = 256, F16 KV, R query heads per KV head. A wave holds 4 values per lane: it scans every NW-th chunk of 32 mask entries and reads only the
+// selected rows, 4 at a time. The waves of a block merge in shared memory, fa_sel_merge joins the blocks.
+struct __align__(8) fa_half4 {
+    half x, y, z, w;
+};
+
+static __device__ __forceinline__ float4 fa_sel_f4(const fa_half4 v) {
+    return make_float4(__half2float(v.x), __half2float(v.y), __half2float(v.z), __half2float(v.w));
+}
+
+#define FA_SEL_G 32 // blocks per KV head
+
+template <int R>
+__launch_bounds__(256)
+static __global__ void fa_sel_part(const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const half * __restrict__ mask,
+        float * __restrict__ acc_out, float2 * __restrict__ ds_out, const int n_kv, const float scale, const int64_t qs2,
+        const int64_t ks1, const int64_t ks2, const int64_t vs1, const int64_t vs2) {
+    __shared__ float4 lacc[4][R][64];
+    __shared__ float2 lds[4][R];
+    const int lane = threadIdx.x % 64;
+    const int wave = threadIdx.x / 64;
+    const int hk   = blockIdx.y;
+    const int NW   = FA_SEL_G*4;
+    k += hk*ks2;
+    v += hk*vs2;
+    float4 qv[R], acc[R];
+    float  mx[R], sum[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        qv[r]  = ((const float4 *) (q + (hk*R + r)*qs2))[lane];
+        qv[r].x *= scale; qv[r].y *= scale; qv[r].z *= scale; qv[r].w *= scale;
+        acc[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        mx[r]  = -INFINITY;
+        sum[r] = 0.0f;
+    }
+    for (int b = blockIdx.x*4 + wave; b*32 < n_kv; b += NW) {
+        const int  ir = b*32 + lane;
+        const bool on = lane < 32 && ir < n_kv && __half2float(mask[min(ir, n_kv - 1)]) > -65504.0f;
+        unsigned bits = (unsigned) __ballot(on);
+        while (bits) {
+            int    row[4];
+            fa_half4 kh[4], vh[4];
+            int n = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                row[i] = b*32 + (bits ? __ffs(bits) - 1 : 0);
+                if (bits) {
+                    n++;
+                    bits &= bits - 1;
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kh[i] = ((const fa_half4 *) (k + row[i]*ks1))[lane];
+                vh[i] = ((const fa_half4 *) (v + row[i]*vs1))[lane];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                if (i >= n) {
+                    break;
+                }
+                const float4 kf = fa_sel_f4(kh[i]);
+                const float4 vf = fa_sel_f4(vh[i]);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    float sc = qv[r].x*kf.x + qv[r].y*kf.y + qv[r].z*kf.z + qv[r].w*kf.w;
+#pragma unroll
+                    for (int off = 32; off > 0; off >>= 1) {
+                        sc += __shfl_xor(sc, off, 64);
+                    }
+                    float wt = 1.0f;
+                    if (sc > mx[r]) {
+                        const float dn = expf(mx[r] - sc);
+                        acc[r].x *= dn; acc[r].y *= dn; acc[r].z *= dn; acc[r].w *= dn;
+                        sum[r]   *= dn;
+                        mx[r]     = sc;
+                    } else {
+                        wt = expf(sc - mx[r]);
+                    }
+                    acc[r].x += wt*vf.x; acc[r].y += wt*vf.y; acc[r].z += wt*vf.z; acc[r].w += wt*vf.w;
+                    sum[r]   += wt;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        lacc[wave][r][lane] = acc[r];
+        if (lane == 0) {
+            lds[wave][r] = make_float2(mx[r], sum[r]);
+        }
+    }
+    __syncthreads();
+    if (wave != 0) {
+        return;
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            M = fmaxf(M, lds[w][r].x);
+        }
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float  t = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const float2 d = lds[w][r];
+            const float  f = d.y > 0.0f ? expf(d.x - M) : 0.0f;
+            const float4 l = lacc[w][r][lane];
+            a.x += f*l.x; a.y += f*l.y; a.z += f*l.z; a.w += f*l.w;
+            t   += f*d.y;
+        }
+        const int o = (hk*R + r)*FA_SEL_G + blockIdx.x;
+        ((float4 *) acc_out)[o*64 + lane] = a;
+        if (lane == 0) {
+            ds_out[o] = make_float2(M, t);
+        }
+    }
+}
+
+static __global__ void fa_sel_merge(const float * __restrict__ acc, const float2 * __restrict__ ds, float * __restrict__ dst) {
+    const int h    = blockIdx.x;
+    const int lane = threadIdx.x;
+    float2 d[FA_SEL_G];
+    float4 l[FA_SEL_G];
+#pragma unroll
+    for (int g = 0; g < FA_SEL_G; ++g) {
+        d[g] = ds[h*FA_SEL_G + g];
+        l[g] = ((const float4 *) acc)[(h*FA_SEL_G + g)*64 + lane];
+    }
+    float M = -INFINITY;
+#pragma unroll
+    for (int g = 0; g < FA_SEL_G; ++g) {
+        M = fmaxf(M, d[g].x);
+    }
+    float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float  t = 0.0f;
+#pragma unroll
+    for (int g = 0; g < FA_SEL_G; ++g) {
+        const float f = d[g].y > 0.0f ? expf(d[g].x - M) : 0.0f;
+        a.x += f*l[g].x; a.y += f*l[g].y; a.z += f*l[g].z; a.w += f*l[g].w;
+        t   += f*d[g].y;
+    }
+    ((float4 *) dst)[h*64 + lane] = make_float4(a.x/t, a.y/t, a.z/t, a.w/t);
+}
+
+// GGML_CUDA_FA_SEL=1, default off. Masks that only select: every finite entry is taken as 0.
+bool ggml_cuda_flash_attn_sel(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    static const int env = [] { const char * e = getenv("GGML_CUDA_FA_SEL"); return e ? atoi(e) : 0; }();
+    if (!env || !GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[ctx.device].cc)) {
+        return false;
+    }
+    const ggml_tensor * Q = dst->src[0], * K = dst->src[1], * V = dst->src[2], * mask = dst->src[3];
+    float p[3];
+    memcpy(p, dst->op_params, sizeof(p)); // scale, max_bias, logit_softcap
+    if (ggml_get_op_params_i32(dst, 4) <= 0 || dst->src[4] || dst->src[5] || dst->src[6] || dst->src[7] || !mask || p[1] != 0.0f || p[2] != 0.0f ||
+            Q->type != GGML_TYPE_F32 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || mask->type != GGML_TYPE_F16 || dst->type != GGML_TYPE_F32 ||
+            Q->ne[0] != 256 || K->ne[0] != 256 || V->ne[0] != 256 || Q->ne[1] != 1 || Q->ne[3] != 1 || K->ne[3] != 1 ||
+            Q->nb[0] != sizeof(float) || K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) || K->ne[2] <= 0 || Q->ne[2] != 3*K->ne[2] ||
+            V->ne[2] != K->ne[2] || V->ne[1] != K->ne[1] || mask->ne[0] != K->ne[1] || mask->ne[1] < 1 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            mask->nb[0] != sizeof(half) || !ggml_is_contiguous(dst) || ((uintptr_t) Q->data) % 16 || ((uintptr_t) dst->data) % 16 || Q->nb[2] % 16 ||
+            ((uintptr_t) K->data) % 8 || ((uintptr_t) V->data) % 8) {
+        return false;
+    }
+    const int nh = (int) Q->ne[2];
+    ggml_cuda_pool_alloc<float>  acc(ctx.pool(), nh*FA_SEL_G*256);
+    ggml_cuda_pool_alloc<float2> ds(ctx.pool(), nh*FA_SEL_G);
+    const ggml_cuda_kernel_launch_params lp(dim3(FA_SEL_G, (unsigned) K->ne[2], 1), dim3(256, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(fa_sel_part<3>, lp, (const char *) Q->data, (const char *) K->data, (const char *) V->data, (const half *) mask->data,
+        acc.get(), ds.get(), (int) K->ne[1], p[0], (int64_t) Q->nb[2], (int64_t) K->nb[1], (int64_t) K->nb[2], (int64_t) V->nb[1], (int64_t) V->nb[2]);
+    const ggml_cuda_kernel_launch_params lm(dim3(nh, 1, 1), dim3(64, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(fa_sel_merge, lm, acc.get(), ds.get(), (float *) dst->data);
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
