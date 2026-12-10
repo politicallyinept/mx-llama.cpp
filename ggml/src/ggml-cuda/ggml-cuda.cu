@@ -149,6 +149,7 @@ static void ggml_cuda_repack_moe_fusion_count(ggml_type type, int cols) {
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -238,6 +239,41 @@ static bool ggml_cuda_register_host_enabled() {
 static bool ggml_cuda_fusion_disabled() {
     static const bool disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSION");
     return disabled;
+}
+
+// fusion bisection, default inactive: GGML_CUDA_FUSION_ONLY / GGML_CUDA_FUSION_SKIP take comma-separated
+// sites ("fork", "main") or site:op pairs ("main:CONCAT"); GGML_CUDA_FUSION_TRACE=1 logs each distinct fusion once
+static bool ggml_cuda_fusion_site_enabled(const char * site, ggml_op op) {
+    static const char * only = getenv("GGML_CUDA_FUSION_ONLY");
+    static const char * skip = getenv("GGML_CUDA_FUSION_SKIP");
+    if (!only && !skip) {
+        return true;
+    }
+    const std::string pair = std::string(",") + site + ":" + ggml_op_name(op) + ",";
+    const std::string bare = std::string(",") + site + ",";
+    const auto listed = [&](const char * list) {
+        const std::string l = std::string(",") + list + ",";
+        return l.find(pair) != std::string::npos || l.find(bare) != std::string::npos;
+    };
+    return (!only || listed(only)) && (!skip || !listed(skip));
+}
+
+static void ggml_cuda_fusion_site_trace(const char * site, const ggml_cgraph * cgraph, int i, int n_skip) {
+    static const bool on = ggml_cuda_env_flag("GGML_CUDA_FUSION_TRACE");
+    if (!on) {
+        return;
+    }
+    static std::mutex mtx;
+    static std::set<std::string> seen;
+    std::string ops;
+    for (int k = i; k <= i + n_skip; ++k) {
+        ops += std::string(k == i ? "" : "+") + ggml_op_name(cgraph->nodes[k]->op);
+    }
+    const std::string key = std::string(site) + ":" + ggml_op_name(cgraph->nodes[i]->op) + " " + ops;
+    std::lock_guard<std::mutex> lock(mtx);
+    if (seen.insert(key).second) {
+        GGML_LOG_WARN("[fusion-site] %s (first: %s)\n", key.c_str(), cgraph->nodes[i]->name);
+    }
 }
 
 static bool ggml_cuda_p2p_enabled() {
@@ -7706,9 +7742,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 int nodes_to_skip = 0;
                 if (!ggml_cuda_fusion_disabled()) {
-                    nodes_to_skip = ggml_cuda_try_fuse_fork(cuda_ctx, cgraph, i);
-                    if (nodes_to_skip == 0) {
+                    const char * fuse_site = "fork";
+                    if (ggml_cuda_fusion_site_enabled("fork", node->op)) {
+                        nodes_to_skip = ggml_cuda_try_fuse_fork(cuda_ctx, cgraph, i);
+                    }
+                    if (nodes_to_skip == 0 && ggml_cuda_fusion_site_enabled("main", node->op)) {
+                        fuse_site     = "main";
                         nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    }
+                    if (nodes_to_skip != 0) {
+                        ggml_cuda_fusion_site_trace(fuse_site, cgraph, i, nodes_to_skip);
                     }
                 }
 
