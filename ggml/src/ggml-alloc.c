@@ -1160,7 +1160,8 @@ static bool ggml_gallocr_realloc_trace(void) {
 // sizes sufficient)?
 static bool ggml_gallocr_graph_fits(
         ggml_gallocr_t galloc, struct ggml_cgraph * graph,
-        struct node_alloc * node_allocs, int n_nodes, int n_leafs, bool trace) {
+        struct node_alloc * node_allocs, struct leaf_alloc * leaf_allocs,
+        int n_nodes, int n_leafs, bool trace) {
     if (n_nodes != graph->n_nodes) {
         if (trace) {
             GGML_LOG_INFO("[realloc] n_nodes %d -> %d\n", n_nodes, graph->n_nodes);
@@ -1173,6 +1174,18 @@ static bool ggml_gallocr_graph_fits(
             GGML_LOG_INFO("[realloc] n_leafs %d -> %d\n", n_leafs, graph->n_leafs);
         }
         return false;
+    }
+
+    // a leaf that no node consumes never shows up as a src below, so a grown one
+    // would silently overrun its old slot and overwrite the neighboring inputs
+    for (int i = 0; i < graph->n_leafs; i++) {
+        if (!ggml_gallocr_node_needs_realloc(galloc, graph->leafs[i], &leaf_allocs[i].leaf)) {
+            if (trace) {
+                GGML_LOG_INFO("[realloc] leaf %d %s grew past its slot: size_max=%zu\n",
+                        i, graph->leafs[i]->name, leaf_allocs[i].leaf.size_max);
+            }
+            return false;
+        }
     }
 
     for (int i = 0; i < graph->n_nodes; i++) {
@@ -1208,7 +1221,7 @@ static bool ggml_gallocr_graph_fits(
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
-    return !ggml_gallocr_graph_fits(galloc, graph, galloc->node_allocs, galloc->n_nodes, galloc->n_leafs,
+    return !ggml_gallocr_graph_fits(galloc, graph, galloc->node_allocs, galloc->leaf_allocs, galloc->n_nodes, galloc->n_leafs,
             ggml_gallocr_realloc_trace());
 }
 
@@ -1331,7 +1344,7 @@ static bool ggml_gallocr_layout_restore(ggml_gallocr_t galloc, struct ggml_cgrap
         if (key_ids != 0 && lay->key_ids != key_ids) {
             continue;
         }
-        if (!ggml_gallocr_graph_fits(galloc, graph, lay->node_allocs, lay->n_nodes, lay->n_leafs, trace)) {
+        if (!ggml_gallocr_graph_fits(galloc, graph, lay->node_allocs, lay->leaf_allocs, lay->n_nodes, lay->n_leafs, trace)) {
             if (trace) {
                 GGML_LOG_INFO("[realloc] layout key=%016llx matched but graph does not fit\n",
                         (unsigned long long) key);
