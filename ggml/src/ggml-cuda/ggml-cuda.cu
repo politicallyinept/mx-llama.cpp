@@ -6569,6 +6569,27 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
             return 4;
         }
     }
+    // decode: hc_down and hc_inject back to back (LLAMA_QWEN4_HC_EARLY=1), alone or behind the HC_POST of the previous sublayer
+    if (hc_fuse && node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
+            !ggml_cuda_repack_mul_mat_should_fire(node->src[0]) &&
+            ggml_cuda_hc_down_inject_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, node, cgraph->nodes[i + 1])) {
+        ggml_cuda_hc_down_inject(*cuda_ctx, node, cgraph->nodes[i + 1]);
+        return 1;
+    }
+    if (hc_fuse && node->op == GGML_OP_SCALE && i + 8 < cgraph->n_nodes && cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_POST) {
+        static const enum ggml_op hce_ops[9] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL,
+            GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT };
+        ggml_tensor ** n = cgraph->nodes + i;
+        const int hce_outs[5] = { i + 3, i + 5, i + 6, i + 7, i + 8 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 9, hce_ops, hce_outs, 5) && n[1]->src[0] == n[0] && n[2]->src[0] == n[1] && n[3]->src[2] == n[2] &&
+                ggml_get_unary_op(n[1]) == GGML_UNARY_OP_SIGMOID && ggml_get_op_params_f32(n[0], 1) == 0.0f && ggml_get_op_params_f32(n[2], 1) == 0.0f &&
+                n[6]->src[0] == n[5] && n[7]->src[1] == n[6] && !ggml_cuda_repack_mul_mat_should_fire(n[7]->src[0]) &&
+                ggml_cuda_hc_post_entry_supported(n[0]->src[0], n[3], n[4], n[5]) &&
+                ggml_cuda_hc_down_inject_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, n[7], n[8])) {
+            ggml_cuda_hc_post_entry(*cuda_ctx, n[0], n[2], n[3], n[4], n[5], n[7], n[8]);
+            return 8;
+        }
+    }
     if (hc_fuse && node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_PRE) {
         // prefill: MUL_MAT(hc_up) -> RESHAPE -> HC_PRE
         static const enum ggml_op hcn_ops[3] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
@@ -8160,6 +8181,16 @@ static void ggml_backend_cuda_fusion_alloc_deps(ggml_cgraph * cgraph, ggml_backe
     }
     static const bool hc_fuse = ggml_cuda_env_flag("GGML_CUDA_HC_FUSE");
     if (hc_fuse) {
+        // the fused hyper-connection exit and entry: keep the inputs of HC_POST alive until the next sublayer's down projections are done
+        for (int i = 0; i + 8 < cgraph->n_nodes; ++i) {
+            ggml_tensor ** n = cgraph->nodes + i;
+            if (n[0]->op == GGML_OP_SCALE && n[1]->op == GGML_OP_UNARY && n[2]->op == GGML_OP_SCALE && n[3]->op == GGML_OP_DSV4_HC_POST &&
+                    n[4]->op == GGML_OP_RMS_NORM && n[5]->op == GGML_OP_MUL && n[7]->op == GGML_OP_MUL_MAT && n[8]->op == GGML_OP_MUL_MAT) {
+                params->add_alloc_dep(params->user_data, n[0]->src[0], n[8]);
+                params->add_alloc_dep(params->user_data, n[3]->src[0], n[8]);
+                params->add_alloc_dep(params->user_data, n[3]->src[1], n[8]);
+            }
+        }
         // the fused hyper-connection entry reads the low-rank row and the streams while it writes the mixed stream
         for (int i = 0; i < cgraph->n_nodes; ++i) {
             ggml_tensor * pre = cgraph->nodes[i];

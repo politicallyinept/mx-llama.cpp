@@ -416,7 +416,15 @@ llama_model_qwen4exp::graph::build_hc_mix(
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
-        lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
+        lo = build_lora_mm(w_down, xn);
+        // LLAMA_QWEN4_HC_EARLY=1: both matmuls on xn back to back, so that one kernel can run them. Default off.
+        static const bool hc_early = [] { const char * e = getenv("LLAMA_QWEN4_HC_EARLY"); return e != nullptr && atoi(e) != 0; }();
+        if (hc_early && w_inject) {
+            inject = build_lora_mm(w_inject, xn);
+            ggml_build_forward_expand(gf, lo);
+            ggml_build_forward_expand(gf, inject);
+        }
+        lo = ggml_scale(ctx0, lo, 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
     ggml_tensor * gate = build_lora_mm(w_up, lo);
@@ -448,7 +456,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     cb(mixed, "hc_mixed", il);
 
     if (!w_down_inject && w_inject) {
-        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        inject = ggml_scale(ctx0, inject ? inject : build_lora_mm(w_inject, xn), 1.0f / (float) hc);
         cb(inject, "hc_inject", il);
     }
 
