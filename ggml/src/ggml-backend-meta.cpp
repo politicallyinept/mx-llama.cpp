@@ -4145,6 +4145,11 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                                 safe = false;
                                 break;
                             }
+                            // a joined token split was made whole where it was computed
+                            if (next->src[s]->op == GGML_OP_CONT && next->src[s]->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_JOIN &&
+                                    std::find(cgraph->nodes, cgraph->nodes + i, next->src[s]) != cgraph->nodes + i) {
+                                continue;
+                            }
                             if (ggml_backend_meta_get_split_state(next->src[s], false).axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
                                 safe = false;
                                 break;
