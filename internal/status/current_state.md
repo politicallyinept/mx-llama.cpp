@@ -15,7 +15,7 @@ section routes you to the authoritative file (DOC MAP, §4). Supersedes the
 - Binary lineage: `6348094563` → `408f94e8fa` (build 13371, tiled gate) → `2ac3590102`
   (build 13374, fleet-broken: stream-capture SIGABRT; kept as `bin.broken-2ac3590102-crashes`)
   → `5225ba847b` (build 13375, crash fix-forward) → `114d7c1d83` (build 13380, current).
-- llama-swap serves **21 entries** (verified live 2026-12-08). The `llama-server` macro in
+- llama-swap serves **33 entries** (config count, 2026-12-10). The `llama-server` macro in
   `/llama-swap/config.yaml` points at `/root/build-int4-ports/bin/llama-server`, so every
   macro-based entry rides the current fleet binary. Older docs framing an "old setup" are
   stale on this point.
@@ -85,7 +85,7 @@ Canonical running open-item ledger: workstation `~/workspace/MY-OPEN-ITEMS.md`
 | Forward plan | `internal/status/PLAN.md` (rewritten 2026-12-08) |
 | Running open-item ledger | workstation `~/workspace/MY-OPEN-ITEMS.md` (append-only, addenda) |
 | Fleet binary provenance | `/root/build-int4-ports/BUILD-PROVENANCE.txt` |
-| Live fleet config | `/llama-swap/config.yaml` (21 entries served, 2026-12-08) |
+| Live fleet config | `/llama-swap/config.yaml` (33 entries, 2026-12-10) |
 
 Ledger discipline: task-star LEDGERs and BENCH.md are historical records — never edit
 existing content; append addenda only. Privacy-scrub rules of `0c7fa2328e` apply to every
