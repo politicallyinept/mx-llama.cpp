@@ -2427,7 +2427,14 @@ static void * ggml_backend_cuda_comm_init(ggml_backend_t * backends, size_t n_ba
     const char * env = getenv("GGML_CUDA_ALLREDUCE");
     if (!env) {
         // Platform default: Linux uses NCCL, otherwise (generally Windows) internal
-#if defined(__linux__)
+#if defined(GGML_USE_HIP)
+        // two ranks keep the internal peer pipeline, as in a build without RCCL (the two measure within 1%)
+        if (n_backends == 2) {
+            ggml_backend_cuda_comm_init_internal(ret);
+        } else {
+            ggml_backend_cuda_comm_init_nccl(ret, /*forced =*/ false);
+        }
+#elif defined(__linux__)
         ggml_backend_cuda_comm_init_nccl(ret, /*forced =*/ false);
 #else
         ggml_backend_cuda_comm_init_internal(ret);
