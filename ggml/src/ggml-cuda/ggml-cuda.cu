@@ -6556,6 +6556,30 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // qwen4exp hyper-connection entry. Opt in with GGML_CUDA_HC_FUSE=1.
+    static const bool hc_fuse = ggml_cuda_env_flag("GGML_CUDA_HC_FUSE");
+    if (hc_fuse && node->op == GGML_OP_SCALE && i + 4 < cgraph->n_nodes && cgraph->nodes[i + 4]->op == GGML_OP_DSV4_HC_PRE) {
+        // decode: SCALE -> SILU -> MUL_MAT(hc_up) -> RESHAPE -> HC_PRE
+        static const enum ggml_op hc1_ops[5] = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+        const int hc1_outs[1] = { i + 4 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 5, hc1_ops, hc1_outs, 1) && cgraph->nodes[i + 3]->src[0] == cgraph->nodes[i + 2] &&
+                cgraph->nodes[i + 4]->src[1] == cgraph->nodes[i + 3] && !ggml_cuda_repack_mul_mat_should_fire(cgraph->nodes[i + 2]->src[0]) &&
+                ggml_cuda_hc_up_mix1_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4])) {
+            ggml_cuda_hc_up_mix1(*cuda_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
+            return 4;
+        }
+    }
+    if (hc_fuse && node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_PRE) {
+        // prefill: MUL_MAT(hc_up) -> RESHAPE -> HC_PRE
+        static const enum ggml_op hcn_ops[3] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+        const int hcn_outs[1] = { i + 2 };
+        if (ggml_can_fuse_subgraph(cgraph, i, 3, hcn_ops, hcn_outs, 1) && cgraph->nodes[i + 1]->src[0] == node &&
+                cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i + 1] && !ggml_cuda_repack_mul_mat_should_fire(node->src[0]) &&
+                ggml_cuda_gcn_hc_up_mix_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, node, cgraph->nodes[i + 2])) {
+            ggml_cuda_gcn_hc_up_mix(*cuda_ctx, node, cgraph->nodes[i + 2]);
+            return 2;
+        }
+    }
     // GDN recurrent-state gather elimination (CV gdn_state_rows port): the decode GDN reads its state row from
     // the cache directly via the GET_ROWS ids; the gather node is skipped. Gate GGML_CUDA_GDN_STATE_ROWS_OK, default ON (=0 disables).
     if (node->op == GGML_OP_GET_ROWS && ggml_cuda_defer_gdn_state_rows(cuda_ctx, cgraph, i)) {
@@ -8133,6 +8157,27 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_fusion_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     if (ggml_cuda_fusion_disabled()) {
         return;
+    }
+    static const bool hc_fuse = ggml_cuda_env_flag("GGML_CUDA_HC_FUSE");
+    if (hc_fuse) {
+        // the fused hyper-connection entry reads the low-rank row and the streams while it writes the mixed stream
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            ggml_tensor * pre = cgraph->nodes[i];
+            if (pre->op != GGML_OP_DSV4_HC_PRE || ggml_get_op_params_i32(pre, 1) == 0 || pre->src[1] == nullptr) {
+                continue;
+            }
+            const ggml_tensor * mm = pre->src[1]->op == GGML_OP_RESHAPE ? pre->src[1]->src[0] : nullptr;
+            if (mm == nullptr || mm->op != GGML_OP_MUL_MAT) {
+                continue;
+            }
+            params->add_alloc_dep(params->user_data, pre->src[0], pre);
+            for (ggml_tensor * t = mm->src[1]; t != nullptr && (t->op == GGML_OP_UNARY || t->op == GGML_OP_SCALE || t->op == GGML_OP_MUL_MAT); t = t->src[0]) {
+                params->add_alloc_dep(params->user_data, t, pre);
+                if (t->op == GGML_OP_MUL_MAT) {
+                    break;
+                }
+            }
+        }
     }
     auto add_alloc_deps = [&](size_t start, size_t last_node) {
         if (last_node >= (size_t) cgraph->n_nodes) {
