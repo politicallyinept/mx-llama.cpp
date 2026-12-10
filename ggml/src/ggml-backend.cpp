@@ -2957,6 +2957,14 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             }
         }
     }
+    // Adopting a cached layout moves the input slots just like a reserve does. Input copies only wait for their own
+    // copy slot, and slots of two different layouts can overlap, so a rebind must retire the in-flight graphs first
+    // (synchronize the backends instead of the scheduler to keep cur_copy).
+    if (!backend_ids_changed && ggml_gallocr_graph_needs_rebind(sched->galloc, &sched->graph)) {
+        for (int i = 0; i < sched->n_backends; i++) {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+    }
     // allocate graph
     bool allocated = !backend_ids_changed && ggml_gallocr_alloc_graph(sched->galloc, &sched->graph);
     if (!allocated) {

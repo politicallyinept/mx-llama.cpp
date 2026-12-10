@@ -1225,6 +1225,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
             ggml_gallocr_realloc_trace());
 }
 
+bool ggml_gallocr_graph_needs_rebind(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    return ggml_gallocr_needs_realloc(galloc, graph);
+}
+
 // store the active layout into the cache under the graph's topology key plus
 // the buffer-id assignment it was reserved with - same-topology graphs with
 // different assignments (multi-buffer schedulers) get separate slots

@@ -47,6 +47,8 @@ GGML_API uint64_t ggml_scratch_gen(void);
 // ids-changed graph can re-bind from the cache without the reserve drain.
 // Returns false when no matching cached layout exists (caller reserves).
 struct ggml_gallocr;
+// true if allocating this graph would move it off the active layout
+bool ggml_gallocr_graph_needs_rebind(struct ggml_gallocr * galloc, struct ggml_cgraph * graph);
 bool ggml_gallocr_alloc_graph_ids(struct ggml_gallocr * galloc, struct ggml_cgraph * graph,
         const int * node_buffer_ids, const int * leaf_buffer_ids);
 
