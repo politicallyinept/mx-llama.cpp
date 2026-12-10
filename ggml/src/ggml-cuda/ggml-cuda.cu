@@ -2542,11 +2542,152 @@ static void * ggml_backend_cuda_comm_init_rank(ggml_backend_t backend, int rank,
 
 // Top-level dispatch -- tries optional custom AR, then calls the function pointer
 // chosen by comm_init. Returns false to let the meta-backend's butterfly run.
+// The collectives of a token split (GGML_TP_TS_*), rank i owns chunk i of the tensor. join: all-gather of the chunks, otherwise a
+// reduce-scatter. The reduce-scatter uses bf16, or q8_0 with GGML_TP_AR_QWIRE=1 GGML_NCCL_AR_WIRE=q8_0, as the all-reduce does.
+// GGML_TP_TS_WIRE = f16 (default), q8_0 or f32: the wire of the all-gather; all ranks read the gathered bytes, so their copies are equal.
+static bool ggml_backend_cuda_comm_ts_nccl(ggml_backend_cuda_comm_context * comm_ctx, struct ggml_tensor ** tensors, const bool join) {
+#ifdef GGML_USE_NCCL
+    const int     n  = (int) comm_ctx->backends.size();
+    const int64_t ne = ggml_nelements(tensors[0]);
+    if ((int) comm_ctx->comms.size() < n || ne == 0 || ne % (n*32) != 0 || tensors[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    for (int i = 0; i < n; ++i) {
+        if (comm_ctx->comms[i] == nullptr || !ggml_is_contiguous(tensors[i]) || ggml_nelements(tensors[i]) != ne ||
+                (tensors[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return false;
+        }
+    }
+    static const bool rs_q8 = [] {
+        const char * q = getenv("GGML_TP_AR_QWIRE"), * w = getenv("GGML_NCCL_AR_WIRE");
+        return q != nullptr && atoi(q) != 0 && w != nullptr && strcmp(w, "q8_0") == 0;
+    }();
+    static const ggml_type ag_type = [] {
+        const char * e = getenv("GGML_TP_TS_WIRE");
+        return e == nullptr ? GGML_TYPE_F16 : strcmp(e, "q8_0") == 0 ? GGML_TYPE_Q8_0 : strcmp(e, "f32") == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+    }();
+    const int64_t chunk = ne/n;
+    ggml_cuda_pool_alloc<char> sb[GGML_CUDA_MAX_DEVICES], rb[GGML_CUDA_MAX_DEVICES];
+    const auto ctx_of = [&](int i) { return (ggml_backend_cuda_context *) comm_ctx->backends[i]->context; };
+
+    if (join) {
+        const size_t cs = ggml_row_size(ag_type, chunk);
+        for (int i = 0; i < n; ++i) {
+            ggml_backend_cuda_context * c = ctx_of(i);
+            ggml_cuda_set_device(c->device);
+            const float * own = (const float *) tensors[i]->data + i*chunk;
+            if (ag_type == GGML_TYPE_F32) {
+                continue;
+            }
+            rb[i].pool = &c->pool();
+            rb[i].alloc(n*cs);
+            if (ag_type == GGML_TYPE_F16) {
+                ggml_get_to_fp16_cuda(GGML_TYPE_F32)(own, (half *) (rb[i].get() + i*cs), chunk, c->stream());
+            } else {
+                ggml_cuda_ar_quantize(ag_type, own, rb[i].get() + i*cs, chunk, c->stream());
+            }
+            CUDA_CHECK(cudaGetLastError());
+        }
+        NCCL_CHECK(ncclGroupStart());
+        for (int i = 0; i < n; ++i) {
+            char * buf = ag_type == GGML_TYPE_F32 ? (char *) tensors[i]->data : rb[i].get();
+            NCCL_CHECK(ncclAllGather(buf + i*cs, buf, cs, ncclUint8, comm_ctx->comms[i], ctx_of(i)->stream()));
+        }
+        NCCL_CHECK(ncclGroupEnd());
+        if (ag_type != GGML_TYPE_F32) {
+            const to_fp32_cuda_t to_fp32 = ggml_get_to_fp32_cuda(ag_type);
+            for (int i = 0; i < n; ++i) {
+                ggml_cuda_set_device(ctx_of(i)->device);
+                to_fp32(rb[i].get(), (float *) tensors[i]->data, ne, ctx_of(i)->stream());
+                CUDA_CHECK(cudaGetLastError());
+            }
+        }
+        return true;
+    }
+
+    if (rs_q8) {
+        const size_t cs = ggml_row_size(GGML_TYPE_Q8_0, chunk);
+        for (int i = 0; i < n; ++i) {
+            ggml_backend_cuda_context * c = ctx_of(i);
+            ggml_cuda_set_device(c->device);
+            sb[i].pool = &c->pool();
+            sb[i].alloc(n*cs);
+            rb[i].pool = &c->pool();
+            rb[i].alloc(n*cs);
+            ggml_cuda_ar_quantize(GGML_TYPE_Q8_0, (const float *) tensors[i]->data, sb[i].get(), ne, c->stream());
+            CUDA_CHECK(cudaGetLastError());
+        }
+        NCCL_CHECK(ncclGroupStart());
+        for (int i = 0; i < n; ++i) {
+            for (int r = 0; r < n; ++r) {
+                if (r != i) {
+                    NCCL_CHECK(ncclSend(sb[i].get() + r*cs, cs, ncclUint8, r, comm_ctx->comms[i], ctx_of(i)->stream()));
+                    NCCL_CHECK(ncclRecv(rb[i].get() + r*cs, cs, ncclUint8, r, comm_ctx->comms[i], ctx_of(i)->stream()));
+                }
+            }
+        }
+        NCCL_CHECK(ncclGroupEnd());
+        for (int i = 0; i < n; ++i) {
+            ggml_cuda_set_device(ctx_of(i)->device);
+            ggml_cuda_ar_reduce(GGML_TYPE_Q8_0, (float *) tensors[i]->data + i*chunk, rb[i].get(), cs, n, i, chunk, ctx_of(i)->stream());
+            CUDA_CHECK(cudaGetLastError());
+        }
+        return true;
+    }
+
+    for (int i = 0; i < n; ++i) {
+        ggml_backend_cuda_context * c = ctx_of(i);
+        ggml_cuda_set_device(c->device);
+        sb[i].pool = &c->pool();
+        sb[i].alloc(ne*sizeof(uint16_t));
+        rb[i].pool = &c->pool();
+        rb[i].alloc(chunk*sizeof(uint16_t));
+        ggml_get_to_bf16_cuda(GGML_TYPE_F32)(tensors[i]->data, (nv_bfloat16 *) sb[i].get(), ne, c->stream());
+        CUDA_CHECK(cudaGetLastError());
+    }
+    NCCL_CHECK(ncclGroupStart());
+    for (int i = 0; i < n; ++i) {
+        NCCL_CHECK(ncclReduceScatter(sb[i].get(), rb[i].get(), chunk, ncclBfloat16, ncclSum, comm_ctx->comms[i], ctx_of(i)->stream()));
+    }
+    NCCL_CHECK(ncclGroupEnd());
+    for (int i = 0; i < n; ++i) {
+        ggml_cuda_set_device(ctx_of(i)->device);
+        ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(rb[i].get(), (float *) tensors[i]->data + i*chunk, chunk, ctx_of(i)->stream());
+        CUDA_CHECK(cudaGetLastError());
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(comm_ctx, tensors, join);
+    return false;
+#endif
+}
+
 static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct ggml_tensor ** tensors) {
     if (comm_ctx_v == nullptr) {
         return false;
     }
     auto * comm_ctx = static_cast<ggml_backend_cuda_comm_context *>(comm_ctx_v);
+    const int32_t ts = tensors[0]->op_params[GGML_TP_TS_PARAM];
+    const bool    ts_join = tensors[0]->op == GGML_OP_CONT && ts == GGML_TP_TS_JOIN;
+    if (ts_join || ((tensors[0]->op == GGML_OP_ADD || tensors[0]->op == GGML_OP_MUL_MAT) && ts == GGML_TP_TS_REDUCE)) {
+        if (ggml_backend_cuda_comm_ts_nccl(comm_ctx, tensors, ts_join)) {
+            return true;
+        }
+        if (ts_join) {
+            // as a sum: zeros where the other ranks' shares go
+            const int    n  = (int) comm_ctx->backends.size();
+            const size_t nb = ggml_nbytes(tensors[0])/n;
+            for (int i = 0; i < n; ++i) {
+                ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
+                ggml_cuda_set_device(cuda_ctx->device);
+                for (int r = 0; r < n; ++r) {
+                    if (r != i) {
+                        CUDA_CHECK(cudaMemsetAsync((char *) tensors[i]->data + r*nb, 0, nb, cuda_ctx->stream()));
+                    }
+                }
+            }
+        }
+    }
     if (ggml_backend_cuda_comm_allreduce_custom(comm_ctx, tensors)) {
         return true;
     }
@@ -4087,6 +4228,14 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_cpy(ctx, dst->src[0], dst->src[1]);
             break;
         case GGML_OP_CONT:
+            if (dst->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_JOIN && ggml_nelements(dst->src[0]) != ggml_nelements(dst)) {
+                // the lane's share, the all-gather behind this node fetches the others
+                GGML_ASSERT(dst->type == dst->src[0]->type && ggml_is_contiguous(dst) && ggml_is_contiguous(dst->src[0]));
+                const size_t nb = ggml_nbytes(dst->src[0]);
+                CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + dst->op_params[GGML_TP_TS_PARAM + 1]*nb, dst->src[0]->data, nb,
+                    cudaMemcpyDeviceToDevice, ctx.stream()));
+                break;
+            }
             ggml_cuda_dup(ctx, dst);
             break;
         case GGML_OP_ADD:

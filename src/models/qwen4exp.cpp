@@ -545,7 +545,44 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    // LLAMA_TP_HC_TSPLIT=<lanes>, default off: under -sm tensor every lane runs the hyper-connections of its own share of a prefill
+    // ubatch's tokens, instead of all lanes running all of them. A mixed stream is made whole before its attention or MoE.
+    static const int ts_env = [] { const char * e = getenv("LLAMA_TP_HC_TSPLIT"); return e ? atoi(e) : 0; }();
+    bool ts = ts_env > 1 && n_tokens % ts_env == 0 && n_tokens*n_embd >= 262144 && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post;
     for (int il = 0; il < n_layer; ++il) {
+        ts = ts && !((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]);
+    }
+    int ts_first = 0; // the n-gram embedding needs the streams of all tokens
+    for (int il = 0; il < n_layer; ++il) {
+        ts_first = hparams.is_ple(il) ? il + 1 : ts_first;
+    }
+    const auto ts_split = [&](ggml_tensor * t) {
+        ggml_tensor * v = t->ne[2] > 1 ? ggml_view_3d(ctx0, t, t->ne[0], t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0) :
+                                         ggml_view_2d(ctx0, t, t->ne[0], t->ne[1], t->nb[1], 0);
+        v->op_params[GGML_TP_TS_PARAM] = GGML_TP_TS_SPLIT;
+        return v;
+    };
+    const auto ts_join = [&](ggml_tensor * t) {
+        t = ggml_cont(ctx0, t);
+        t->op_params[GGML_TP_TS_PARAM] = GGML_TP_TS_JOIN;
+        return t;
+    };
+
+    for (int il = 0; il < n_layer; ++il) {
+        const bool ts_layer = ts && il >= ts_first && il < n_layer - 1;
+        if (ts && il == ts_first && ts_layer) {
+            res_hc = ts_split(res_hc);
+        } else if (ts && il == n_layer - 1 && il > ts_first) {
+            res_hc = ts_join(res_hc);
+        }
+        const auto block_out = [&](ggml_tensor * t) {
+            if (!ts_layer) {
+                return t;
+            }
+            t->op_params[GGML_TP_TS_PARAM] = GGML_TP_TS_REDUCE;
+            return ts_split(t);
+        };
+
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
@@ -563,7 +600,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_attn_inject,
                 model.layers[il].hc_attn_down_inject,
                 il);
-        ggml_tensor * cur = attn_mix.cur;
+        ggml_tensor * cur = ts_layer ? ts_join(attn_mix.cur) : attn_mix.cur;
 
         ggml_build_forward_expand(gf, cur);
 
@@ -583,7 +620,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
         }
 
-        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+        res_hc = build_hc_combine(res_hc, block_out(cur), attn_mix.inject, il);
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,
@@ -592,12 +629,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 model.layers[il].hc_ffn_inject,
                 model.layers[il].hc_ffn_down_inject,
                 il);
-        cur = ffn_mix.cur;
+        cur = ts_layer ? ts_join(ffn_mix.cur) : ffn_mix.cur;
 
         cur = build_layer_ffn(cur, il);
         cb(cur, "ffn_out", il);
 
-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+        res_hc = build_hc_combine(res_hc, block_out(cur), ffn_mix.inject, il);
 
         // "l_last" is the layer output name that build_cvec and imatrix look for
         cb(res_hc, "l_last", il);

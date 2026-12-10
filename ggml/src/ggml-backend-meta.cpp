@@ -1552,9 +1552,24 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             } break;
             case GGML_OP_CONT:
             case GGML_OP_RESHAPE: {
+                if (tensor->op == GGML_OP_CONT && tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_JOIN) {
+                    GGML_ASSERT(src_ss[0].axis == ggml_n_dims(tensor) - 1);
+                    split_state = {assume_sync ? GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_PARTIAL, {0}, {1}, 1};
+                    break;
+                }
                 split_state = handle_reshape(src_ss);
             } break;
             case GGML_OP_VIEW: {
+                if (tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_SPLIT) {
+                    const int dim = ggml_n_dims(tensor) - 1;
+                    GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && tensor->view_offs == 0);
+                    GGML_ASSERT(dim >= 1 && tensor->ne[dim] % n_bufs == 0);
+                    split_state = {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
+                    for (size_t j = 0; j < n_bufs; j++) {
+                        split_state.ne[j] = tensor->ne[dim]/n_bufs;
+                    }
+                    break;
+                }
                 split_state = handle_view(src_ss);
             } break;
             case GGML_OP_PERMUTE: {
@@ -1663,6 +1678,16 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
             case GGML_OP_DSV4_HC_PRE:
             case GGML_OP_DSV4_HC_POST:
             case GGML_OP_TOP_K_MASK: {
+                // a token split: the streams are [n_embd, hc, T], the mixed stream and the scatter weights end in T
+                if (tensor->op == GGML_OP_DSV4_HC_PRE && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2) {
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_1, {0}, {1}, 1};
+                    break;
+                }
+                if (tensor->op == GGML_OP_DSV4_HC_POST && src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_1 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2 &&
+                        src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_1 && tensor->src[3] == nullptr) {
+                    split_state = {GGML_BACKEND_SPLIT_AXIS_2, {0}, {1}, 1};
+                    break;
+                }
                 // DeepSeek-V4 custom attention ops. Replicated under design A (mirrored in, mirrored out).
                 split_state = handle_generic(src_ss, /*scalar_only =*/ true);
             } break;
@@ -1693,9 +1718,10 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
         // which device owns which lookup head. The proportional derivation below would
         // overwrite that with a ratio taken from the TABLE's row split, which is not
         // what a gather does: the output size follows head ownership, not row counts.
-        const bool ne_set_by_rule = tensor->op == GGML_OP_GET_ROWS &&
+        const bool ne_set_by_rule = (tensor->op == GGML_OP_GET_ROWS &&
                 split_state.axis == GGML_BACKEND_SPLIT_AXIS_1 &&
-                src_ss[0].axis  == GGML_BACKEND_SPLIT_AXIS_1;
+                src_ss[0].axis  == GGML_BACKEND_SPLIT_AXIS_1) ||
+                (tensor->op == GGML_OP_VIEW && tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_SPLIT);
 
         if (!ne_set_by_rule && split_state.axis >= 0 && split_state.axis < GGML_MAX_DIMS) {
             bool first_src_split_by_axis = true;
@@ -1964,6 +1990,13 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
                     t_ij->view_offs = t_ij->view_offs * ne[split_dim]/tensor->ne[split_dim];
                 }
             }
+        }
+        // token split: the lane's own share of the whole tensor
+        if (tensor->op == GGML_OP_VIEW && tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_SPLIT) {
+            t_ij->view_offs += j*split_state.ne[j]*tensor->nb[split_dim];
+        }
+        if (tensor->op == GGML_OP_CONT && tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_JOIN) {
+            t_ij->op_params[GGML_TP_TS_PARAM + 1] = (int32_t) j;
         }
         // TODO: revisit once the graph allocator has been refactored, see https://github.com/ggml-org/llama.cpp/pull/25051#issuecomment-4842873396
         ggml_backend_buffer_t init_buf = simple_buf;

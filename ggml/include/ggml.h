@@ -52,6 +52,15 @@
 #define GGML_MAX_N_THREADS      512
 #define GGML_MAX_OP_PARAMS      64
 
+// token split of a tensor over the lanes of -sm tensor, kept in op_params[GGML_TP_TS_PARAM] of the nodes:
+//   SPLIT   a GGML_OP_VIEW of a whole mirrored tensor, every lane sees its own share of the last dimension
+//   JOIN    a GGML_OP_CONT that makes such a tensor whole on every lane (an all-gather), op_params[GGML_TP_TS_PARAM + 1] is the lane
+//   REDUCE  a partial sum that is only read through a SPLIT view (a reduce-scatter is enough)
+#define GGML_TP_TS_PARAM  12
+#define GGML_TP_TS_SPLIT  0x54530001
+#define GGML_TP_TS_JOIN   0x54530002
+#define GGML_TP_TS_REDUCE 0x54530003
+
 #ifndef GGML_MAX_NAME
 #   define GGML_MAX_NAME        64
 #endif
