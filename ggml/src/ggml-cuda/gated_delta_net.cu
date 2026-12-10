@@ -548,8 +548,20 @@ static void launch_gated_delta_net(
     // CV colthread port (env-gated, default off): replaces the chunked/stock prefill path
     // for prefill-sized batches when GGML_GDN_COLTHREAD=1. Non-KDA, S_v=128 only.
     static const bool colthread_on = [] { const char * e = getenv("GGML_GDN_COLTHREAD"); return e && atoi(e) != 0; }();
-    if (colthread_on && !KDA && S_v == 128 && n_tokens >= 8 && (sq2 % 4) == 0 &&
+    // The colthread kernel knows nothing of pending tokens. Plain replay: run the pending tokens into the state output
+    // first and continue from there in place (each lane reads its state before writing it). A state that has to stop
+    // after the replay (keep), or inputs that have to be stored as pending, need the per-token kernel.
+    const bool ct_replay_ok = !replay || (!rep.keep && rep.st[0] == nullptr && ((uintptr_t) state_d) % 16 == 0);
+    if (colthread_on && !KDA && S_v == 128 && n_tokens >= 8 && (sq2 % 4) == 0 && ct_replay_ok &&
             ((uintptr_t) q_d) % 16 == 0 && ((uintptr_t) k_d) % 16 == 0 && ((uintptr_t) s_d) % 16 == 0) {
+        if constexpr (replay) {
+            gdn_replay_args rep_only = rep;
+            rep_only.keep = true;
+            launch_gated_delta_net<KDA, keep_rs_t, replay>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+                S_v, H, 0, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, neqk1, rq3,
+                scale, state_slot_stride, K, rep_only, stream, s_ids, snap_ids);
+            s_d = state_d;
+        }
         GGML_ASSERT(s_ids == nullptr && "indexed state reads are registered only for decode-sized GDNs");
         GGML_ASSERT(snap_ids == nullptr && "ring snapshot scatter is registered only for decode-sized GDNs");
         // lanes per column: 8 on GCN (CV measurement: gfx906, 384 tokens: 317 -> 290 ms per run), 4 elsewhere
