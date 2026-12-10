@@ -6569,6 +6569,13 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
             return 4;
         }
     }
+    if (node->op == GGML_OP_CONCAT) {
+        ggml_cuda_gdn_conv_dec_match m;
+        if (ggml_cuda_gdn_conv_dec_find(cgraph, i, m) && ggml_cuda_gdn_conv_dec_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, m)) {
+            ggml_cuda_gdn_conv_dec(*cuda_ctx, m);
+            return m.last - i;
+        }
+    }
     // decode: hc_down and hc_inject back to back (LLAMA_QWEN4_HC_EARLY=1), alone or behind the HC_POST of the previous sublayer
     if (hc_fuse && node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
             !ggml_cuda_repack_mul_mat_should_fire(node->src[0]) &&
@@ -8178,6 +8185,17 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 static void ggml_backend_cuda_fusion_alloc_deps(ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     if (ggml_cuda_fusion_disabled()) {
         return;
+    }
+    // the fused GDN convolution reads the new column while it writes the normalized q and k
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_gdn_conv_dec_match m;
+        if (cgraph->nodes[i]->op == GGML_OP_CONCAT && ggml_cuda_gdn_conv_dec_find(cgraph, i, m)) {
+            ggml_tensor * x = cgraph->nodes[i]->src[1];
+            while ((x->op == GGML_OP_TRANSPOSE || x->op == GGML_OP_RESHAPE || x->op == GGML_OP_VIEW) && x->src[0]) {
+                x = x->src[0];
+            }
+            params->add_alloc_dep(params->user_data, x, cgraph->nodes[m.last]);
+        }
     }
     static const bool hc_fuse = ggml_cuda_env_flag("GGML_CUDA_HC_FUSE");
     if (hc_fuse) {
