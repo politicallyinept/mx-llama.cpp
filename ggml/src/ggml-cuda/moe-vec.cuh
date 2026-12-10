@@ -75,3 +75,23 @@ void ggml_cuda_gemv1_q2k_multi(ggml_backend_cuda_context & ctx, const ggml_tenso
 // norm_w: the token is RMS_NORM(src1, norm_eps)*norm_w first (fused RMS_NORM -> MUL -> MUL_MAT)
 void ggml_cuda_gemv1_q2k(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
                          const float * norm_w = nullptr, float norm_eps = 0.0f);
+
+// single-token K-quant MoE FFN with a dense Q8_0 shared expert (qwen4exp decode): the shared expert's matrices run as extra blocks of
+// the routed experts' launches. Replaces MUL_MAT_ID x3 + GLU, the weighted reduction, the shared MUL_MAT x3 + GLU and its sigmoid gate.
+struct ggml_cuda_moe_she_args {
+    const ggml_tensor * x;          // f32 [K] (one token)
+    const ggml_tensor * ids;        // i32 [n_used]
+    const ggml_tensor * weights;    // f32 [1, n_used] router weights
+    const ggml_tensor * gate_exps;  // q4_K / q5_K [K, M, n_expert]
+    const ggml_tensor * up_exps;
+    const ggml_tensor * down_exps;  // q5_1 [M, N, n_expert]
+    const ggml_tensor * gate_sh;    // q8_0 [K, Ms]
+    const ggml_tensor * up_sh;
+    const ggml_tensor * down_sh;    // q8_0 [Ms, N]
+    const ggml_tensor * gate_inp;   // f32 [K], the shared expert's gate
+    ggml_tensor *       glu;        // f32 [M, n_used], written
+    ggml_tensor *       down;       // f32 [N, n_used], written
+    ggml_tensor *       dst;        // f32 [N]
+};
+bool ggml_cuda_moe_she_supported(int cc, const ggml_cuda_moe_she_args & a);
+void ggml_cuda_moe_she(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_she_args & a);

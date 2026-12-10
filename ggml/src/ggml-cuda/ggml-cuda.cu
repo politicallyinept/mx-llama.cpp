@@ -6547,6 +6547,109 @@ static bool ggml_cuda_defer_gdn_state_rows(ggml_backend_cuda_context * cuda_ctx,
     return true;
 }
 
+// single-token MoE FFN with a dense shared expert, MUL_MAT_ID(gate) .. ADD(shared expert), see ggml_cuda_moe_she. Returns the nodes to skip.
+// Opt in with GGML_CUDA_MOE_SHE=1.
+static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const auto noop = [](const ggml_tensor * n) {
+        return n->op == GGML_OP_RESHAPE || n->op == GGML_OP_VIEW || n->op == GGML_OP_PERMUTE || n->op == GGML_OP_TRANSPOSE || n->op == GGML_OP_NONE;
+    };
+    const auto root = [](const ggml_tensor * t) {
+        while (t->op == GGML_OP_RESHAPE && t->src[0]) {
+            t = t->src[0];
+        }
+        return t;
+    };
+    int j = i;
+    // the next computing node, which must be of this op and (when it is an intermediate) have a single reader
+    const auto next = [&](enum ggml_op op) -> ggml_tensor * {
+        while (j < cgraph->n_nodes && noop(cgraph->nodes[j])) {
+            ++j;
+        }
+        if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != op || (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return nullptr;
+        }
+        return cgraph->nodes[j++];
+    };
+    ggml_tensor * m0 = next(GGML_OP_MUL_MAT_ID);
+    if (!m0 || m0->src[1]->ne[1] != 1 || m0->src[1]->ne[2] != 1) {
+        return 0;
+    }
+    ggml_tensor * m1  = next(GGML_OP_MUL_MAT_ID);
+    ggml_tensor * glu = m1 ? next(GGML_OP_GLU) : nullptr;
+    if (!glu || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 || !glu->src[1]) {
+        return 0;
+    }
+    ggml_tensor * gate = glu->src[0], * up = glu->src[1];
+    if (!((gate == m0 && up == m1) || (gate == m1 && up == m0)) || m0->src[1] != m1->src[1] || m0->src[2] != m1->src[2]) {
+        return 0;
+    }
+    ggml_tensor * down = next(GGML_OP_MUL_MAT_ID);
+    if (!down || root(down->src[1]) != glu || down->src[2] != m0->src[2]) {
+        return 0;
+    }
+    while (j < cgraph->n_nodes && noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    ggml_cuda_moe_weighted_reduction_match wr;
+    if (j >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, j, wr) || wr.experts != down || wr.expert_scale != nullptr) {
+        return 0;
+    }
+    j += wr.node_count;
+    ggml_tensor * s0 = next(GGML_OP_MUL_MAT);
+    ggml_tensor * s1 = s0 ? next(GGML_OP_MUL_MAT) : nullptr;
+    ggml_tensor * sg = s1 ? next(GGML_OP_GLU) : nullptr;
+    ggml_tensor * sd = sg ? next(GGML_OP_MUL_MAT) : nullptr;
+    ggml_tensor * gm = sd ? next(GGML_OP_MUL_MAT) : nullptr;
+    ggml_tensor * gs = gm ? next(GGML_OP_UNARY) : nullptr;
+    ggml_tensor * gx = gs ? next(GGML_OP_MUL) : nullptr;
+    if (!gx || j >= cgraph->n_nodes) {
+        return 0;
+    }
+    while (j < cgraph->n_nodes && noop(cgraph->nodes[j])) {
+        ++j;
+    }
+    ggml_tensor * add = j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_ADD ? cgraph->nodes[j] : nullptr;
+    const ggml_tensor * x = s0->src[1];
+    if (!add || ggml_get_glu_op(sg) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(sg, 1) != 0 ||
+            !((sg->src[0] == s0 && sg->src[1] == s1) || (sg->src[0] == s1 && sg->src[1] == s0)) || s1->src[1] != x || sd->src[1] != sg ||
+            gm->src[1] != x || ggml_get_unary_op(gs) != GGML_UNARY_OP_SIGMOID || gs->src[0] != gm ||
+            !((gx->src[0] == sd && gx->src[1] == gs) || (gx->src[0] == gs && gx->src[1] == sd)) ||
+            !((add->src[0] == wr.dst && add->src[1] == gx) || (add->src[0] == gx && add->src[1] == wr.dst)) ||
+            m0->src[1]->data != x->data || root(m0->src[1]) != root(x)) {
+        return 0;
+    }
+    // the results that are never written must have no reader outside of the fused nodes
+    const ggml_tensor * gone[] = { m0, m1, wr.dst, s0, s1, sg, sd, gm, gs, gx, down, glu };
+    for (int k = j + 1; k < cgraph->n_nodes; ++k) {
+        for (const ggml_tensor * t : gone) {
+            const ggml_tensor * n = cgraph->nodes[k];
+            if (n->view_src == t) {
+                return 0;
+            }
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (n->src[s] == t) {
+                    return 0;
+                }
+            }
+        }
+    }
+    ggml_cuda_moe_she_args a;
+    a.x = x; a.ids = m0->src[2]; a.weights = wr.weights;
+    a.gate_exps = gate->src[0]; a.up_exps = up->src[0]; a.down_exps = down->src[0];
+    a.gate_sh = sg->src[0]->src[0]; a.up_sh = sg->src[1]->src[0]; a.down_sh = sd->src[0]; a.gate_inp = gm->src[0];
+    a.glu = glu; a.down = down; a.dst = add;
+    for (const ggml_tensor * w : { a.gate_exps, a.up_exps, a.down_exps, a.gate_sh, a.up_sh, a.down_sh }) {
+        if (ggml_cuda_repack_mul_mat_should_fire(w)) {
+            return 0;
+        }
+    }
+    if (!ggml_cuda_moe_she_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, a)) {
+        return 0;
+    }
+    ggml_cuda_moe_she(*cuda_ctx, a);
+    return j - i;
+}
+
 static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -6567,6 +6670,13 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
                 ggml_cuda_hc_up_mix1_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4])) {
             ggml_cuda_hc_up_mix1(*cuda_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
             return 4;
+        }
+    }
+    static const bool moe_she = ggml_cuda_env_flag("GGML_CUDA_MOE_SHE");
+    if (moe_she && node->op == GGML_OP_MUL_MAT_ID) {
+        const int skip = ggml_cuda_try_moe_she(cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
         }
     }
     if (node->op == GGML_OP_CONCAT) {

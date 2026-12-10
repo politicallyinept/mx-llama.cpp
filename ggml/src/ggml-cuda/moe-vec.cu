@@ -4504,3 +4504,279 @@ void ggml_cuda_moe1_ffn(ggml_backend_cuda_context & ctx, const ggml_cuda_moe1_ar
 #undef MOE1_DOWN
     CUDA_CHECK(cudaGetLastError());
 }
+
+// ---- single-token K-quant MoE with a dense Q8_0 shared expert, see ggml_cuda_moe_she_args ----
+// The routed parts are moe_coal_kq_ls (16 lanes per row) and moe_coal_q51 (8 lanes per row), moe_weighted_reduction_f32_vec4 and
+// shexp_gate_add; the blocks past the routed ones compute the shared expert.
+typedef uint32_t moe_she_u32x4 __attribute__((vector_size(16), aligned(2)));
+
+static __device__ __forceinline__ float moe_she_q8_item(const char * __restrict__ row, const block_q8_1 * __restrict__ y, const int b) {
+    const block_q8_0 * w = (const block_q8_0 *) row + b;
+    const moe_she_u32x4 a0 = *(const moe_she_u32x4 *) (w->qs);
+    const moe_she_u32x4 a1 = *(const moe_she_u32x4 *) (w->qs + 16);
+    const float d = (float) w->d;
+    const int * q = (const int *) y[b].qs;
+    int s = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        s = ggml_cuda_dp4a((int) a0[i], q[i], s);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        s = ggml_cuda_dp4a((int) a1[i], q[4 + i], s);
+    }
+    return d * __low2float(y[b].ds) * (float) s;
+}
+
+// rows 0 .. n - 1: x1 + row*s1 (ne1 values), row n: x2 (ne2 values); both padded to ne_pad
+static __global__ void moe_she_quantize(const float * __restrict__ x1, const float * __restrict__ x2, block_q8_1 * __restrict__ y,
+        const int n, const int ne1, const int ne2, const int64_t s1, const int ne_pad) {
+    const int i   = blockIdx.x*256 + threadIdx.x;
+    const int row = blockIdx.y;
+    if (i >= ne_pad) {
+        return;
+    }
+    const float xi = row < n ? (i < ne1 ? x1[row*s1 + i] : 0.0f) : (i < ne2 ? x2[i] : 0.0f);
+    const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
+    const float sum  = warp_reduce_sum<QK8_1>(xi);
+    const float d = amax / 127.0f;
+    block_q8_1 * yb = y + (row*ne_pad + i) / QK8_1;
+    yb->qs[i % QK8_1] = amax == 0.0f ? 0 : roundf(xi / d);
+    if (i % QK8_1 == 0) {
+        yb->ds = make_half2(d, sum);
+    }
+}
+
+struct moe_she_up_t {
+    const char * vg; const char * vu; const char * vgs; const char * vus;
+    const int32_t * ids; float * dst; float * dst_sh;
+    int64_t sg_row, sg_exp, su_row, su_exp, sgs_row, sus_row, s1_dst;
+    int K, M, Ms, n_used;
+};
+
+template <bool G5, bool U5>
+__launch_bounds__(256)
+static __global__ void moe_she_up(const block_q8_1 * __restrict__ vy, const moe_she_up_t a) {
+    extern __shared__ int4 ys_raw[];
+    block_q8_1 * ys = (block_q8_1 *) ys_raw;
+    const int nyb = a.K / QK8_1;
+    for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += 256) {
+        ((int *) ys)[i] = ((const int *) vy)[i];
+    }
+    const int gx   = (a.M + 15)/16;
+    const int bx   = blockIdx.x;
+    const bool sh  = bx >= gx*a.n_used;
+    const int slot = sh ? 0 : bx / gx;
+    const int row  = (sh ? bx - gx*a.n_used : bx % gx)*16 + threadIdx.x / 16;
+    const int sub  = threadIdx.x % 16;
+    __syncthreads();
+    float ag = 0.0f, au = 0.0f;
+    if (row >= (sh ? a.Ms : a.M)) {
+        return;
+    }
+    if (!sh) {
+        const int expert = a.ids[slot];
+        const char * rg = a.vg + expert*a.sg_exp + row*a.sg_row;
+        const char * ru = a.vu + expert*a.su_exp + row*a.su_row;
+        const int nit = (a.K / QK_K)*8;
+        for (int it = sub; it < nit; it += 16) {
+            ag += moe_coal_kq_item<G5>(rg, ys, it);
+            au += moe_coal_kq_item<U5>(ru, ys, it);
+        }
+    } else {
+        const char * rg = a.vgs + row*a.sgs_row;
+        const char * ru = a.vus + row*a.sus_row;
+        for (int b = sub; b < nyb; b += 16) {
+            ag += moe_she_q8_item(rg, ys, b);
+            au += moe_she_q8_item(ru, ys, b);
+        }
+    }
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+        ag += __shfl_xor(ag, off, 16);
+        au += __shfl_xor(au, off, 16);
+    }
+    if (sub == 0) {
+        const float v = moe_glu(ag, au, INFINITY);
+        if (sh) {
+            a.dst_sh[row] = v;
+        } else {
+            a.dst[slot*a.s1_dst + row] = v;
+        }
+    }
+}
+
+struct moe_she_down_t {
+    const char * vd; const char * vds;
+    const int32_t * ids; float * dst; float * dst_sh;
+    int64_t s_row, s_exp, ss_row, s1_dst;
+    int M, Ms, N, n_used, s_col;
+};
+
+__launch_bounds__(256)
+static __global__ void moe_she_down(const block_q8_1 * __restrict__ vy, const moe_she_down_t a) {
+    const int gx   = (a.N + 31)/32;
+    const int bx   = blockIdx.x;
+    const bool sh  = bx >= gx*a.n_used;
+    const int slot = sh ? a.n_used : bx / gx;
+    const int row  = (bx % gx)*32 + threadIdx.x / 8;
+    const int sub  = threadIdx.x % 8;
+    if (row >= a.N) {
+        return;
+    }
+    const block_q8_1 * y = vy + (int64_t) slot*a.s_col;
+    float acc = 0.0f;
+    if (!sh) {
+        const char * xr = a.vd + a.ids[slot]*a.s_exp + row*a.s_row;
+        const int nb = a.M / QK5_1;
+#pragma unroll 4
+        for (int kb = sub; kb < nb; kb += 8) {
+            const int2 * p = (const int2 *) (xr + kb*sizeof(block_q5_1));
+            const int2 t0 = p[0], t1 = p[1], t2 = p[2];
+            const int w[6] = {t0.x, t0.y, t1.x, t1.y, t2.x, t2.y};
+            float tmp[1] = {0.0f};
+            moe_rl_q5_1_block<1>(w, y, 0, kb, 1, tmp);
+            acc += tmp[0];
+        }
+    } else {
+        const char * xr = a.vds + row*a.ss_row;
+        const int nb = a.Ms / QK8_0;
+#pragma unroll 2
+        for (int kb = sub; kb < nb; kb += 8) {
+            acc += moe_she_q8_item(xr, y, kb);
+        }
+    }
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, 8);
+    }
+    if (sub == 0) {
+        if (sh) {
+            a.dst_sh[row] = acc;
+        } else {
+            a.dst[slot*a.s1_dst + row] = acc;
+        }
+    }
+}
+
+template <int NU>
+__launch_bounds__(256)
+static __global__ void moe_she_sum(const float * __restrict__ experts, const float * __restrict__ weights, const float * __restrict__ sh,
+        const float * __restrict__ wg, const float * __restrict__ x, float * __restrict__ dst, const int64_t s1, const int K, const int N) {
+    __shared__ float red[4];
+    const int tid = threadIdx.x;
+    const int c4  = blockIdx.x*256 + tid;
+    float acc = 0.0f;
+#pragma unroll 4
+    for (int k = tid; k < K/4; k += 256) {
+        const float4 a = ((const float4 *) x)[k], b = ((const float4 *) wg)[k];
+        acc += a.x*b.x + a.y*b.y + a.z*b.z + a.w*b.w;
+    }
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, 64);
+    }
+    if (tid % 64 == 0) {
+        red[tid / 64] = acc;
+    }
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 vs  = sum;
+    if (c4 < N/4) {
+        float4 v[NU];
+        float  wt[NU];
+#pragma unroll
+        for (int e = 0; e < NU; ++e) {
+            v[e]  = ((const float4 *) (experts + e*s1))[c4];
+            wt[e] = weights[e];
+        }
+        vs = ((const float4 *) sh)[c4];
+#pragma unroll
+        for (int e = 0; e < NU; ++e) {
+            sum.x += v[e].x*wt[e];
+            sum.y += v[e].y*wt[e];
+            sum.z += v[e].z*wt[e];
+            sum.w += v[e].w*wt[e];
+        }
+    }
+    __syncthreads();
+    if (c4 < N/4) {
+        const float g = 1.0f / (1.0f + expf(-(red[0] + red[1] + red[2] + red[3])));
+        ((float4 *) dst)[c4] = make_float4(sum.x + vs.x*g, sum.y + vs.y*g, sum.z + vs.z*g, sum.w + vs.w*g);
+    }
+}
+
+bool ggml_cuda_moe_she_supported(int cc, const ggml_cuda_moe_she_args & a) {
+    static const int enabled = moe_vec_env("GGML_CUDA_MOE_SHE", 0);
+    if (!enabled || !GGML_CUDA_CC_IS_GCN(cc)) {
+        return false;
+    }
+    const auto kq  = [](const ggml_tensor * t) { return t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K; };
+    const auto f32 = [](const ggml_tensor * t) { return t->type == GGML_TYPE_F32 && t->nb[0] == sizeof(float); };
+    const auto a16 = [](const ggml_tensor * t) { return ((uintptr_t) t->data) % 16 == 0; };
+    const auto overlap = [](const ggml_tensor * p, const ggml_tensor * q) {
+        return (const char *) p->data < (const char *) q->data + ggml_nbytes(q) && (const char *) q->data < (const char *) p->data + ggml_nbytes(p);
+    };
+    const int64_t K = a.gate_exps->ne[0], M = a.gate_exps->ne[1], N = a.down_exps->ne[1], Ms = a.gate_sh->ne[1], NU = a.ids->ne[0];
+    if (!kq(a.gate_exps) || !kq(a.up_exps) || a.down_exps->type != GGML_TYPE_Q5_1 || a.gate_sh->type != GGML_TYPE_Q8_0 ||
+            a.up_sh->type != GGML_TYPE_Q8_0 || a.down_sh->type != GGML_TYPE_Q8_0 || NU != 10 || a.ids->ne[1] != 1 || a.ids->type != GGML_TYPE_I32 ||
+            a.ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    for (const ggml_tensor * t : { a.x, a.weights, a.gate_inp, (const ggml_tensor *) a.glu, (const ggml_tensor *) a.down, (const ggml_tensor *) a.dst }) {
+        if (!f32(t) || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    if (K % 256 != 0 || K > 8192 || M > 4096 || M % 32 != 0 || Ms % 32 != 0 || N % 32 != 0 || M <= 0 || Ms <= 0 ||
+            !ggml_are_same_shape(a.gate_exps, a.up_exps) || !ggml_are_same_shape(a.gate_sh, a.up_sh) || a.gate_sh->ne[0] != K ||
+            a.down_exps->ne[0] != M || a.down_sh->ne[0] != Ms || a.down_sh->ne[1] != N || ggml_nelements(a.x) != K ||
+            ggml_nelements(a.weights) != NU || ggml_nelements(a.gate_inp) != K || ggml_nelements(a.glu) != M*NU || a.glu->ne[0] != M ||
+            ggml_nelements(a.down) != N*NU || a.down->ne[0] != N || ggml_nelements(a.dst) != N ||
+            !ggml_is_matrix(a.gate_sh) || !ggml_is_matrix(a.up_sh) || !ggml_is_matrix(a.down_sh)) {
+        return false;
+    }
+    return a16(a.x) && a16(a.gate_inp) && a16(a.down) && a16(a.dst) && !overlap(a.dst, a.x) && !overlap(a.dst, a.weights) &&
+        !overlap(a.dst, a.down) && !overlap(a.glu, a.x) && !overlap(a.down, a.x) && !overlap(a.glu, a.ids) && !overlap(a.down, a.ids) &&
+        !overlap(a.glu, a.weights) && !overlap(a.down, a.weights) && !overlap(a.down, a.glu);
+}
+
+void ggml_cuda_moe_she(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_she_args & a) {
+    cudaStream_t stream = ctx.stream();
+    const int K = (int) a.gate_exps->ne[0], M = (int) a.gate_exps->ne[1], N = (int) a.down_exps->ne[1], Ms = (int) a.gate_sh->ne[1];
+    const int NU  = (int) a.ids->ne[0];
+    const int pad = GGML_PAD(std::max(M, Ms), 256);
+    ggml_cuda_pool_alloc<block_q8_1> y1(ctx.pool(), K/QK8_1);
+    ggml_cuda_pool_alloc<block_q8_1> y2(ctx.pool(), (NU + 1)*(pad/QK8_1));
+    ggml_cuda_pool_alloc<float>      sh_up(ctx.pool(), Ms);
+    ggml_cuda_pool_alloc<float>      sh_down(ctx.pool(), N);
+
+    moe_vec_quantize_gather<<<dim3(K/256, 1), 256, 0, stream>>>((const float *) a.x->data, nullptr, y1.get(), K, K, K);
+
+    moe_she_up_t u;
+    u.vg = (const char *) a.gate_exps->data; u.vu = (const char *) a.up_exps->data;
+    u.vgs = (const char *) a.gate_sh->data;  u.vus = (const char *) a.up_sh->data;
+    u.ids = (const int32_t *) a.ids->data; u.dst = (float *) a.glu->data; u.dst_sh = sh_up.get();
+    u.sg_row = a.gate_exps->nb[1]; u.sg_exp = a.gate_exps->nb[2]; u.su_row = a.up_exps->nb[1]; u.su_exp = a.up_exps->nb[2];
+    u.sgs_row = a.gate_sh->nb[1]; u.sus_row = a.up_sh->nb[1]; u.s1_dst = M;
+    u.K = K; u.M = M; u.Ms = Ms; u.n_used = NU;
+    const dim3 gu(((M + 15)/16)*NU + (Ms + 15)/16);
+    const size_t shm = (K / QK8_1)*sizeof(block_q8_1);
+    const bool g5 = a.gate_exps->type == GGML_TYPE_Q5_K, u5 = a.up_exps->type == GGML_TYPE_Q5_K;
+    if (g5 && u5)  { moe_she_up<true,  true ><<<gu, 256, shm, stream>>>(y1.get(), u); }
+    else if (g5)   { moe_she_up<true,  false><<<gu, 256, shm, stream>>>(y1.get(), u); }
+    else if (u5)   { moe_she_up<false, true ><<<gu, 256, shm, stream>>>(y1.get(), u); }
+    else           { moe_she_up<false, false><<<gu, 256, shm, stream>>>(y1.get(), u); }
+
+    moe_she_quantize<<<dim3(pad/256, NU + 1), 256, 0, stream>>>((const float *) a.glu->data, sh_up.get(), y2.get(), NU, M, Ms, M, pad);
+
+    moe_she_down_t d;
+    d.vd = (const char *) a.down_exps->data; d.vds = (const char *) a.down_sh->data;
+    d.ids = (const int32_t *) a.ids->data; d.dst = (float *) a.down->data; d.dst_sh = sh_down.get();
+    d.s_row = a.down_exps->nb[1]; d.s_exp = a.down_exps->nb[2]; d.ss_row = a.down_sh->nb[1]; d.s1_dst = N;
+    d.M = M; d.Ms = Ms; d.N = N; d.n_used = NU; d.s_col = pad/QK8_1;
+    moe_she_down<<<dim3(((N + 31)/32)*(NU + 1)), 256, 0, stream>>>(y2.get(), d);
+
+    moe_she_sum<10><<<dim3((N/4 + 255)/256), 256, 0, stream>>>((const float *) a.down->data, (const float *) a.weights->data, sh_down.get(),
+        (const float *) a.gate_inp->data, (const float *) a.x->data, (float *) a.dst->data, N, K, N);
+    CUDA_CHECK(cudaGetLastError());
+}
