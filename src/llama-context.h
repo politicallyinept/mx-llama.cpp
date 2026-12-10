@@ -13,6 +13,7 @@
 #include "ggml-opt.h"
 
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <thread>
@@ -618,6 +619,11 @@ private:
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+
+    // reads the lookup rows of the later ubatches of a batch while the first ones compute (LLAMA_PLE_READ_AHEAD=1)
+    std::thread       ahead_thread;
+    std::atomic<bool> ahead_abort{false};
+    void ahead_stop();
 };
 
 // Internal (exported for unit tests, see tests/test-async-ckpt-staging.cpp): pinned staging

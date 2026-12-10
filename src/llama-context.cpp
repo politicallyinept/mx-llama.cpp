@@ -721,7 +721,16 @@ llama_context::llama_context(
     }
 }
 
+void llama_context::ahead_stop() {
+    if (ahead_thread.joinable()) {
+        ahead_abort = true;
+        ahead_thread.join();
+    }
+    ahead_abort = false;
+}
+
 llama_context::~llama_context() {
+    ahead_stop();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -2749,6 +2758,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                     return -1;
                 }
             }
+        }
+    }
+
+    static const bool read_ahead = [] { const char * e = getenv("LLAMA_PLE_READ_AHEAD"); return e != nullptr && atoi(e) != 0; }();
+    if (read_ahead) {
+        ahead_stop();
+        if (batch_inp.tokens.size() > cparams.n_ubatch && !model.can_prefetch.empty()) {
+            std::vector<llama_token> toks;
+            toks.reserve(batch_inp.tokens.size());
+            for (const auto & tok : batch_inp.tokens) {
+                toks.push_back(tok.id);
+            }
+            ahead_thread = std::thread([this, toks = std::move(toks), first = (size_t) cparams.n_ubatch] {
+                model.prefetch_ahead(toks, first, ahead_abort);
+            });
         }
     }
 

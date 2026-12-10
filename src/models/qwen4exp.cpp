@@ -1,3 +1,6 @@
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -1488,10 +1491,51 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
+            model.n_prefetched++;
         }
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
+}
+
+// the n-gram rows as llm_graph_input_qwen4exp_ple::set_input hashes them, for plain text; a wrong guess only costs a read
+void llama_model_qwen4exp::prefetch_ahead(const std::vector<llama_token> & tokens, size_t first, const std::atomic<bool> & abort) const {
+    if (hparams.ple_n_heads == 0 || per_layer_tok_embd == nullptr || can_prefetch.count(per_layer_tok_embd) == 0) {
+        return;
+    }
+    // let the ubatch that runs first request its rows first
+    const uint64_t seen = n_prefetched;
+    for (int ms = 0; ms < 2000 && n_prefetched == seen && !abort; ++ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const int64_t n_gram   = hparams.ple_ngram_size;
+    const int64_t per_gram = hparams.ple_heads_per_ngram;
+    const int64_t eos      = hparams.ple_eos_token_id;
+    std::vector<int32_t> idx;
+    std::vector<int64_t> ctx(n_gram);
+    for (size_t i = first; i < tokens.size() && !abort; ++i) {
+        ctx[0] = tokens[i];
+        bool cut = false;
+        for (int64_t s = 1; s < n_gram; ++s) {
+            const int64_t t = cut || (size_t) s > i ? -1 : tokens[i - s];
+            cut = cut || t < 0 || t == eos;
+            ctx[s] = cut ? eos : t;
+        }
+        for (int64_t n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * hparams.ple_layer_multipliers[0];
+            for (int64_t j = 1; j < n; ++j) {
+                mixed ^= (uint64_t) ctx[j] * hparams.ple_layer_multipliers[j];
+            }
+            for (int64_t g = 0; g < per_gram; ++g) {
+                const int64_t h_i = (n - 2)*per_gram + g;
+                idx.push_back((int32_t) (mixed % hparams.ple_head_vocab_sizes[h_i] + hparams.ple_head_offsets[h_i]));
+            }
+        }
+        if (idx.size() >= 1024 || i + 1 == tokens.size()) {
+            llama_prefetch_rows(per_layer_tok_embd, idx.data(), idx.size());
+            idx.clear();
+        }
+    }
 }
 
 static ggml_tensor * qwen4exp_conv_windows(

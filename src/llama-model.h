@@ -7,6 +7,7 @@
 #include "llama-memory.h"
 #include "llama-vocab.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <string>
@@ -1012,6 +1013,11 @@ struct llama_model {
 
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
+
+    // read ahead the lookup rows of tokens[first..] of one sequence, in the order of the tokens; stops when abort is set
+    virtual void prefetch_ahead(const std::vector<llama_token> & /*tokens*/, size_t /*first*/, const std::atomic<bool> & /*abort*/) const {}
+    // counts the ubatches whose own rows were requested, so that the read-ahead queues behind them
+    mutable std::atomic<uint64_t> n_prefetched{0};
 
     // statically allocated context for assigning
     struct llama_meta_device_get_split_state_userdata get_split_state_ud;
