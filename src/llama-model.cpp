@@ -922,7 +922,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
             }
             return on;
         }();
-        if ((is_dsv4 || is_glm5_next) && shexp_split_env) {
+        // qwen4exp: opt in with LLAMA_TP_QWEN4_SHEXP=1
+        static const bool qwen4_shexp_env = [] { const char * s = getenv("LLAMA_TP_QWEN4_SHEXP"); return s != nullptr && atoi(s) != 0; }();
+        const bool qwen4_shexp = qwen4_shexp_env && ud->model->arch == LLM_ARCH_QWEN4EXP;
+        if ((is_dsv4 || is_glm5_next || qwen4_shexp) && shexp_split_env) {
             if (std::regex_match(tensor_name, pattern_ffn_up_shexp)) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
             }
@@ -930,7 +933,28 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0);
             }
         }
-        if (replicate_attention) {
+        // too few KV heads only concerns the attention layers: the recurrent (delta-net) layers of a hybrid have no KV cache
+        // and their own heads, so they can still split. LLAMA_TP_RECR_SPLIT=1, default off.
+        static const bool recr_split_env = [] {
+            const char * e = getenv("LLAMA_TP_RECR_SPLIT");
+            return e != nullptr && atoi(e) != 0;
+        }();
+        bool split_recr_layer = false;
+        if (recr_split_env && mqa_cannot_head_split && !llm_arch_sm_tensor_replicates_attention(ud->model->arch) &&
+                !dflash_dsv4_split && hparams.ssm_n_group > 0 && hparams.ssm_n_group % tp_width_eff == 0) {
+            size_t pos = std::string::npos;
+            if (tensor_name.compare(0, 4, "blk.") == 0) {
+                pos = 4;
+            } else if (tensor_name.compare(0, 6, "cache_") == 0) {
+                pos = tensor_name.find("_l", 6);
+                pos = pos == std::string::npos ? pos : pos + 2;
+            }
+            if (pos != std::string::npos && pos < tensor_name.size() && isdigit((unsigned char) tensor_name[pos])) {
+                const uint32_t il = std::stoul(tensor_name.substr(pos));
+                split_recr_layer = il < hparams.n_layer() && hparams.is_recr(il);
+            }
+        }
+        if (replicate_attention && !split_recr_layer) {
             // split only the FFN/experts and the output projection, mirror all the rest
             const bool is_ffn =
                 std::regex_match(tensor_name, pattern_ffn_up_weight)      || std::regex_match(tensor_name, pattern_ffn_gate_weight) ||
@@ -1410,7 +1434,10 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_gate_weight) || std::regex_match(tensor_name, pattern_ffn_gate_bias) ||
                 std::regex_match(tensor_name, pattern_ffn_gate_up_weight) ||
                 std::regex_match(tensor_name, pattern_ffn_down_weight)) {
-            const int64_t blck_size_perf = std::lcm(blck_size, 128);
+            // 128 cuts the 640 wide qwen4exp experts 128/128/128/256 over four lanes; LLAMA_TP_EXPS_GRAN=32 evens them out
+            static const int64_t exps_gran = [] { const char * s = getenv("LLAMA_TP_EXPS_GRAN"); return s != nullptr ? (int64_t) atoi(s) : (int64_t) 128; }();
+            const int64_t gran = ud->model->arch == LLM_ARCH_QWEN4EXP && exps_gran > 0 ? exps_gran : 128;
+            const int64_t blck_size_perf = std::lcm(blck_size, gran);
             GGML_ASSERT(segments.size() == 1);
             return {blck_size_perf};
         }
