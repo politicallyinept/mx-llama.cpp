@@ -14,7 +14,36 @@ Serving decisions are not made here.
 | Gemma 4 31B Q8_0 | 2 cards `-sm tensor` | 31.8 tg256 | harness |
 | Qwen 3.8 27B Q4_0 | 2 cards `-sm tensor` | 48.2 tg256 | harness |
 
-## Flash-Next, four cards, afternoon
+## Flash-Next, four cards: use MX_PRESET (2026-12-11)
+Build with `-DGGML_HIP_RCCL=ON`, source the production environment as before (GGML_CUDA_MOE_VEC=1 and the rest), then:
+
+    MX_PRESET=flash-next-tp4 llama-server ... -sm tensor -fa on --lazy-mode on -b 8192 -ub 2048
+
+`flash-next-tp4-q8wire` adds q8_0 transfers between the cards at prefill. Variables that are already set win over the preset.
+The preset names nothing but environment variables, the command line flags are still needed.
+
+Harness, all GREEN (chat prompt of 2121 / 4170 tokens, then a short one):
+
+| Preset | Prefill 2K | Prefill 4K | Decode 2K / 4K / short |
+|---|---|---|---|
+| flash-next-tp4 | 1706 | 1841 | 74.7 / 74.7 / 84.4 |
+| flash-next-tp4-q8wire | 1793 | 1937 | 75.3 / 74.6 / 84.7 |
+
+Screening, q8wire, prompts seen before: exactly 2048 tokens 2140 / 78.4, 17000 tokens 1833 / 71.0 (prefill / decode).
+
+Prompt accuracy (llama-perplexity --kl-divergence, 24 chunks of 2048, reference: layer split; run on f9ad3a103):
+
+| | mean KL | PPL | same top token |
+|---|---|---|---|
+| tensor split, no tuning | .0157 | 2.878 | 95.7% |
+| flash-next-tp4 | .0159 | 2.882 | 95.8% |
+| flash-next-tp4-q8wire | .0162 | 2.879 | 95.5% |
+
+Decode gate on the final build, flash-next-tp4: mean .0118, layer split control .0115, both over the .5 limit on the maximum.
+Four cards, other models: Qwen3.8 27B Q8 mean KL .0005, 98.7% same top token. Gemma 4 31B QAT and Q8 pass the decode gate (mean .0009
+and .0007); on raw documents they fail the perplexity rules, the two card control fails one of them too, so that test does not suit them.
+
+## Flash-Next, four cards, afternoon of 2026-12-10 (the variables behind the preset)
 Build with `-DGGML_HIP_RCCL=ON`. `-sm tensor -fa on --lazy-mode on -b 8192 -ub 2048`, and:
 
     LLAMA_TP_RECR_SPLIT=1 LLAMA_TP_QSA_QSPLIT=1 LLAMA_TP_QWEN4_SHEXP=1 LLAMA_TP_EXPS_GRAN=64 LLAMA_QWEN4_HC_EARLY=1
