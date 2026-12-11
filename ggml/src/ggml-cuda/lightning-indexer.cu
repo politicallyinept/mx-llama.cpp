@@ -768,8 +768,8 @@ static __device__ __forceinline__ float4 fa_sel_f4(const fa_half4 v) {
     return make_float4(__half2float(v.x), __half2float(v.y), __half2float(v.z), __half2float(v.w));
 }
 
-#define FA_SEL_G 32 // blocks per KV head
-#define FA_SEL_W 4  // waves per block
+#define FA_SEL_G 16 // blocks per KV head
+#define FA_SEL_W 8  // waves per block
 #define FA_SEL_C 16 // mask entries per chunk
 
 template <int R>

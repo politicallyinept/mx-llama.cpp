@@ -432,6 +432,7 @@ static void common_apply_env_preset() {
         { "GGML_CUDA_MOE_SHE",        "1"    },
         { "GGML_CUDA_GCN_KQ_MOE_Q51", "1"    },
         { "GGML_CUDA_FA_SEL",         "1"    },
+        { "GGML_CUDA_TOP_K_ONE",      "1"    },
     };
     // and q8_0 transfers between the cards at prefill: faster, less exact
     static const env_list q8_wire = {

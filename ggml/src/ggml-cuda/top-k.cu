@@ -1,6 +1,8 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
 
+#include <cstdlib>
+
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
 #    if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
@@ -378,6 +380,89 @@ static void top_k_argsort_cuda(
     }
 }
 
+// ---- one row of up to 8192 values in one block (gfx906): bisection for the k-th largest key, then the ids in index order ----
+// GGML_CUDA_TOP_K_ONE=1, default off. The ids are not sorted by value, equal values go to the lower index first.
+#define TOP_K_ONE_NT 512
+#define TOP_K_ONE_J  16
+
+__launch_bounds__(TOP_K_ONE_NT)
+static __global__ void top_k_one_row(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
+    constexpr int NW = TOP_K_ONE_NT/64;
+    __shared__ int cnt[2][NW];
+    __shared__ int cg[TOP_K_ONE_J][NW];
+    __shared__ int ce[TOP_K_ONE_J][NW];
+    const int tid  = threadIdx.x;
+    const int lane = tid % 64;
+    const int wave = tid / 64;
+    const int nj   = (ncols + TOP_K_ONE_NT - 1)/TOP_K_ONE_NT;
+    uint32_t key[TOP_K_ONE_J];
+    for (int j = 0; j < nj; ++j) {
+        const int i = tid + j*TOP_K_ONE_NT;
+        key[j] = 0; // never selected
+        if (i < ncols) {
+            const uint32_t u = __float_as_uint(src[i]);
+            key[j] = max(1u, u & 0x80000000u ? ~u : u | 0x80000000u); // larger value, larger key
+        }
+    }
+    // the largest t with at least k keys >= t
+    uint32_t t = 0;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint32_t cand = t | (1u << bit);
+        int c = 0;
+        for (int j = 0; j < nj; ++j) {
+            c += __popcll(__ballot(key[j] >= cand));
+        }
+        // two buffers: one is read while the other is written
+        if (lane == 0) {
+            cnt[bit & 1][wave] = c;
+        }
+        __syncthreads();
+        int total = 0;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            total += cnt[bit & 1][w];
+        }
+        if (total >= k) {
+            t = cand;
+        }
+    }
+    for (int j = 0; j < nj; ++j) {
+        const unsigned long long g = __ballot(key[j] > t), e = __ballot(key[j] == t);
+        if (lane == 0) {
+            cg[j][wave] = __popcll(g);
+            ce[j][wave] = __popcll(e);
+        }
+    }
+    __syncthreads();
+    int ng = 0; // keys above t
+    for (int j = 0; j < nj; ++j) {
+#pragma unroll
+        for (int w = 0; w < NW; ++w) {
+            ng += cg[j][w];
+        }
+    }
+    int pg = 0, pe = ng;
+    for (int j = 0; j < nj; ++j) {
+        for (int w = 0; w < wave; ++w) {
+            pg += cg[j][w];
+            pe += ce[j][w];
+        }
+        const unsigned long long g = __ballot(key[j] > t), e = __ballot(key[j] == t), below = (1ull << lane) - 1;
+        if (key[j] > t) {
+            dst[pg + __popcll(g & below)] = tid + j*TOP_K_ONE_NT;
+        } else if (key[j] == t) {
+            const int o = pe + __popcll(e & below);
+            if (o < k) {
+                dst[o] = tid + j*TOP_K_ONE_NT;
+            }
+        }
+        for (int w = wave; w < NW; ++w) {
+            pg += cg[j][w];
+            pe += ce[j][w];
+        }
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -395,6 +480,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+    static const bool one_row = [] { const char * e = getenv("GGML_CUDA_TOP_K_ONE"); return e && atoi(e) != 0; }();
+    if (one_row && nrows == 1 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols <= TOP_K_ONE_NT*TOP_K_ONE_J && k <= ncols &&
+            GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[device].cc)) {
+        top_k_one_row<<<1, TOP_K_ONE_NT, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
