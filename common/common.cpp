@@ -404,7 +404,62 @@ bool parse_cpu_mask(const std::string & mask, bool (&boolmask)[GGML_MAX_N_THREAD
     return true;
 }
 
+// MX_PRESET=<name>: sets the environment of a tuned configuration in one go, variables that are already set win
+static void common_apply_env_preset() {
+#ifndef _WIN32
+    const char * name = getenv("MX_PRESET");
+    if (name == nullptr || name[0] == '\0') {
+        return;
+    }
+    using env_list = std::vector<std::pair<const char *, const char *>>;
+    // Qwen3.8 Flash-Next, four GCN cards: -sm tensor -fa on --lazy-mode on -b 8192 -ub 2048, built with GGML_HIP_RCCL
+    static const env_list flash_next_tp4 = {
+        { "LLAMA_TP_RECR_SPLIT",      "1"    },
+        { "LLAMA_TP_QSA_QSPLIT",      "1"    },
+        { "LLAMA_TP_QWEN4_SHEXP",     "1"    },
+        { "LLAMA_TP_EXPS_GRAN",       "64"   },
+        { "LLAMA_TP_HC_TSPLIT",       "4"    },
+        { "LLAMA_QWEN4_HC_EARLY",     "1"    },
+        { "LLAMA_PLE_READ_AHEAD",     "1"    },
+        { "GGML_QSA_IDX_FLOOR",       "2052" },
+        { "GGML_META_FUSION_DEPS",    "1"    },
+        { "GGML_CUDA_MM_TILE_F",      "1"    },
+        { "GGML_CUDA_HC_INJECT",      "1"    },
+        { "GGML_CUDA_HC_FUSE",        "1"    },
+        { "GGML_CUDA_SHE_FUSE_KS",    "2"    },
+        { "GGML_CUDA_GDN_AB_DEC",     "1"    },
+        { "GGML_CUDA_GDN_CONV_DEC",   "1"    },
+        { "GGML_CUDA_MOE_SHE",        "1"    },
+        { "GGML_CUDA_GCN_KQ_MOE_Q51", "1"    },
+        { "GGML_CUDA_FA_SEL",         "1"    },
+    };
+    // and q8_0 transfers between the cards at prefill: faster, less exact
+    static const env_list q8_wire = {
+        { "GGML_TP_AR_QWIRE",  "1"    },
+        { "GGML_NCCL_AR_WIRE", "q8_0" },
+        { "GGML_TP_TS_WIRE",   "q8_0" },
+    };
+    const std::string preset = name;
+    if (preset != "flash-next-tp4" && preset != "flash-next-tp4-q8wire") {
+        fprintf(stderr, "error: unknown MX_PRESET '%s' (flash-next-tp4, flash-next-tp4-q8wire)\n", name);
+        exit(1);
+    }
+    const auto apply = [](const env_list & list) {
+        for (const auto & kv : list) {
+            setenv(kv.first, kv.second, 0);
+        }
+    };
+    apply(flash_next_tp4);
+    if (preset == "flash-next-tp4-q8wire") {
+        apply(q8_wire);
+    }
+    fprintf(stderr, "MX_PRESET: %s\n", name);
+#endif
+}
+
 void common_init() {
+    common_apply_env_preset();
+
 #if defined(_WIN32)
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCP(CP_UTF8);
