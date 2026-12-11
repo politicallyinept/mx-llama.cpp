@@ -3480,6 +3480,10 @@ static bool ggml_cuda_should_fuse_mul_mat(const ggml_tensor * ffn_up,
         return false;
     }
 
+    if (ggml_get_src_scale(ffn_up, 0) || ggml_get_src_scale(ffn_gate, 0)) {
+        return false;
+    }
+
     const ggml_op expected_bias_op = is_mul_mat ? GGML_OP_ADD : GGML_OP_ADD_ID;
     const ggml_tensor * ffn_up_bias_src   = has_scale ? ffn_up_scale   : ffn_up;
     const ggml_tensor * ffn_gate_bias_src = has_scale ? ffn_gate_scale : ffn_gate;
@@ -6776,6 +6780,11 @@ static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
     }
     ggml_tensor * add = j < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_ADD ? cgraph->nodes[j] : nullptr;
     const ggml_tensor * x = s0->src[1];
+    for (const ggml_tensor * mm : { m0, m1, down, s0, s1, sd, gm }) {
+        if (ggml_get_src_scale(mm, 0)) {
+            return 0;
+        }
+    }
     if (!add || ggml_get_glu_op(sg) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(sg, 1) != 0 ||
             !((sg->src[0] == s0 && sg->src[1] == s1) || (sg->src[0] == s1 && sg->src[1] == s0)) || s1->src[1] != x || sd->src[1] != sg ||
             gm->src[1] != x || ggml_get_unary_op(gs) != GGML_UNARY_OP_SIGMOID || gs->src[0] != gm ||
@@ -6824,6 +6833,12 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    // The fusions here know nothing of the weight scale of ggml_mul_mat_ext (src[2], read as the ids of a MUL_MAT_ID).
+    // Scaled matmuls are left to ggml_cuda_try_fuse.
+    if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0)) {
+        return 0;
+    }
 
     // qwen4exp hyper-connection entry. Opt in with GGML_CUDA_HC_FUSE=1.
     static const bool hc_fuse = ggml_cuda_env_flag("GGML_CUDA_HC_FUSE");
