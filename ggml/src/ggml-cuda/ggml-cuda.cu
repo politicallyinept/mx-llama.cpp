@@ -2549,7 +2549,14 @@ static bool ggml_backend_cuda_comm_ts_nccl(ggml_backend_cuda_comm_context * comm
 #ifdef GGML_USE_NCCL
     const int     n  = (int) comm_ctx->backends.size();
     const int64_t ne = ggml_nelements(tensors[0]);
-    if ((int) comm_ctx->comms.size() < n || ne == 0 || ne % (n*32) != 0 || tensors[0]->type != GGML_TYPE_F32) {
+    if ((int) comm_ctx->comms.size() < n || ne == 0 || tensors[0]->type != GGML_TYPE_F32) {
+        return false;
+    }
+    // rank i owns rows [i*cr, (i + 1)*cr) of the last dimension, the last rank may own fewer
+    const int64_t nr = tensors[0]->ne[ggml_n_dims(tensors[0]) - 1];
+    const int64_t cr = (nr + n - 1)/n;
+    const int64_t re = ne/nr;
+    if (re % 32 != 0 || nr <= (n - 1)*cr) {
         return false;
     }
     for (int i = 0; i < n; ++i) {
@@ -2566,11 +2573,15 @@ static bool ggml_backend_cuda_comm_ts_nccl(ggml_backend_cuda_comm_context * comm
         const char * e = getenv("GGML_TP_TS_WIRE");
         return e == nullptr ? GGML_TYPE_F16 : strcmp(e, "q8_0") == 0 ? GGML_TYPE_Q8_0 : strcmp(e, "f32") == 0 ? GGML_TYPE_F32 : GGML_TYPE_F16;
     }();
-    const int64_t chunk = ne/n;
+    const int64_t chunk = cr*re;
+    const auto count = [&](int i) { return std::min(cr, nr - i*cr)*re; };
     ggml_cuda_pool_alloc<char> sb[GGML_CUDA_MAX_DEVICES], rb[GGML_CUDA_MAX_DEVICES];
     const auto ctx_of = [&](int i) { return (ggml_backend_cuda_context *) comm_ctx->backends[i]->context; };
 
     if (join) {
+        if (ag_type == GGML_TYPE_F32 && n*chunk != ne) {
+            return false; // gathered in place, there is no room for the padding
+        }
         const size_t cs = ggml_row_size(ag_type, chunk);
         for (int i = 0; i < n; ++i) {
             ggml_backend_cuda_context * c = ctx_of(i);
@@ -2582,9 +2593,9 @@ static bool ggml_backend_cuda_comm_ts_nccl(ggml_backend_cuda_comm_context * comm
             rb[i].pool = &c->pool();
             rb[i].alloc(n*cs);
             if (ag_type == GGML_TYPE_F16) {
-                ggml_get_to_fp16_cuda(GGML_TYPE_F32)(own, (half *) (rb[i].get() + i*cs), chunk, c->stream());
+                ggml_get_to_fp16_cuda(GGML_TYPE_F32)(own, (half *) (rb[i].get() + i*cs), count(i), c->stream());
             } else {
-                ggml_cuda_ar_quantize(ag_type, own, rb[i].get() + i*cs, chunk, c->stream());
+                ggml_cuda_ar_quantize(ag_type, own, rb[i].get() + i*cs, count(i), c->stream());
             }
             CUDA_CHECK(cudaGetLastError());
         }
@@ -2621,15 +2632,15 @@ static bool ggml_backend_cuda_comm_ts_nccl(ggml_backend_cuda_comm_context * comm
         for (int i = 0; i < n; ++i) {
             for (int r = 0; r < n; ++r) {
                 if (r != i) {
-                    NCCL_CHECK(ncclSend(sb[i].get() + r*cs, cs, ncclUint8, r, comm_ctx->comms[i], ctx_of(i)->stream()));
-                    NCCL_CHECK(ncclRecv(rb[i].get() + r*cs, cs, ncclUint8, r, comm_ctx->comms[i], ctx_of(i)->stream()));
+                    NCCL_CHECK(ncclSend(sb[i].get() + r*cs, ggml_row_size(GGML_TYPE_Q8_0, count(r)), ncclUint8, r, comm_ctx->comms[i], ctx_of(i)->stream()));
+                    NCCL_CHECK(ncclRecv(rb[i].get() + r*cs, ggml_row_size(GGML_TYPE_Q8_0, count(i)), ncclUint8, r, comm_ctx->comms[i], ctx_of(i)->stream()));
                 }
             }
         }
         NCCL_CHECK(ncclGroupEnd());
         for (int i = 0; i < n; ++i) {
             ggml_cuda_set_device(ctx_of(i)->device);
-            ggml_cuda_ar_reduce(GGML_TYPE_Q8_0, (float *) tensors[i]->data + i*chunk, rb[i].get(), cs, n, i, chunk, ctx_of(i)->stream());
+            ggml_cuda_ar_reduce(GGML_TYPE_Q8_0, (float *) tensors[i]->data + i*chunk, rb[i].get(), cs, n, i, count(i), ctx_of(i)->stream());
             CUDA_CHECK(cudaGetLastError());
         }
         return true;
@@ -2639,9 +2650,12 @@ static bool ggml_backend_cuda_comm_ts_nccl(ggml_backend_cuda_comm_context * comm
         ggml_backend_cuda_context * c = ctx_of(i);
         ggml_cuda_set_device(c->device);
         sb[i].pool = &c->pool();
-        sb[i].alloc(ne*sizeof(uint16_t));
+        sb[i].alloc(n*chunk*sizeof(uint16_t));
         rb[i].pool = &c->pool();
         rb[i].alloc(chunk*sizeof(uint16_t));
+        if (n*chunk != ne) {
+            CUDA_CHECK(cudaMemsetAsync(sb[i].get() + ne*sizeof(uint16_t), 0, (n*chunk - ne)*sizeof(uint16_t), c->stream()));
+        }
         ggml_get_to_bf16_cuda(GGML_TYPE_F32)(tensors[i]->data, (nv_bfloat16 *) sb[i].get(), ne, c->stream());
         CUDA_CHECK(cudaGetLastError());
     }
@@ -2652,7 +2666,7 @@ static bool ggml_backend_cuda_comm_ts_nccl(ggml_backend_cuda_comm_context * comm
     NCCL_CHECK(ncclGroupEnd());
     for (int i = 0; i < n; ++i) {
         ggml_cuda_set_device(ctx_of(i)->device);
-        ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(rb[i].get(), (float *) tensors[i]->data + i*chunk, chunk, ctx_of(i)->stream());
+        ggml_get_to_fp32_cuda(GGML_TYPE_BF16)(rb[i].get(), (float *) tensors[i]->data + i*chunk, count(i), ctx_of(i)->stream());
         CUDA_CHECK(cudaGetLastError());
     }
     return true;
@@ -2675,14 +2689,17 @@ static bool ggml_backend_cuda_comm_allreduce_tensor(void * comm_ctx_v, struct gg
         }
         if (ts_join) {
             // as a sum: zeros where the other ranks' shares go
-            const int    n  = (int) comm_ctx->backends.size();
-            const size_t nb = ggml_nbytes(tensors[0])/n;
+            const int     n   = (int) comm_ctx->backends.size();
+            const int     dim = ggml_n_dims(tensors[0]) - 1;
+            const int64_t nr  = tensors[0]->ne[dim];
+            const int64_t cr  = (nr + n - 1)/n;
+            const size_t  rb  = tensors[0]->nb[dim];
             for (int i = 0; i < n; ++i) {
                 ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) comm_ctx->backends[i]->context;
                 ggml_cuda_set_device(cuda_ctx->device);
                 for (int r = 0; r < n; ++r) {
                     if (r != i) {
-                        CUDA_CHECK(cudaMemsetAsync((char *) tensors[i]->data + r*nb, 0, nb, cuda_ctx->stream()));
+                        CUDA_CHECK(cudaMemsetAsync((char *) tensors[i]->data + r*cr*rb, 0, std::min(cr, nr - r*cr)*rb, cuda_ctx->stream()));
                     }
                 }
             }
@@ -4231,8 +4248,8 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             if (dst->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_JOIN && ggml_nelements(dst->src[0]) != ggml_nelements(dst)) {
                 // the lane's share, the all-gather behind this node fetches the others
                 GGML_ASSERT(dst->type == dst->src[0]->type && ggml_is_contiguous(dst) && ggml_is_contiguous(dst->src[0]));
-                const size_t nb = ggml_nbytes(dst->src[0]);
-                CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + dst->op_params[GGML_TP_TS_PARAM + 1]*nb, dst->src[0]->data, nb,
+                CUDA_CHECK(cudaMemcpyAsync((char *) dst->data + dst->op_params[GGML_TP_TS_PARAM + 1]*dst->nb[ggml_n_dims(dst) - 1], dst->src[0]->data,
+                    ggml_nbytes(dst->src[0]),
                     cudaMemcpyDeviceToDevice, ctx.stream()));
                 break;
             }

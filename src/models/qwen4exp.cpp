@@ -551,7 +551,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // LLAMA_TP_HC_TSPLIT=<lanes>, default off: under -sm tensor every lane runs the hyper-connections of its own share of a prefill
     // ubatch's tokens, instead of all lanes running all of them. A mixed stream is made whole before its attention or MoE.
     static const int ts_env = [] { const char * e = getenv("LLAMA_TP_HC_TSPLIT"); return e ? atoi(e) : 0; }();
-    bool ts = ts_env > 1 && n_tokens % ts_env == 0 && n_tokens*n_embd >= 262144 && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post;
+    bool ts = ts_env > 1 && n_tokens >= 256 && cparams.fused_dsv4_hc_pre && cparams.fused_dsv4_hc_post;
     for (int il = 0; il < n_layer; ++il) {
         ts = ts && !((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]);
     }

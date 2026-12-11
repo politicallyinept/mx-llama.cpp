@@ -54,7 +54,8 @@
 
 // token split of a tensor over the lanes of -sm tensor, kept in op_params[GGML_TP_TS_PARAM] of the nodes:
 //   SPLIT   a GGML_OP_VIEW of a whole mirrored tensor, every lane sees its own share of the last dimension
-//   JOIN    a GGML_OP_CONT that makes such a tensor whole on every lane (an all-gather), op_params[GGML_TP_TS_PARAM + 1] is the lane
+//   JOIN    a GGML_OP_CONT that makes such a tensor whole on every lane (an all-gather), op_params[GGML_TP_TS_PARAM + 1] is the lane's first row
+//   lane j holds rows [j*c, min((j + 1)*c, n)) with c = ceil(n/lanes)
 //   REDUCE  a partial sum that is only read through a SPLIT view (a reduce-scatter is enough)
 #define GGML_TP_TS_PARAM  12
 #define GGML_TP_TS_SPLIT  0x54530001

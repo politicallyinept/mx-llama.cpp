@@ -1563,10 +1563,12 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
                 if (tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_SPLIT) {
                     const int dim = ggml_n_dims(tensor) - 1;
                     GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED && tensor->view_offs == 0);
-                    GGML_ASSERT(dim >= 1 && tensor->ne[dim] % n_bufs == 0);
+                    const int64_t n_rows = tensor->ne[dim];
+                    const int64_t n_lane = (n_rows + (int64_t) n_bufs - 1)/(int64_t) n_bufs;
+                    GGML_ASSERT(dim >= 1 && n_rows > ((int64_t) n_bufs - 1)*n_lane);
                     split_state = {ggml_backend_meta_split_axis(dim), {0}, {1}, 1};
                     for (size_t j = 0; j < n_bufs; j++) {
-                        split_state.ne[j] = tensor->ne[dim]/n_bufs;
+                        split_state.ne[j] = std::min(n_lane, n_rows - (int64_t) j*n_lane);
                     }
                     break;
                 }
@@ -1993,10 +1995,11 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
         }
         // token split: the lane's own share of the whole tensor
         if (tensor->op == GGML_OP_VIEW && tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_SPLIT) {
-            t_ij->view_offs += j*split_state.ne[j]*tensor->nb[split_dim];
+            t_ij->view_offs += j*split_state.ne[0]*tensor->nb[split_dim];
         }
         if (tensor->op == GGML_OP_CONT && tensor->op_params[GGML_TP_TS_PARAM] == GGML_TP_TS_JOIN) {
-            t_ij->op_params[GGML_TP_TS_PARAM + 1] = (int32_t) j;
+            const int64_t n_rows = tensor->ne[ggml_n_dims(tensor) - 1];
+            t_ij->op_params[GGML_TP_TS_PARAM + 1] = (int32_t) (j*((n_rows + n_simple_bufs - 1)/n_simple_bufs));
         }
         // TODO: revisit once the graph allocator has been refactored, see https://github.com/ggml-org/llama.cpp/pull/25051#issuecomment-4842873396
         ggml_backend_buffer_t init_buf = simple_buf;
