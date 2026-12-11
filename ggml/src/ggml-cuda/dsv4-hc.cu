@@ -789,7 +789,8 @@ void ggml_cuda_hc_post_entry(ggml_backend_cuda_context & ctx, const ggml_tensor 
 
 static __global__ void hc_post_norm_n(
         const float * __restrict__ x, const float * res, const float * __restrict__ post, const float * __restrict__ gamma,
-        float * dst, float * __restrict__ xn, const int E, const int64_t spost, const float g_in, const float g_out, const float eps) {
+        float * dst, float * __restrict__ xn, const int E, const int64_t spost, const float g_in, const float g_out, const float eps,
+        block_q8_1 * __restrict__ q8) {
     __shared__ float red[4];
     const int tid  = threadIdx.x;
     const int wave = tid / 64;
@@ -835,6 +836,41 @@ static __global__ void hc_post_norm_n(
             ((float4 *) (xn + base))[tid + 256*k] = make_float4(v[k].x*n*m[k].x, v[k].y*n*m[k].y, v[k].z*n*m[k].z, v[k].w*n*m[k].w);
         }
     }
+    if (q8 == nullptr) {
+        return;
+    }
+    // and the q8_1 copy a following matvec reads (bit-equal to quantize_q8_1): 8 threads hold a block of 32 values
+#pragma unroll
+    for (int k = 0; k < HC_PN_IT; ++k) {
+        if (256*k >= E/4) {
+            break;
+        }
+        const float y[4] = { v[k].x*n*m[k].x, v[k].y*n*m[k].y, v[k].z*n*m[k].z, v[k].w*n*m[k].w };
+        float amax = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            amax = fmaxf(amax, __shfl_xor(amax, off, 64));
+        }
+        const float d = amax / 127.0f;
+        int q[4], sum = 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q[i] = amax == 0.0f ? 0 : (int8_t) roundf(y[i] / d);
+            sum += q[i];
+        }
+#pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            sum += __shfl_xor(sum, off, 64);
+        }
+        if (tid + 256*k < E/4) {
+            const int64_t e0 = base + 4*(tid + 256*k);
+            block_q8_1 * b = q8 + e0/QK8_1;
+            ((int *) b->qs)[(e0 % QK8_1)/4] = (q[0] & 0xFF) | ((q[1] & 0xFF) << 8) | ((q[2] & 0xFF) << 16) | ((q[3] & 0xFF) << 24);
+            if (tid % 8 == 0) {
+                b->ds = make_half2(d, d * sum);
+            }
+        }
+    }
 }
 
 bool ggml_cuda_hc_post_norm_supported(const int cc, const ggml_tensor * post_w, const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul) {
@@ -862,11 +898,11 @@ bool ggml_cuda_hc_post_norm_supported(const int cc, const ggml_tensor * post_w, 
 
 // scale_in is null when the sigmoid reads post_w directly
 void ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * post_w, const ggml_tensor * scale_out,
-        const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul) {
+        const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul, void * q8) {
     const int E = (int) post->ne[0];
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3(4, (unsigned) post->ne[2], 1), dim3(256, 1, 1), 0, ctx.stream());
     ggml_cuda_kernel_launch(hc_post_norm_n, lp, (const float *) post->src[0]->data, (const float *) post->src[1]->data, (const float *) post_w->data,
         (const float *) mul->src[1]->data, (float *) post->data, (float *) mul->data, E, (int64_t) (post_w->nb[1]/sizeof(float)),
         scale_in ? ggml_get_op_params_f32(scale_in, 0) : 1.0f,
-        ggml_get_op_params_f32(scale_out, 0), ggml_get_op_params_f32(norm, 0));
+        ggml_get_op_params_f32(scale_out, 0), ggml_get_op_params_f32(norm, 0), (block_q8_1 *) q8);
 }

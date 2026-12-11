@@ -16,7 +16,8 @@ Serving decisions are not made here.
 | Qwen 3.8 27B Q4_0 | 2 cards `-sm tensor` | 48.2 tg256 | harness |
 
 ## Qwen4 35B, two cards: MX_PRESET=qwen4-tp2 (2026-12-11)
-`-sm tensor -fa on -b 2048 -ub 2048 -ctk q4_0 -ctv q4_0`.
+`-sm tensor -fa on -b 2048 -ub 2048`, f16 KV (the default). q4_0 KV was used for the table below; f16 KV adds 5% decode
+(chat 96.3 against 91.4 on Q8_0, screening): one-token attention over 256 rows takes 12.9 us with f16 KV, 36.3 with q4_0, 52.4 with q8_0.
 
 | | decode short / 2121 token prompt (harness) | chat, median, temp 0 / 0.7 (preset off -> on, screening) |
 |---|---|---|

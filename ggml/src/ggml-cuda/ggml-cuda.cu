@@ -6825,6 +6825,43 @@ static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
     return j - i;
 }
 
+
+// A producer that writes the q8_1 copy of its output for the next matvec, which then finds it in the q8_1 cache
+// (GGML_CUDA_Q8_PRODUCE=1). Returns the buffer to fill, or null: no such consumer, a hit already, or no memory.
+// Call it only once the producer kernel is certain to run.
+static void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i_last, const ggml_tensor * out) {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_Q8_PRODUCE");
+    if (!enabled) {
+        return nullptr;
+    }
+    for (int j = i_last + 1; j < cgraph->n_nodes && j <= i_last + 8; ++j) {
+        const ggml_tensor * mm = cgraph->nodes[j];
+        if (mm->op != GGML_OP_MUL_MAT) {
+            continue;
+        }
+        const ggml_tensor * src1 = mm->src[1];
+        const ggml_tensor * root = src1;
+        while ((root->op == GGML_OP_RESHAPE || (root->op == GGML_OP_VIEW && root->view_offs == 0)) && root->src[0]) {
+            root = root->src[0];
+        }
+        if (root != out) {
+            continue;
+        }
+        if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_quantized(mm->src[0]->type) || ggml_get_src_scale(mm, 0) ||
+                ggml_nrows(src1) > MMVQ_MAX_BATCH_SIZE || src1->ne[0] % MATRIX_ROW_PADDING != 0 || src1->data != out->data ||
+                ggml_cuda_repack_mul_mat_should_fire(mm->src[0])) {
+            return nullptr;
+        }
+        const int64_t ne10 = src1->ne[0];
+        const size_t nbytes = src1->ne[3]*src1->ne[2]*src1->ne[1]*ne10*sizeof(block_q8_1)/QK8_1;
+        bool hit = false;
+        char * buf = ggml_cuda_q8_1_cache_acquire(ctx, src1, /*variant =*/ 0, ne10, src1->nb[1]/sizeof(float), src1->nb[2]/sizeof(float),
+            src1->nb[3]/sizeof(float), nbytes, hit);
+        return hit ? nullptr : buf;
+    }
+    return nullptr;
+}
+
 static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -6838,6 +6875,22 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
     // Scaled matmuls are left to ggml_cuda_try_fuse.
     if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0)) {
         return 0;
+    }
+
+    // MUL_MAT -> SCALE (no bias) of one token on a quantized weight: the scale in the matvec's write (GGML_CUDA_MM_SCALE=1)
+    static const bool mm_scale = ggml_cuda_env_flag("GGML_CUDA_MM_SCALE");
+    if (mm_scale && node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_SCALE) {
+        ggml_tensor * sc = cgraph->nodes[i + 1];
+        const ggml_tensor * x = node->src[0], * y = node->src[1];
+        if (sc->src[0] == node && ggml_get_op_params_f32(sc, 1) == 0.0f && ggml_is_quantized(x->type) && y->type == GGML_TYPE_F32 &&
+                ggml_nrows(y) == 1 && ggml_is_contiguous(node) && ggml_is_contiguous(sc) && ggml_get_op_params_i32(node, 1) == GGML_HINT_NONE &&
+                !ggml_cuda_repack_mul_mat_should_fire(x) && ggml_cuda_should_fuse_mul_mat_vec_q(node) &&
+                ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE })) {
+            ggml_cuda_mm_fusion_args_host fusion{};
+            fusion.out_scale = ggml_get_op_params_f32(sc, 0);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, x, y, nullptr, sc, &fusion);
+            return 1;
+        }
     }
 
     // qwen4exp hyper-connection entry. Opt in with GGML_CUDA_HC_FUSE=1.
@@ -6870,7 +6923,7 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         if (n[2]->op == GGML_OP_DSV4_HC_POST && ggml_can_fuse_subgraph(cgraph, i, 5, hcs_ops, hcs_outs, 2) && n[1]->src[0] == n[0] &&
                 n[2]->src[2] == n[1] && ggml_get_unary_op(n[0]) == GGML_UNARY_OP_SIGMOID && ggml_get_op_params_f32(n[1], 1) == 0.0f &&
                 ggml_cuda_hc_post_norm_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, n[0]->src[0], n[2], n[3], n[4])) {
-            ggml_cuda_hc_post_norm(*cuda_ctx, nullptr, n[0]->src[0], n[1], n[2], n[3], n[4]);
+            ggml_cuda_hc_post_norm(*cuda_ctx, nullptr, n[0]->src[0], n[1], n[2], n[3], n[4], ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, i + 4, n[4]));
             return 4;
         }
     }
@@ -6912,7 +6965,7 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         if (ggml_can_fuse_subgraph(cgraph, i, 6, hce_ops, hcp_outs, 2) && n[1]->src[0] == n[0] && n[2]->src[0] == n[1] && n[3]->src[2] == n[2] &&
                 ggml_get_unary_op(n[1]) == GGML_UNARY_OP_SIGMOID && ggml_get_op_params_f32(n[0], 1) == 0.0f && ggml_get_op_params_f32(n[2], 1) == 0.0f &&
                 ggml_cuda_hc_post_norm_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, n[0]->src[0], n[3], n[4], n[5])) {
-            ggml_cuda_hc_post_norm(*cuda_ctx, n[0], n[0]->src[0], n[2], n[3], n[4], n[5]);
+            ggml_cuda_hc_post_norm(*cuda_ctx, n[0], n[0]->src[0], n[2], n[3], n[4], n[5], ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, i + 5, n[5]));
             return 5;
         }
     }

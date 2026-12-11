@@ -434,7 +434,7 @@ static void common_apply_env_preset() {
         { "GGML_CUDA_FA_SEL",         "1"    },
         { "GGML_CUDA_TOP_K_ONE",      "1"    },
     };
-    // Qwen4 35B A3B, two GCN cards: -sm tensor -fa on -b 2048 -ub 2048
+    // Qwen4 35B A3B, two GCN cards: -sm tensor -fa on -b 2048 -ub 2048, f16 KV (q4_0 KV makes decode attention 3x slower)
     static const env_list qwen4_tp2 = {
         { "LLAMA_TP_QWEN4_SHEXP",     "1"    },
         { "LLAMA_TP_EXPS_GRAN",       "64"   },
@@ -447,6 +447,8 @@ static void common_apply_env_preset() {
         { "GGML_CUDA_GDN_CONV_DEC",   "1"    },
         { "GGML_CUDA_FA_SEL",         "1"    },
         { "GGML_CUDA_TOP_K_ONE",      "1"    },
+        { "GGML_CUDA_MM_SCALE",       "1"    },
+        { "GGML_CUDA_Q8_PRODUCE",     "1"    },
     };
     // and q8_0 transfers between the cards at prefill: faster, less exact
     static const env_list q8_wire = {
