@@ -6,13 +6,35 @@ Serving decisions are not made here.
 | Model | Best decode config | Decode t/s | Basis |
 |---|---|---|---|
 | Flash-Next UD-Q4_K_XL | 4 cards, see "Flash-Next, four cards, afternoon" below | chat 84 plain, MTP n-max 2 89 (greedy) or 84 (temp 0.7) | screening |
-| Qwen4 35B Q4_0 | 2 cards `-sm tensor`, q4_0 KV, MTP n-max 2, floor 2052 + fusion deps | 91.2 tg256 | harness |
+| Qwen4 35B Q8_0 | 2 cards `-sm tensor`, q4_0 KV, `--lazy-mode on`, `MX_PRESET=qwen4-tp2`, no MTP | 91.6 tg256 | harness |
+| Qwen4 35B Q4_0 | same preset; worse quality, see below | 93.3 tg256 | harness |
 | Inkling 2 Mini Q4_K | 1 card, DSpark n-max 2 | 56.3 chat | screening |
 | Gemma 4 26B Q4_0 QAT | 2 cards `-sm tensor`, `GGML_CUDA_MOE_VEC=0` | 131.2 tg256 | harness |
-| Gemma 4 26B Q8_0 | 2 cards `-sm tensor`, `GGML_CUDA_MOE_VEC=0`; fails the KLD gate by one token | 114.5 tg256 | harness |
+| Gemma 4 26B Q8_0 | 2 cards `-sm tensor`, `GGML_CUDA_MOE_VEC=0` | 114.5 tg256 | harness |
 | Gemma 4 31B Q4_0 QAT | 2 cards `-sm tensor` | 45.6 | screening |
 | Gemma 4 31B Q8_0 | 2 cards `-sm tensor` | 31.8 tg256 | harness |
 | Qwen 3.8 27B Q4_0 | 2 cards `-sm tensor` | 48.2 tg256 | harness |
+
+## Qwen4 35B, two cards: MX_PRESET=qwen4-tp2 (2026-12-11)
+`-sm tensor -fa on -b 2048 -ub 2048 -ctk q4_0 -ctv q4_0`.
+
+| | decode short / 2121 token prompt (harness) | chat, median, temp 0 / 0.7 (preset off -> on, screening) |
+|---|---|---|
+| Q8_0 | 91.6 / 82.0 | 77.5 / 79.2 -> 90.9 / 91.8 |
+| Q4_0 | 93.3 / 82.4 | 87.5 / 86.7 -> 94.5 / 93.6 |
+
+- Prefer Q8_0. The Q4_0 file scores a perplexity of 4.46 against 3.34 on the same text, and 4.45 with this fork's kernels off.
+- MTP n-max 2 on top of the preset: -5 to +1.5 t/s at the median. Leave it off.
+- Accuracy against a layer split: Q8_0 mean KL .0222 (no preset .0213), Q4_0 .1184 (.1166). Q4_0 is over the .05 rule with and without
+  the preset. Decode, Q4_0: .0252 against .0236 for a plain layer split.
+- `GGML_CUDA_HC_FUSE=1` used to cost 6% prefill on this model, the prefill part is now skipped for it.
+
+## Several users (screening, total t/s for 1 / 2 / 4)
+Gemma 26B Q8 two cards, MOE_VEC=0: 108 / 176 / 223 (MOE_VEC=1: 101 / 154 / 191). Qwen4 Q4_0 two cards: 90 / 109 / 149 with the preset,
+83 / 108 / 147 without: its gain is for one user. Flash-Next four cards: 78 / 112 / 124 with the preset, 43 / 74 / 97 without.
+
+## Gemma 26B, two cards, accuracy (2026-12-11)
+Decode gate against one card: Q8_0 max .452, QAT max .491, both pass (limit .5). Earlier builds failed or nearly failed it.
 
 ## Flash-Next, four cards: use MX_PRESET (2026-12-11)
 Build with `-DGGML_HIP_RCCL=ON`, source the production environment as before (GGML_CUDA_MOE_VEC=1 and the rest), then:
