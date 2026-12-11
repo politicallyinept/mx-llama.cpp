@@ -333,10 +333,9 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 }
 
 // ---- decode: SCALE -> SILU -> MUL_MAT(Q8_0 hc_up) -> RESHAPE -> gated DSV4_HC_PRE in one launch (gfx906) ----
-// One token. The low-rank row (K = 320) is scaled, activated and quantized into shared memory by every block, the block then
+// Up to 8 tokens. The low-rank row (K = 256 or 320) is scaled, activated and quantized into shared memory by every block, the block then
 // computes 64 outputs: wave w holds the gates of stream w. Same per-block integer dots and scales as mul_mat_vec_q on
 // quantize_q8_1 input, only the F32 order of the block sums differs.
-#define HC_MIX1_K    320
 #define HC_MIX1_IT   4 // iterations per block
 
 typedef uint32_t hc_u32x4 __attribute__((vector_size(16), aligned(2)));
@@ -367,25 +366,62 @@ static __device__ __forceinline__ float hc_q8_unpack(const hc_q8_raw & r, const 
     return __half2float(__ushort_as_half((unsigned short) (odd ? y[0] >> 16 : y[0] & 0xFFFF)));
 }
 
+// the same for a Q4_0 row: 4 dwords of nibbles, unpacked to 8 dwords of signed bytes in the order of the Q8_0 quants
+struct hc_q4_raw {
+    hc_u32x4a a;
+    uint32_t  c;
+};
+
+static __device__ __forceinline__ hc_q4_raw hc_q4_load(const char * row, const int b) {
+    const uint32_t * p = (const uint32_t *) (row + sizeof(block_q4_0)*b - 2*(b & 1));
+    hc_q4_raw r;
+    r.a = *(const hc_u32x4a *) p;
+    r.c = p[4];
+    return r;
+}
+
+static __device__ __forceinline__ float hc_q4_unpack(const hc_q4_raw & r, const int b, int * q) {
+    const uint32_t y[5] = {r.a[0], r.a[1], r.a[2], r.a[3], r.c};
+    const bool odd = b & 1;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t v = odd ? y[i + 1] : __builtin_amdgcn_alignbyte(y[i + 1], y[i], 2);
+        q[i + 0] = (int) (((((v >> 0) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+        q[i + 4] = (int) (((((v >> 4) & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+    }
+    return __half2float(__ushort_as_half((unsigned short) (odd ? y[0] >> 16 : y[0] & 0xFFFF)));
+}
+
+template <ggml_type type> struct hc_up_traits;
+template <> struct hc_up_traits<GGML_TYPE_Q8_0> {
+    typedef hc_q8_raw raw;
+    static __device__ __forceinline__ raw load(const char * row, const int b) { return hc_q8_load(row, b); }
+    static __device__ __forceinline__ float unpack(const raw & r, const int b, int * q) { return hc_q8_unpack(r, b, q); }
+};
+template <> struct hc_up_traits<GGML_TYPE_Q4_0> {
+    typedef hc_q4_raw raw;
+    static __device__ __forceinline__ raw load(const char * row, const int b) { return hc_q4_load(row, b); }
+    static __device__ __forceinline__ float unpack(const raw & r, const int b, int * q) { return hc_q4_unpack(r, b, q); }
+};
+
 // NT tokens per block share the weight loads; blockIdx.y: group of NT tokens
-template <int NT>
+template <ggml_type type, int K, int NT>
 __launch_bounds__(256)
 static __global__ void hc_up_mix1_f32(
         const float * __restrict__ lo, const char * __restrict__ w, const float * __restrict__ xn, float * __restrict__ dst,
-        const int E, const int64_t w_stride, const int64_t sx1, const int64_t sx2, const float s_lo, const float s_mix) {
-    constexpr int K = HC_MIX1_K;
-    lo  += (int64_t) blockIdx.y*NT*K;
+        const int E, const int64_t w_stride, const int64_t sx1, const int64_t sx2, const int64_t slo, const float s_lo, const float s_mix) {
+    lo  += (int64_t) blockIdx.y*NT*slo;
     xn  += (int64_t) blockIdx.y*NT*sx2;
     dst += (int64_t) blockIdx.y*NT*E;
-    __shared__ float v [NT][HC_MIX1_K];
-    __shared__ int   qs[NT][HC_MIX1_K/4];
-    __shared__ float ds[NT][HC_MIX1_K/32];
+    __shared__ float v [NT][K];
+    __shared__ int   qs[NT][K/4];
+    __shared__ float ds[NT][K/32];
     __shared__ float red[NT][4][HC_MIX1_IT][64];
     __shared__ float out[NT][4][64];
 
     const int tid = threadIdx.x;
     for (int i = tid; i < NT*K; i += 256) {
-        const float x = s_lo * lo[i];
+        const float x = s_lo * lo[(i / K)*slo + i % K];
         v[i / K][i % K] = x / (1.0f + expf(-x));
     }
     __syncthreads();
@@ -413,18 +449,18 @@ static __global__ void hc_up_mix1_f32(
     const int b    = lane % nb;
     constexpr int no = nr*HC_MIX1_IT;  // outputs per block
     const int i_lo = blockIdx.x*no;
-    hc_q8_raw raw[HC_MIX1_IT];
+    typename hc_up_traits<type>::raw raw[HC_MIX1_IT];
     // all loads first, a branch or a use in between would make them wait for each other; unused lanes load a valid block
 #pragma unroll
     for (int it = 0; it < HC_MIX1_IT; ++it) {
         const int i0 = min(i_lo + it*nr + min(r, nr - 1), E - 1);
-        raw[it] = hc_q8_load(w + ((int64_t) ih*E + i0)*w_stride, b);
+        raw[it] = hc_up_traits<type>::load(w + ((int64_t) ih*E + i0)*w_stride, b);
     }
     int   wq[HC_MIX1_IT][8];
     float wd[HC_MIX1_IT];
 #pragma unroll
     for (int it = 0; it < HC_MIX1_IT; ++it) {
-        wd[it] = hc_q8_unpack(raw[it], b, wq[it]);
+        wd[it] = hc_up_traits<type>::unpack(raw[it], b, wq[it]);
     }
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
@@ -463,24 +499,33 @@ static __global__ void hc_up_mix1_f32(
     }
 }
 
+// scale is null when the activation reads the low-rank row directly (qwen4exp with merged hc_down_inject weights, a view then)
 bool ggml_cuda_hc_up_mix1_supported(const int cc, const ggml_tensor * scale, const ggml_tensor * silu, const ggml_tensor * mm, const ggml_tensor * pre) {
-    const ggml_tensor * lo = scale->src[0];
+    const ggml_tensor * lo = scale ? scale->src[0] : silu->src[0];
     const ggml_tensor * w  = mm->src[0];
     const ggml_tensor * xn = pre->src[0];
     const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
         const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
         return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
     };
-    return GGML_CUDA_CC_IS_GCN(cc) && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == scale && mm->src[1] == silu &&
-        ggml_get_op_params_f32(scale, 1) == 0.0f && lo->type == GGML_TYPE_F32 && ggml_is_contiguous(lo) && ggml_nrows(lo) <= 8 && ggml_nrows(lo) == xn->ne[2] &&
-        lo->ne[0] == w->ne[0] && lo->ne[0] == HC_MIX1_K && w->nb[1] % 4 == 0 && ((uintptr_t) w->data) % 4 == 0 && w->type == GGML_TYPE_Q8_0 &&
+    return GGML_CUDA_CC_IS_GCN(cc) && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && (!scale || (silu->src[0] == scale && ggml_get_op_params_f32(scale, 1) == 0.0f)) && mm->src[1] == silu &&
+        lo->type == GGML_TYPE_F32 && lo->nb[0] == sizeof(float) && lo->nb[1] % sizeof(float) == 0 && ggml_is_matrix(lo) && ggml_nrows(lo) <= 8 && ggml_nrows(lo) == xn->ne[2] &&
+        lo->ne[0] == w->ne[0] && (lo->ne[0] == 256 || lo->ne[0] == 320) && w->nb[1] % 4 == 0 && ((uintptr_t) w->data) % 4 == 0 && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0) &&
         w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w) && ggml_get_op_params_i32(pre, 1) != 0 &&
         xn->type == GGML_TYPE_F32 && xn->nb[0] == sizeof(float) && xn->ne[1] == 4 && xn->ne[3] == 1 &&
         w->ne[1] == 4*xn->ne[0] && pre->type == GGML_TYPE_F32 && pre->nb[0] == sizeof(float) && pre->ne[0] == xn->ne[0] &&
         ggml_nrows(pre) == ggml_nrows(lo) && ggml_is_contiguous(pre) && !overlaps(pre, xn) && !overlaps(pre, lo);
 }
 
-void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, const ggml_tensor * mm, ggml_tensor * pre) {
+template <ggml_type type>
+static auto hc_up_mix1_kernel(const int K, const int NT) {
+    const auto k256 = NT == 1 ? hc_up_mix1_f32<type, 256, 1> : NT == 2 ? hc_up_mix1_f32<type, 256, 2> : NT == 3 ? hc_up_mix1_f32<type, 256, 3> : hc_up_mix1_f32<type, 256, 4>;
+    const auto k320 = NT == 1 ? hc_up_mix1_f32<type, 320, 1> : NT == 2 ? hc_up_mix1_f32<type, 320, 2> : NT == 3 ? hc_up_mix1_f32<type, 320, 3> : hc_up_mix1_f32<type, 320, 4>;
+    return K == 256 ? k256 : k320;
+}
+
+void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, const ggml_tensor * silu, const ggml_tensor * mm, ggml_tensor * pre) {
+    const ggml_tensor * lo = scale ? scale->src[0] : silu->src[0];
     const ggml_tensor * w  = mm->src[0];
     const ggml_tensor * xn = pre->src[0];
     const int E = (int) xn->ne[0];
@@ -488,10 +533,10 @@ void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     const int T  = (int) xn->ne[2];
     const int NT = T <= 4 ? T : 1;
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3((E + no - 1)/no, T/NT, 1), dim3(256, 1, 1), 0, ctx.stream());
-    const auto kernel = NT == 1 ? hc_up_mix1_f32<1> : NT == 2 ? hc_up_mix1_f32<2> : NT == 3 ? hc_up_mix1_f32<3> : hc_up_mix1_f32<4>;
-    ggml_cuda_kernel_launch(kernel, lp, (const float *) scale->src[0]->data, (const char *) w->data, (const float *) xn->data,
+    const auto kernel = w->type == GGML_TYPE_Q4_0 ? hc_up_mix1_kernel<GGML_TYPE_Q4_0>((int) w->ne[0], NT) : hc_up_mix1_kernel<GGML_TYPE_Q8_0>((int) w->ne[0], NT);
+    ggml_cuda_kernel_launch(kernel, lp, (const float *) lo->data, (const char *) w->data, (const float *) xn->data,
         (float *) pre->data, E, (int64_t) w->nb[1], (int64_t) (xn->nb[1]/sizeof(float)), (int64_t) (xn->nb[2]/sizeof(float)),
-        ggml_get_op_params_f32(scale, 0), ggml_get_op_params_f32(pre, 0));
+        (int64_t) (lo->nb[1]/sizeof(float)), scale ? ggml_get_op_params_f32(scale, 0) : 1.0f, ggml_get_op_params_f32(pre, 0));
 }
 
 // ---- decode: hc_down (Q8_0, many rows) and hc_inject (F32, 4 rows) on the same vector in one launch (gfx906) ----
@@ -739,19 +784,19 @@ void ggml_cuda_hc_post_entry(ggml_backend_cuda_context & ctx, const ggml_tensor 
     hc_down_inject_launch(ctx, down, inject, qs, ds);
 }
 
-// ---- prefill: gated HC_POST (identity comb) -> RMS_NORM -> MUL(gamma), one block per stream and token (gfx906) ----
+// ---- gated HC_POST (identity comb) -> RMS_NORM -> MUL(gamma), one block per stream and token (gfx906) ----
 #define HC_PN_IT 3 // float4 per thread: streams of up to 3072 values
 
 static __global__ void hc_post_norm_n(
         const float * __restrict__ x, const float * res, const float * __restrict__ post, const float * __restrict__ gamma,
-        float * dst, float * __restrict__ xn, const int E, const float g_in, const float g_out, const float eps) {
+        float * dst, float * __restrict__ xn, const int E, const int64_t spost, const float g_in, const float g_out, const float eps) {
     __shared__ float red[4];
     const int tid  = threadIdx.x;
     const int wave = tid / 64;
     const int ih   = blockIdx.x;
     const int64_t t    = blockIdx.y;
     const int64_t base = t*4*E + ih*E;
-    const float p = g_out * (1.0f / (1.0f + expf(-(g_in * post[t*4 + ih]))));
+    const float p = g_out * (1.0f / (1.0f + expf(-(g_in * post[t*spost + ih]))));
     const float4 * x4 = (const float4 *) (x + t*E);
     const float4 * r4 = (const float4 *) (res + base);
     float4 v[HC_PN_IT], r[HC_PN_IT], m[HC_PN_IT];
@@ -799,26 +844,29 @@ bool ggml_cuda_hc_post_norm_supported(const int cc, const ggml_tensor * post_w, 
         return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
     };
     const int64_t E = post->ne[0], T = post->ne[2];
-    if (!GGML_CUDA_CC_IS_GCN(cc) || T < 2 || T > 65535) {
+    if (!GGML_CUDA_CC_IS_GCN(cc) || T < 1 || T > 65535) {
         return false;
     }
     for (const ggml_tensor * t : { x, res, gamma, post_w, post, (const ggml_tensor *) mul }) {
-        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || (t != post_w && ((uintptr_t) t->data) % 16 != 0)) {
+        if (t->type != GGML_TYPE_F32 || (t != post_w && (!ggml_is_contiguous(t) || ((uintptr_t) t->data) % 16 != 0))) {
             return false;
         }
     }
     return post->src[3] == nullptr && post->ne[1] == 4 && post->ne[3] == 1 && E % 4 == 0 && E <= 1024*HC_PN_IT &&
         x->ne[0] == E && ggml_nelements(x) == E*T && ggml_nelements(res) == 4*E*T && post_w->ne[0] == 4 && ggml_nelements(post_w) == 4*T &&
+        ggml_is_matrix(post_w) && post_w->nb[0] == sizeof(float) && post_w->nb[1] % sizeof(float) == 0 &&
         norm->src[0] == post && mul->src[0] == norm && gamma->ne[0] == E && ggml_nelements(gamma) == 4*E && ggml_nelements(mul) == 4*E*T &&
         (post->data == res->data || !overlaps(post, res)) && !overlaps(post, x) && !overlaps(post, post_w) &&
         !overlaps(mul, x) && !overlaps(mul, post_w) && !overlaps(mul, res) && !overlaps(mul, post);
 }
 
-void ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * scale_out, const ggml_tensor * post,
-        const ggml_tensor * norm, const ggml_tensor * mul) {
+// scale_in is null when the sigmoid reads post_w directly
+void ggml_cuda_hc_post_norm(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_in, const ggml_tensor * post_w, const ggml_tensor * scale_out,
+        const ggml_tensor * post, const ggml_tensor * norm, const ggml_tensor * mul) {
     const int E = (int) post->ne[0];
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3(4, (unsigned) post->ne[2], 1), dim3(256, 1, 1), 0, ctx.stream());
-    ggml_cuda_kernel_launch(hc_post_norm_n, lp, (const float *) post->src[0]->data, (const float *) post->src[1]->data, (const float *) scale_in->src[0]->data,
-        (const float *) mul->src[1]->data, (float *) post->data, (float *) mul->data, E, ggml_get_op_params_f32(scale_in, 0),
+    ggml_cuda_kernel_launch(hc_post_norm_n, lp, (const float *) post->src[0]->data, (const float *) post->src[1]->data, (const float *) post_w->data,
+        (const float *) mul->src[1]->data, (float *) post->data, (float *) mul->data, E, (int64_t) (post_w->nb[1]/sizeof(float)),
+        scale_in ? ggml_get_op_params_f32(scale_in, 0) : 1.0f,
         ggml_get_op_params_f32(scale_out, 0), ggml_get_op_params_f32(norm, 0));
 }

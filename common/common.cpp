@@ -434,6 +434,20 @@ static void common_apply_env_preset() {
         { "GGML_CUDA_FA_SEL",         "1"    },
         { "GGML_CUDA_TOP_K_ONE",      "1"    },
     };
+    // Qwen4 35B A3B, two GCN cards: -sm tensor -fa on -b 2048 -ub 2048
+    static const env_list qwen4_tp2 = {
+        { "LLAMA_TP_QWEN4_SHEXP",     "1"    },
+        { "LLAMA_TP_EXPS_GRAN",       "64"   },
+        { "LLAMA_TP_HC_TSPLIT",       "2"    },
+        { "GGML_QSA_IDX_FLOOR",       "2052" },
+        { "GGML_META_FUSION_DEPS",    "1"    },
+        { "GGML_CUDA_MM_TILE_F",      "1"    },
+        { "GGML_CUDA_HC_FUSE",        "1"    },
+        { "GGML_CUDA_SHE_FUSE_KS",    "2"    },
+        { "GGML_CUDA_GDN_CONV_DEC",   "1"    },
+        { "GGML_CUDA_FA_SEL",         "1"    },
+        { "GGML_CUDA_TOP_K_ONE",      "1"    },
+    };
     // and q8_0 transfers between the cards at prefill: faster, less exact
     static const env_list q8_wire = {
         { "GGML_TP_AR_QWIRE",  "1"    },
@@ -441,8 +455,8 @@ static void common_apply_env_preset() {
         { "GGML_TP_TS_WIRE",   "q8_0" },
     };
     const std::string preset = name;
-    if (preset != "flash-next-tp4" && preset != "flash-next-tp4-q8wire") {
-        fprintf(stderr, "error: unknown MX_PRESET '%s' (flash-next-tp4, flash-next-tp4-q8wire)\n", name);
+    if (preset != "flash-next-tp4" && preset != "flash-next-tp4-q8wire" && preset != "qwen4-tp2") {
+        fprintf(stderr, "error: unknown MX_PRESET '%s' (flash-next-tp4, flash-next-tp4-q8wire, qwen4-tp2)\n", name);
         exit(1);
     }
     const auto apply = [](const env_list & list) {
@@ -450,7 +464,7 @@ static void common_apply_env_preset() {
             setenv(kv.first, kv.second, 0);
         }
     };
-    apply(flash_next_tp4);
+    apply(preset == "qwen4-tp2" ? qwen4_tp2 : flash_next_tp4);
     if (preset == "flash-next-tp4-q8wire") {
         apply(q8_wire);
     }

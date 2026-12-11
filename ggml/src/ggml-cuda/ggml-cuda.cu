@@ -6849,7 +6849,28 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         if (ggml_can_fuse_subgraph(cgraph, i, 5, hc1_ops, hc1_outs, 1) && cgraph->nodes[i + 3]->src[0] == cgraph->nodes[i + 2] &&
                 cgraph->nodes[i + 4]->src[1] == cgraph->nodes[i + 3] && !ggml_cuda_repack_mul_mat_should_fire(cgraph->nodes[i + 2]->src[0]) &&
                 ggml_cuda_hc_up_mix1_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4])) {
-            ggml_cuda_hc_up_mix1(*cuda_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
+            ggml_cuda_hc_up_mix1(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
+            return 4;
+        }
+    }
+    if (hc_fuse && node->op == GGML_OP_UNARY && i + 4 < cgraph->n_nodes) {
+        // the same with merged hc_down_inject weights, the scale is further up: SILU -> MUL_MAT(hc_up) -> RESHAPE -> HC_PRE
+        static const enum ggml_op hcm_ops[4] = { GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+        ggml_tensor ** n = cgraph->nodes + i;
+        const int hcm_outs[1] = { i + 3 };
+        if (n[3]->op == GGML_OP_DSV4_HC_PRE && ggml_can_fuse_subgraph(cgraph, i, 4, hcm_ops, hcm_outs, 1) && n[2]->src[0] == n[1] &&
+                n[3]->src[1] == n[2] && !ggml_cuda_repack_mul_mat_should_fire(n[1]->src[0]) &&
+                ggml_cuda_hc_up_mix1_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, nullptr, n[0], n[1], n[3])) {
+            ggml_cuda_hc_up_mix1(*cuda_ctx, nullptr, n[0], n[1], n[3]);
+            return 3;
+        }
+        // and the exit: SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL
+        static const enum ggml_op hcs_ops[5] = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int hcs_outs[2] = { i + 2, i + 4 };
+        if (n[2]->op == GGML_OP_DSV4_HC_POST && ggml_can_fuse_subgraph(cgraph, i, 5, hcs_ops, hcs_outs, 2) && n[1]->src[0] == n[0] &&
+                n[2]->src[2] == n[1] && ggml_get_unary_op(n[0]) == GGML_UNARY_OP_SIGMOID && ggml_get_op_params_f32(n[1], 1) == 0.0f &&
+                ggml_cuda_hc_post_norm_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, n[0]->src[0], n[2], n[3], n[4])) {
+            ggml_cuda_hc_post_norm(*cuda_ctx, nullptr, n[0]->src[0], n[1], n[2], n[3], n[4]);
             return 4;
         }
     }
@@ -6891,15 +6912,15 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         if (ggml_can_fuse_subgraph(cgraph, i, 6, hce_ops, hcp_outs, 2) && n[1]->src[0] == n[0] && n[2]->src[0] == n[1] && n[3]->src[2] == n[2] &&
                 ggml_get_unary_op(n[1]) == GGML_UNARY_OP_SIGMOID && ggml_get_op_params_f32(n[0], 1) == 0.0f && ggml_get_op_params_f32(n[2], 1) == 0.0f &&
                 ggml_cuda_hc_post_norm_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, n[0]->src[0], n[3], n[4], n[5])) {
-            ggml_cuda_hc_post_norm(*cuda_ctx, n[0], n[2], n[3], n[4], n[5]);
+            ggml_cuda_hc_post_norm(*cuda_ctx, n[0], n[0]->src[0], n[2], n[3], n[4], n[5]);
             return 5;
         }
     }
     if (hc_fuse && node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_PRE) {
-        // prefill: MUL_MAT(hc_up) -> RESHAPE -> HC_PRE
+        // prefill: MUL_MAT(hc_up) -> RESHAPE -> HC_PRE. Slower than the separate nodes with 256 low-rank values.
         static const enum ggml_op hcn_ops[3] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
         const int hcn_outs[1] = { i + 2 };
-        if (ggml_can_fuse_subgraph(cgraph, i, 3, hcn_ops, hcn_outs, 1) && cgraph->nodes[i + 1]->src[0] == node &&
+        if (node->src[0]->ne[0] >= 320 && ggml_can_fuse_subgraph(cgraph, i, 3, hcn_ops, hcn_outs, 1) && cgraph->nodes[i + 1]->src[0] == node &&
                 cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i + 1] && !ggml_cuda_repack_mul_mat_should_fire(node->src[0]) &&
                 ggml_cuda_gcn_hc_up_mix_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, node, cgraph->nodes[i + 2])) {
             ggml_cuda_gcn_hc_up_mix(*cuda_ctx, node, cgraph->nodes[i + 2]);
@@ -8506,6 +8527,14 @@ static void ggml_backend_cuda_fusion_alloc_deps(ggml_cgraph * cgraph, ggml_backe
                 params->add_alloc_dep(params->user_data, n[3]->src[0], n[8]);
                 params->add_alloc_dep(params->user_data, n[3]->src[1], n[8]);
             }
+            // merged hc_down_inject weights: the exit alone, its gates are a view
+            if (n[0]->op == GGML_OP_UNARY && n[1]->op == GGML_OP_SCALE && n[2]->op == GGML_OP_DSV4_HC_POST && n[3]->op == GGML_OP_RMS_NORM &&
+                    n[4]->op == GGML_OP_MUL) {
+                ggml_tensor * w = n[0]->src[0];
+                params->add_alloc_dep(params->user_data, w->view_src ? w->view_src : w, n[4]);
+                params->add_alloc_dep(params->user_data, n[2]->src[0], n[4]);
+                params->add_alloc_dep(params->user_data, n[2]->src[1], n[4]);
+            }
         }
         // the fused hyper-connection entry reads the low-rank row and the streams while it writes the mixed stream
         for (int i = 0; i < cgraph->n_nodes; ++i) {
@@ -8522,6 +8551,9 @@ static void ggml_backend_cuda_fusion_alloc_deps(ggml_cgraph * cgraph, ggml_backe
                 params->add_alloc_dep(params->user_data, t, pre);
                 if (t->op == GGML_OP_MUL_MAT) {
                     break;
+                }
+                if (t->src[0]->op == GGML_OP_VIEW && t->src[0]->view_src) {
+                    params->add_alloc_dep(params->user_data, t->src[0]->view_src, pre);
                 }
             }
         }
