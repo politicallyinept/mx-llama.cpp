@@ -759,7 +759,7 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
 
 // ---- flash attention of one query over the few KV rows its mask selects (gfx906 decode of sparse attention models) ----
 // D = 256, F16 KV, R query heads per KV head. A wave holds 4 values per lane: it scans every NW-th chunk of FA_SEL_C mask entries and reads only the
-// selected rows, 4 at a time. The waves of a block merge in shared memory, fa_sel_merge joins the blocks.
+// selected rows, up to 64 at a time. The waves of a block merge in shared memory, fa_sel_merge joins the blocks.
 struct __align__(8) fa_half4 {
     half x, y, z, w;
 };
@@ -769,7 +769,7 @@ static __device__ __forceinline__ float4 fa_sel_f4(const fa_half4 v) {
 }
 
 #define FA_SEL_G 32 // blocks per KV head
-#define FA_SEL_W 8  // waves per block
+#define FA_SEL_W 4  // waves per block
 #define FA_SEL_C 16 // mask entries per chunk
 
 template <int R>
@@ -777,6 +777,9 @@ __launch_bounds__(64*FA_SEL_W)
 static __global__ void fa_sel_part(const char * __restrict__ q, const char * __restrict__ k, const char * __restrict__ v, const half * __restrict__ mask,
         float * __restrict__ acc_out, float2 * __restrict__ ds_out, const int n_kv, const float scale, const int64_t qs2,
         const int64_t ks1, const int64_t ks2, const int64_t vs1, const int64_t vs2) {
+    __shared__ float4 lq[R][64];
+    __shared__ int    lrow[FA_SEL_W][64];
+    __shared__ float  lwt[FA_SEL_W][R][64];
     __shared__ float4 lacc[FA_SEL_W][R][64];
     __shared__ float2 lds[FA_SEL_W][R];
     const int lane = threadIdx.x % 64;
@@ -785,65 +788,112 @@ static __global__ void fa_sel_part(const char * __restrict__ q, const char * __r
     const int NW   = FA_SEL_G*FA_SEL_W;
     k += hk*ks2;
     v += hk*vs2;
-    float4 qv[R], acc[R];
+    float4 acc[R];
     float  mx[R], sum[R];
 #pragma unroll
     for (int r = 0; r < R; ++r) {
-        qv[r]  = ((const float4 *) (q + (hk*R + r)*qs2))[lane];
-        qv[r].x *= scale; qv[r].y *= scale; qv[r].z *= scale; qv[r].w *= scale;
+        if (wave == r % FA_SEL_W) {
+            const float4 t = ((const float4 *) (q + (hk*R + r)*qs2))[lane];
+            lq[r][lane] = make_float4(t.x*scale, t.y*scale, t.z*scale, t.w*scale);
+        }
         acc[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         mx[r]  = -INFINITY;
         sum[r] = 0.0f;
     }
-    for (int b = blockIdx.x*FA_SEL_W + wave; b*FA_SEL_C < n_kv; b += NW) {
-        const int  ir = b*FA_SEL_C + lane;
-        const bool on = lane < FA_SEL_C && ir < n_kv && __half2float(mask[min(ir, n_kv - 1)]) > -65504.0f;
-        unsigned bits = (unsigned) __ballot(on);
-        while (bits) {
-            int    row[4];
-            fa_half4 kh[4], vh[4];
-            int n = 0;
+    __syncthreads();
+
+    // the n rows in lrow[wave]: one lane per row scores it, then 4 values per lane are summed over the rows
+    auto flush = [&](const int n) {
+        asm volatile("s_waitcnt 0" ::: "memory"); // the list was written by the other lanes of this wave
+        const int row = lrow[wave][lane < n ? lane : 0];
+        const fa_half4 * kr = (const fa_half4 *) (k + row*ks1);
+        float sc[R];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                row[i] = b*FA_SEL_C + (bits ? __ffs(bits) - 1 : 0);
-                if (bits) {
-                    n++;
-                    bits &= bits - 1;
-                }
+        for (int r = 0; r < R; ++r) {
+            sc[r] = 0.0f;
+        }
+#pragma unroll 1
+        for (int d = 0; d < 64; d += 8) {
+            fa_half4 kh[8];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                kh[e] = kr[d + e];
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                kh[i] = ((const fa_half4 *) (k + row[i]*ks1))[lane];
-                vh[i] = ((const fa_half4 *) (v + row[i]*vs1))[lane];
-            }
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                if (i >= n) {
-                    break;
-                }
-                const float4 kf = fa_sel_f4(kh[i]);
-                const float4 vf = fa_sel_f4(vh[i]);
+            for (int e = 0; e < 8; ++e) {
+                const float4 kf = fa_sel_f4(kh[e]);
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
-                    float sc = qv[r].x*kf.x + qv[r].y*kf.y + qv[r].z*kf.z + qv[r].w*kf.w;
-#pragma unroll
-                    for (int off = 32; off > 0; off >>= 1) {
-                        sc += __shfl_xor(sc, off, 64);
-                    }
-                    float wt = 1.0f;
-                    if (sc > mx[r]) {
-                        const float dn = expf(mx[r] - sc);
-                        acc[r].x *= dn; acc[r].y *= dn; acc[r].z *= dn; acc[r].w *= dn;
-                        sum[r]   *= dn;
-                        mx[r]     = sc;
-                    } else {
-                        wt = expf(sc - mx[r]);
-                    }
-                    acc[r].x += wt*vf.x; acc[r].y += wt*vf.y; acc[r].z += wt*vf.z; acc[r].w += wt*vf.w;
-                    sum[r]   += wt;
+                    const float4 qf = lq[r][d + e];
+                    sc[r] = fmaf(qf.x, kf.x, sc[r]);
+                    sc[r] = fmaf(qf.y, kf.y, sc[r]);
+                    sc[r] = fmaf(qf.z, kf.z, sc[r]);
+                    sc[r] = fmaf(qf.w, kf.w, sc[r]);
                 }
             }
         }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float m = lane < n ? sc[r] : -INFINITY;
+#pragma unroll
+            for (int off = 32; off > 0; off >>= 1) {
+                m = fmaxf(m, __shfl_xor(m, off, 64));
+            }
+            const float M  = fmaxf(m, mx[r]);
+            const float dn = sum[r] > 0.0f ? expf(mx[r] - M) : 0.0f;
+            acc[r].x *= dn; acc[r].y *= dn; acc[r].z *= dn; acc[r].w *= dn;
+            mx[r] = M;
+            float wt = lane < n ? expf(sc[r] - M) : 0.0f;
+            lwt[wave][r][lane] = wt;
+#pragma unroll
+            for (int off = 32; off > 0; off >>= 1) {
+                wt += __shfl_xor(wt, off, 64);
+            }
+            sum[r] = sum[r]*dn + wt;
+        }
+        asm volatile("s_waitcnt 0" ::: "memory");
+        for (int i = 0; i < n; i += 4) {
+            fa_half4 vh[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                vh[e] = ((const fa_half4 *) (v + lrow[wave][min(i + e, n - 1)]*vs1))[lane];
+            }
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float4 vf = fa_sel_f4(vh[e]);
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const float wt = i + e < n ? lwt[wave][r][(i + e) & 63] : 0.0f;
+                    acc[r].x = fmaf(wt, vf.x, acc[r].x);
+                    acc[r].y = fmaf(wt, vf.y, acc[r].y);
+                    acc[r].z = fmaf(wt, vf.z, acc[r].z);
+                    acc[r].w = fmaf(wt, vf.w, acc[r].w);
+                }
+            }
+        }
+    };
+
+    // the wave's chunks, 4 at a time
+    int n = 0;
+    for (int b = blockIdx.x*FA_SEL_W + wave; b*FA_SEL_C < n_kv; b += 4*NW) {
+        const int  ir = (b + (lane / FA_SEL_C)*NW)*FA_SEL_C + lane % FA_SEL_C;
+        const bool on = ir < n_kv && __half2float(mask[min(ir, n_kv - 1)]) > -65504.0f;
+        const unsigned long long bits = __ballot(on);
+        const int cnt = __popcll(bits);
+        if (cnt == 0) {
+            continue;
+        }
+        if (n + cnt > 64) {
+            flush(n);
+            n = 0;
+        }
+        if (on) {
+            lrow[wave][(n + __popcll(bits & ((1ull << lane) - 1))) & 63] = ir;
+        }
+        n += cnt;
+    }
+    if (n > 0) {
+        flush(n);
     }
 #pragma unroll
     for (int r = 0; r < R; ++r) {

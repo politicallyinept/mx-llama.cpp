@@ -1926,6 +1926,12 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         for (int r = 0; r < 4*GQ_KB; ++r) {
             const int kb = r / 4, q = r % 4;
             const int buf = G4_PIPE ? r % 2 : 0;
+            if constexpr (T == GGML_TYPE_Q5_1) {
+                // the rest of the last step is padding
+                if (q == 0 && (4*step + kb)*32 >= k_valid) {
+                    break;
+                }
+            }
             if (G4_PIPE) {
                 if (r + 1 < 4*GQ_KB) {
                     lds_load(r + 1, (r + 1) % 2);
