@@ -254,6 +254,7 @@ struct CustomARPlan {
     // Chunked peer-write path for LARGE tensors (GGML_TP_AR_CHUNKED): the
     // broadcast kernel looped over fixed PIECE-sized chunks with fixed staging.
     bool              chunked    = false;
+    bool              ll         = false; // GGML_TP_AR_LL: flag-in-data exchange, see k_ll_reduce
     int64_t           piece_elems = 0;
     // Capture-safe AR (GGML_TP_AR_CSAR=1): the per-width pool serving this call
     // (null = the legacy single-staging context state).

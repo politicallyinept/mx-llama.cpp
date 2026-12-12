@@ -1071,8 +1071,8 @@ void tp_custom_ar_init(CustomARContext * ctx, int nranks, const int * dev_ids) {
     GGML_LOG_INFO("TP custom AllReduce: initialized for %d GPUs, path = %s\n", nranks, path);
 }
 
-void tp_custom_ar_destroy(CustomARContext * ctx) {
-    if (getenv("GGML_TP_AR_KTIMING") != nullptr && ctx->initialized) {
+static void tp_custom_ar_ktime_dump(CustomARContext * ctx) {
+    {
         for (int r = 0; r < ctx->nranks; r++) {
             unsigned long long h[5] = {0, 0, 0, 0, 0};
             ggml_cuda_set_device(ctx->dev_ids[r]);
@@ -1090,6 +1090,20 @@ void tp_custom_ar_destroy(CustomARContext * ctx) {
         }
     }
 
+}
+static void tp_custom_ar_ktime_dump(CustomARContext * ctx);
+static CustomARContext * g_ar_ktime_ctx = nullptr;
+static void tp_custom_ar_ktime_atexit() {
+    if (g_ar_ktime_ctx != nullptr) {
+        tp_custom_ar_ktime_dump(g_ar_ktime_ctx);
+    }
+}
+
+void tp_custom_ar_destroy(CustomARContext * ctx) {
+    if (getenv("GGML_TP_AR_KTIMING") != nullptr && ctx->initialized) {
+        tp_custom_ar_ktime_dump(ctx);
+        g_ar_ktime_ctx = nullptr;
+    }
     if (!ctx->initialized) return;
 
     // free the capture-safe AR pools (after this point no graph can outlive us)
@@ -1147,6 +1161,74 @@ void tp_custom_ar_destroy(CustomARContext * ctx) {
 // first sight of a width (always during eager warmup, never inside a stream
 // capture — refused there) and never freed until the context is destroyed, so
 // pointers baked into captured graphs stay valid across replays of any width.
+
+// ----------------------------------------------------------------------------
+// LL (flag-in-data) AllReduce for two ranks and small widths (GGML_TP_AR_LL=1).
+// Each value travels as one 8-byte peer store, (sequence << 32) | float bits, into the
+// peer's inbox, so the receiver polls the data itself: no system fence, no separate
+// flag and no barrier. Two inboxes alternate by the parity of the sequence: a rank can
+// only write call N+1 after it received the peer's call N, which the peer sent after
+// finishing call N-1, so the inbox it writes (N+1)%2 is no longer read. The sequence
+// is a per-block counter in the rank's own signal block, advanced at the end of each
+// call, so graph replays run without host state; both ranks advance it in step.
+// The sum is taken in rank order on both ranks: bit-identical lanes.
+// A poll that never sees its value (a lost peer) traps after a few seconds instead
+// of hanging the device.
+// ----------------------------------------------------------------------------
+static constexpr int64_t kLLMaxElements = 65536;
+
+__global__ void __launch_bounds__(kThreads, 1)
+k_ll_reduce2(
+        RankData * __restrict__ _dp,
+        Signal *   __restrict__ self_sg,
+        const float * __restrict__ input,
+        float *    __restrict__ result,
+        int                     rank,
+        int64_t                 n_elements) {
+    const RankData dp = *_dp;
+    const uint32_t seq = (uint32_t) self_sg->_flag[blockIdx.x] + 1u;
+    const int64_t  par = (int64_t) (seq & 1u) * n_elements;
+    uint64_t * peer_inbox = ((uint64_t *)(uintptr_t) dp.ptrs[rank ^ 1]) + par;
+    uint64_t * self_inbox = ((uint64_t *)(uintptr_t) dp.ptrs[rank])     + par;
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    const int64_t i0     = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (int64_t i = i0; i < n_elements; i += stride) {
+        const uint64_t w = ((uint64_t) seq << 32) | (uint64_t) __float_as_uint(input[i]);
+        __hip_atomic_store(peer_inbox + i, w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+    for (int64_t i = i0; i < n_elements; i += stride) {
+        uint64_t w;
+        uint32_t spins = 0;
+        while (true) {
+            w = __hip_atomic_load(self_inbox + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((uint32_t) (w >> 32) == seq) {
+                break;
+            }
+            if (++spins > (1u << 22)) {
+                __builtin_trap();
+            }
+        }
+        const float own  = input[i];
+        const float peer = __uint_as_float((uint32_t) w);
+        float sum = 0.0f;
+        sum += rank == 0 ? own  : peer;
+        sum += rank == 0 ? peer : own;
+        result[i] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        self_sg->_flag[blockIdx.x] = seq;
+    }
+}
+
+static bool tp_ar_ll_on(int nranks, int64_t n_elements, bool bf16) {
+    static const bool env = []{
+        const char * e = getenv("GGML_TP_AR_LL");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return env && nranks == 2 && !bf16 && n_elements <= kLLMaxElements;
+}
+
 static bool csar_enabled() {
     static const bool en = []{
         const char * e = getenv("GGML_TP_AR_CSAR");
@@ -1210,7 +1292,9 @@ static bool csar_prepare_pool(CustomARContext * ctx,
         }
         const size_t per_slot = bf16 ? (size_t) n_elements * sizeof(uint16_t)
                                      : (size_t) n_elements * sizeof(float);
-        const size_t bytes    = per_slot * (size_t) nranks * (s_xbar ? 2 : 1);
+        const bool   ll       = tp_ar_ll_on(nranks, n_elements, bf16);
+        // LL: two inboxes of 8-byte words for the one peer
+        const size_t bytes    = std::max(per_slot * (size_t) nranks * (s_xbar ? 2 : 1), ll ? (size_t) n_elements * 16 : (size_t) 0);
         pool = new ARWidthPool();
         pool->n_elements = n_elements;
         pool->bf16 = bf16;
@@ -1233,6 +1317,7 @@ static bool csar_prepare_pool(CustomARContext * ctx,
             if (cudaMalloc((void **) &pool->d_signals[rank], sizeof(Signal)) != cudaSuccess) { ok = false; break; }
 #endif
             pool->staging[rank] = (float *) ptr;
+            CUDA_CHECK(cudaMemset(ptr, 0, bytes)); // LL: no stale word may carry a future sequence
             CUDA_CHECK(cudaMemset(pool->d_signals[rank], 0, sizeof(Signal)));
             CUDA_CHECK(cudaMalloc((void **) &pool->d_rank_data[rank], sizeof(RankData)));
             pool->rank_signals.signals[rank] = pool->d_signals[rank];
@@ -1297,6 +1382,7 @@ static bool csar_prepare_pool(CustomARContext * ctx,
     plan->broadcast  = true;
     plan->bf16       = bf16;
     plan->chunked    = false;
+    plan->ll         = tp_ar_ll_on(nranks, n_elements, bf16);
     plan->piece_elems = 0;
     plan->ag_offset  = 0;
     for (int rank = 0; rank < nranks; rank++) {
@@ -1628,6 +1714,10 @@ bool tp_custom_ar_prepare(CustomARContext * ctx,
                 if (s_ktiming) {
                     CUDA_CHECK(AR_MEMCPY_TO_SYMBOL(g_ar_ktime_on, &s_ktiming, sizeof(int)));
                 }
+                if (s_ktiming && r == 0) {
+                    g_ar_ktime_ctx = ctx;
+                    std::atexit(tp_custom_ar_ktime_atexit);
+                }
                 if (s_xbar) {
                     CUDA_CHECK(AR_MEMCPY_TO_SYMBOL(g_ar_xbar_on, &s_xbar, sizeof(int)));
                 }
@@ -1691,6 +1781,14 @@ void tp_custom_ar_launch_rank(const CustomARPlan * plan, int rank) {
         if constexpr (N < 2) {
             GGML_ABORT("TP custom AR: unsupported nranks=%d (must be 2..%d)\n", nranks, kMaxRanks);
         } else        if (nranks == N) {
+            if constexpr (N == 2) {
+                if (plan->ll && plan->pool) {
+                    k_ll_reduce2<<<blocks, kThreads, 0, plan->streams[rank]>>>(
+                        rank_data, self_signals, plan->inputs[rank], plan->outputs[rank], rank, n_elements);
+                    CUDA_CHECK(cudaGetLastError());
+                    return;
+                }
+            }
             if (!plan->broadcast) {
                 k_cross_device_reduce_1stage<N><<<blocks, kThreads, 0, plan->streams[rank]>>>(
                     rank_data, rank_signals, self_signals,
