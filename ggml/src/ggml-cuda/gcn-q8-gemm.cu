@@ -2442,8 +2442,11 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
     static const int env_q3k = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q3K"); return e ? atoi(e) : 1; }();
     // q4_0 experts (Flash-Next bartowski Q4_0), as int8 tiles: GGML_CUDA_GCN_KQ_MOE_Q40=0 keeps them on MMQ
     static const int env_q40 = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q40"); return e ? atoi(e) : 1; }();
+    // q8_0 experts (Qwen4-35B-A3B Q8_0; the dense path's int8 tiles): GGML_CUDA_GCN_KQ_MOE_Q80=0 keeps them on MMQ
+    static const int env_q80 = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q80"); return e ? atoi(e) : 1; }();
     const bool type_ok = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
                          (env_q40 && src0->type == GGML_TYPE_Q4_0) ||
+                         (env_q80 && src0->type == GGML_TYPE_Q8_0) ||
                          (env_q3k && src0->type == GGML_TYPE_Q3_K) ||
                          (env_q2k && src0->type == GGML_TYPE_Q2_K) || (env_iq && iq);
     // q5_1 (Flash-Next UD-Q4_K_XL expert down, K 128 or 192 per lane under -sm tensor): GGML_CUDA_GCN_KQ_MOE_Q51=1, default off
@@ -2552,6 +2555,7 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             case GGML_TYPE_Q5_1:    GKQ4M_BN(GGML_TYPE_Q5_1);    break;
             case GGML_TYPE_Q4_0:    GKQ4M_BN(GGML_TYPE_Q4_0);    break;
             case GGML_TYPE_Q4_1:    GKQ4M_BN(GGML_TYPE_Q4_1);    break;
+            case GGML_TYPE_Q8_0:    GKQ4M_BN(GGML_TYPE_Q8_0);    break;
             default:                GKQ4M_BN(GGML_TYPE_Q6_K);    break;
         }
 #undef GKQ4M_BN

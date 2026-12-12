@@ -14126,6 +14126,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 10, false, 2560, 128, 160));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_1, GGML_TYPE_F32, 32, 10, false, 2560, 128, 160));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_1, GGML_TYPE_F32, 16, 4, false, 256, 96, 512));
+    // q8_0 experts on the tile GEMM: Qwen4-35B-A3B's per-lane gate/up (K 2048) and down (K 256) under TP2
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 8, false, 512, 128, 2048));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 8, false, 2048, 128, 256));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
     // repeated expert ids within a row

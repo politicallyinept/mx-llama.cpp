@@ -116,3 +116,9 @@ Result (Q4_0, 4x MI50): pp2048 2076 -> 2120, tg 84.5 -> 84.2, chat 92.5 -> 92.5,
 Load needs the table in host RAM once (direct IO staging): lowest free RAM during load 11 GB on this 40 GB host, so the
 batch RAM guard (12 GB) needs CC_RAM_GUARD_GB=4 for these loads; the launcher's own 5 GB floor stays. Afterwards the
 table no longer sits in page cache.
+
+## Qwen4-35B-A3B Q8_0: Q8_0 experts on the tile GEMM (prefill)
+The Q8_0 experts prefilled on stock MMQ: gcn_kq_moe admitted no Q8_0, though gcn_kq4_gemm decodes Q8_0 for the dense
+path. Admitted now (GGML_CUDA_GCN_KQ_MOE_Q80, default 1). TP2 (2x MI50), qwen4-tp2 preset, f16 KV, two lane pairs with
+the A/B swapped: pp2048 2187 -> 2347 and 2170 -> 2351 t/s (+8%); decode unchanged (tg at 2K 98-99, chat 105-108, the
+spread is the card pair). PPL 12 x 2048: 3.9092 vs 3.9068 on MMQ (+-0.082).
