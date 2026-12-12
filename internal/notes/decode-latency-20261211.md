@@ -31,3 +31,17 @@ no gain (chat 106.2 against 107.6 t/s). The serial branch is already fully overl
 costs what it saves.
 Side finding: GGML_CUDA_MOE_DEC8 fell back in 11 of 40 layers, where the allocator put its output on its inputs; it now
 adds its own allocation deps and runs in all 40.
+
+## Flash-Next: repacked routed experts inside MOE_SHE (GGML_CUDA_MOE_CANONICAL=0 GGML_CUDA_REPACK_KQUANT=1)
+Before: with the routed experts in the repack buffer the MOE_SHE fusion refused the layer, so the shared expert ran
+unfused (about 210 more kernels per token): 80.3 chat against 85.5 canonical. Now MOE_SHE reads the routed gate/up
+(Q4_K/Q5_K) and down (Q5_1) through rp_traits (moe_she_up_rp / moe_she_down_rp), shared expert unchanged.
+4x MI50, -sm tensor, flash-next-tp4-q8wire:
+- chat 85.2-85.5 (canonical 85.5), tg at 2K 78.5 (canonical 78.3): decode parity, not a gain.
+- per kernel: down 13.1 -> 10.1 us (repacked Q5_1 wins), gate/up 15.2 -> 16.0 us (repacked K-quant loses a little).
+  Lanes per row for gate/up (GGML_CUDA_MOE_SHE_RP_L): 16 17.1, 32 16.0 (default), 64 19.8 us. Four consecutive
+  sub-blocks per lane (one scale load per 64 B) was slower, 19.0 us: one load instruction then spans 1 KB per row
+  instead of 256 contiguous bytes; the kernel moves about 150 GB/s, so it is latency-bound, not byte-bound.
+- accuracy, teacher-forced decode KL against canonical: mean 0.019, against the unfused repacked path 0.018. Noise
+  floor for comparison: canonical MOE_SHE=1 against MOE_SHE=0 gives mean 0.015, max 0.58.
+- prefill with the repacked experts is still 1334 against 2055 t/s at 2K, so the repacked config stays off.

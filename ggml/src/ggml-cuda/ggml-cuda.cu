@@ -6814,7 +6814,14 @@ static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
     a.gate_exps = gate->src[0]; a.up_exps = up->src[0]; a.down_exps = down->src[0];
     a.gate_sh = sg->src[0]->src[0]; a.up_sh = sg->src[1]->src[0]; a.down_sh = sd->src[0]; a.gate_inp = gm->src[0];
     a.glu = glu; a.down = down; a.dst = add;
-    for (const ggml_tensor * w : { a.gate_exps, a.up_exps, a.down_exps, a.gate_sh, a.up_sh, a.down_sh }) {
+    // routed experts either all canonical or all repacked (MOE_CANONICAL=0 + REPACK_KQUANT=1); the shared expert canonical
+    const bool rg = ggml_cuda_repack_mul_mat_should_fire(a.gate_exps), ru = ggml_cuda_repack_mul_mat_should_fire(a.up_exps),
+               rd = ggml_cuda_repack_mul_mat_should_fire(a.down_exps);
+    if (rg != ru || rg != rd) {
+        return 0;
+    }
+    a.routed_rp = rg;
+    for (const ggml_tensor * w : { a.gate_sh, a.up_sh, a.down_sh }) {
         if (ggml_cuda_repack_mul_mat_should_fire(w)) {
             return 0;
         }
