@@ -427,6 +427,26 @@ static __device__ __forceinline__ void dequantize_iq4_nl_n(const void * vx, cons
     }
 }
 
+// the same for q4_0 (x = d*(q - 8)): the sharded / 160-wide PLE gather table of the bartowski Flash-Next Q4_0 file
+template<typename dst_t>
+static __device__ __forceinline__ void dequantize_q4_0_n(const void * vx, const int64_t ibs, dst_t * yy, const int tid, const int n_sub) {
+
+    const block_q4_0 * x = (const block_q4_0 *) vx + ibs*(QK_K/QK4_0);
+
+    const int64_t il = tid/8; // 0...3
+    const int64_t ib = tid%8; // 0...7
+    if (ib >= n_sub) {
+        return;
+    }
+    dst_t * y = yy + 32*ib + 4*il;
+    const uint8_t  * q4 = x[ib].qs + 4*il;
+    const float d = (float)x[ib].d;
+    for (int j = 0; j < 4; ++j) {
+        y[j+ 0] = ggml_cuda_cast<dst_t>(d * (float) ((q4[j] & 0xf) - 8));
+        y[j+16] = ggml_cuda_cast<dst_t>(d * (float) ((q4[j] >>  4) - 8));
+    }
+}
+
 template<typename dst_t>
 static __device__ __forceinline__ void dequantize_iq4_nl(const void * vx, const int64_t ibs, dst_t * yy, const int tid) {
     dequantize_iq4_nl_n<dst_t>(vx, ibs, yy, tid, QK_K/QK4_NL);

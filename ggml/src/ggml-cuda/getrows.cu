@@ -408,8 +408,15 @@ static void ggml_cuda_get_rows_switch_src0_type(
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q4_0:
-            get_rows_cuda_q<QK4_0, QR4_0, dequantize_q4_0>(src0_d, src1_d, dst_d,
-                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            // a sharded table (n_rows > 0: global indices, this device's row range) takes the masked path, as iq4_nl does
+            if (n_rows > 0) {
+                get_rows_cuda_kq_n<32, dst_t, dequantize_q4_0_n<dst_t>, QK_K/QK4_0>(src0_d, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream,
+                    row_lo, n_rows);
+            } else {
+                get_rows_cuda_q<QK4_0, QR4_0, dequantize_q4_0>(src0_d, src1_d, dst_d,
+                    ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            }
             break;
         case GGML_TYPE_Q4_1:
             get_rows_cuda_q<QK4_1, QR4_1, dequantize_q4_1>(src0_d, src1_d, dst_d,
@@ -583,6 +590,9 @@ void ggml_cuda_op_get_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // n_rows == 0 disables the mask, which is every unsharded gather.
     const int64_t shard_row_lo = dst->op_params[0];
     const int64_t shard_n_rows = dst->op_params[1] ? src0->ne[1] : 0;
+    // only these gathers apply the mask; any other type would read global indices from this device's slice (it hung)
+    GGML_ASSERT(shard_n_rows == 0 || src0->type == GGML_TYPE_Q4_0 ||
+            ((src0->type == GGML_TYPE_IQ4_NL || src0->type == GGML_TYPE_MXFP4) && ne00 % QK_K != 0));
 
     get_rows_cuda(src0->data, src0->type, (const int32_t *) src1->data, dst->data, dst->type,
         ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream,

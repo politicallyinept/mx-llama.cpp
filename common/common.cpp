@@ -421,6 +421,8 @@ static void common_apply_env_preset() {
         { "LLAMA_TP_HC_TSPLIT",       "4"    },
         { "LLAMA_QWEN4_HC_EARLY",     "1"    },
         { "LLAMA_PLE_READ_AHEAD",     "1"    },
+        // the 27 GB PLE table in VRAM, split by heads (6.9 GB per card on 4); the load stages the whole table in host RAM
+        { "LLAMA_PLE_SHARD",          "1"    },
         { "GGML_QSA_IDX_FLOOR",       "2052" },
         { "GGML_META_FUSION_DEPS",    "1"    },
         { "GGML_CUDA_MM_TILE_F",      "1"    },

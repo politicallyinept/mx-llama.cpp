@@ -1704,6 +1704,10 @@ static bool ggml_backend_cuda_comm_allreduce_custom_prepare(
     }
 
     if (tensors[0]->type != GGML_TYPE_F32) {
+        if (getenv("GGML_TP_AR_DEBUG") != nullptr) {
+            fprintf(stderr, "[ar-debug] refused: '%s' type %s ne=%lld (custom AR is F32 only)\n", tensors[0]->name,
+                    ggml_type_name(tensors[0]->type), (long long) ne);
+        }
         return false;
     }
 
@@ -1845,6 +1849,10 @@ static int ggml_backend_cuda_comm_allreduce_prepare(void * comm_ctx_v, struct gg
     // would then read data the subgraph has not written yet. Only the
     // peer-write kernels (broadcast/twoshot) stage inside the kernel itself.
     if (comm_ctx->ar_plan.nranks > 0 && !comm_ctx->ar_plan.broadcast) {
+        if (getenv("GGML_TP_AR_DEBUG") != nullptr) {
+            fprintf(stderr, "[ar-debug] refused for capture: '%s' ne=%lld planned one-shot, not broadcast\n", tensors[0]->name,
+                    (long long) ggml_nelements(tensors[0]));
+        }
         return -1;
     }
     return comm_ctx->ar_plan.nranks;

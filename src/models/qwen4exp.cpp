@@ -519,16 +519,26 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 "the indexer cache must track the attention cache cell for cell");
     }
 
+    // the PLE gather goes next to the split that holds its table: before the (host) token embedding when the table is in
+    // host memory, so both gathers share the CPU split; after it when LLAMA_PLE_SHARD put the table on the devices, so
+    // the gather joins the first device split. Built first there, it made a device split of its own ahead of the CPU
+    // one: two multi-device submissions per token (Flash-Next Q4_0 decode 84 -> 50 t/s).
     ggml_tensor * ple_emb = nullptr;
-    if (hparams.ple_n_heads > 0) {
+    const bool ple_host = hparams.ple_n_heads > 0 && (model.per_layer_tok_embd->buffer == nullptr ||
+            ggml_backend_buffer_is_host(model.per_layer_tok_embd->buffer));
+    if (ple_host) {
         ple_emb = build_inp_ple(mctx_hyb);
-        // make sure ple_emb and build_inp_embd are in the same graph split
         ggml_build_forward_expand(gf, ple_emb);
     }
 
     ggml_tensor * inpL = build_inp_embd(model.tok_embd);
     cb(inpL, "model.input_embed", -1);
     ggml_build_forward_expand(gf, inpL);
+
+    if (hparams.ple_n_heads > 0 && !ple_host) {
+        ple_emb = build_inp_ple(mctx_hyb);
+        ggml_build_forward_expand(gf, ple_emb);
+    }
 
     // the QSA layers share one set of k-pool inputs
     // the CUDA lightning indexer takes 32 or 64 heads, QSA has a few, so it scores with plain ops

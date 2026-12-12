@@ -100,3 +100,19 @@ GGML_CUDA_GCN_KQ_Q40, GGML_CUDA_GCN_KQ_MOE_Q4PAD (all default 1).
 - LLAMA_PLE_SHARD=1 mirrored the 27 GB PLE table on every device under "replicate attention" (2 KV heads on 4 lanes):
   fixed in llama-model.cpp, but the direct-IO loader stages the whole table in host RAM (27 GB), which this 40 GB host
   does not have to spare. Not needed: the table stays in page cache (36 GB cached) and the gather is not the bottleneck.
+
+## Flash-Next PLE table in VRAM (LLAMA_PLE_SHARD=1, now in the flash-next presets)
+Three fixes made it work on the Q4_0 file (it was only ever run with the UD file's IQ4_NL table):
+- llama-model.cpp: "replicate attention" (2 KV heads on 4 lanes) mirrored the table on every card (OOM); it keeps its
+  row split now.
+- getrows.cu: the masked gather (global row ids, each card keeps its own rows, zeros the rest) existed only for IQ4_NL
+  and MXFP4; a Q4_0 table took the plain gather with global ids against the local slice and read far out of bounds,
+  which hung warmup and wedged a card (host restart). dequantize_q4_0_n + the masked path for Q4_0, and an assert that
+  stops any other sharded type instead of hanging.
+- qwen4exp.cpp: the gather was built before the host token embedding, so on the devices it formed its own split ahead
+  of the CPU one: two multi-device submissions per token (decode 84 -> 50 t/s, the late card's peers waiting in the
+  allreduce). It is built after the token embedding when the table is on the devices.
+Result (Q4_0, 4x MI50): pp2048 2076 -> 2120, tg 84.5 -> 84.2, chat 92.5 -> 92.5, KL vs the host table mean 0.0025.
+Load needs the table in host RAM once (direct IO staging): lowest free RAM during load 11 GB on this 40 GB host, so the
+batch RAM guard (12 GB) needs CC_RAM_GUARD_GB=4 for these loads; the launcher's own 5 GB floor stays. Afterwards the
+table no longer sits in page cache.
