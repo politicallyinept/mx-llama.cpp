@@ -989,10 +989,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                 std::regex_match(tensor_name, pattern_ffn_down_exps_bias);
             const bool is_output = tied_output ||
                 std::regex_match(tensor_name, pattern_output_weight) || std::regex_match(tensor_name, pattern_output_bias);
-            if (!is_ffn && !is_output) {
+            // the PLE gather table is not attention: under LLAMA_PLE_SHARD it keeps its own row split below. Mirrored
+            // here it put the whole 27 GB table on every device (Flash-Next: 2 KV heads replicate attention on 4 lanes)
+            const bool is_ple = llama_ple_shard_enabled() && tensor_name == "per_layer_token_embd.weight";
+            if (!is_ffn && !is_output && !is_ple) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
-            // else fall through to the FFN / output patterns below
+            // else fall through to the FFN / output / PLE patterns below
         }
 
         // the qsa indexer has one key head and its projections are mirrored, so its cache cannot be split

@@ -13653,6 +13653,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+    // q4_0 on the gfx906 dense tile GEMM (K % 256 == 0, N >= 32, M >= 128): Flash-Next per-lane shapes, and a ragged M / N
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2560, 512, 2560, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 320, 256, 10240, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 1000, 77, 6144, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
 
 
@@ -14114,6 +14118,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // multiple blocks per row: exercises the block-stride loop and the
     // per-expert base offset, which k == 256 alone leaves untested
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 28, 10, false, 1024, 1, 4096));
+    // q4_0 experts on the gfx906 MoE tile GEMM (>= 12 tokens per expert; the last is Flash-Next's per-lane gate/up)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 16, 4, false, 256, 96, 512));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 64, 8, false, 640, 256, 2560));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 10, false, 160, 128, 2560));
+    // and the per-lane expert downs, K 160 (not a multiple of 256): padded K
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0, GGML_TYPE_F32, 32, 10, false, 2560, 128, 160));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_1, GGML_TYPE_F32, 32, 10, false, 2560, 128, 160));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_1, GGML_TYPE_F32, 16, 4, false, 256, 96, 512));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_TQ1_0, GGML_TYPE_F32, 128, 8, false, 1024, 1, 2048));
 
     // repeated expert ids within a row

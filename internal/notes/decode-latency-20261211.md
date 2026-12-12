@@ -80,3 +80,23 @@ Run-to-run spread is about +-1 t/s. KL against the unfused path: mean 0.016-0.02
   shapes (GGML_CUDA_MOE_SHE_G_UP 0-3 all within noise), and the router with an f16 weight copy
   (GGML_CUDA_ROUTER_F16=1, opt-in) went 901 -> 805 us for half the bytes, no end-to-end change. These kernels run
   5-20 us each at 150-380 GB/s; fixed per-launch latency, not bandwidth, is what is left.
+
+## Flash-Next Q4_0 prefill (pp2048, 4x MI50, GGML_CUDA_REPACK_Q4_0=0)
+Prefill is GPU-bound on every card (the per-card kernel time covers the whole request). UD-Q4_K_XL ran its experts on
+the gfx906 tile GEMM (gcn_kq4_gemm) and its dense Q8_0 on gcn_q8_gemm; Q4_0 fell back to stock MMQ for both.
+| step | pp2048 t/s |
+|---|---|
+| UD-Q4_K_XL reference | 2055 |
+| Q4_0, stock MMQ | 1862 |
+| Q4_0 experts (gate/up) on gcn_kq4_gemm, nibbles expanded to int8 at the fetch | 1974 |
+| + dense Q4_0 on the same kernel (K % 256 == 0) | 2023 |
+| + the K-160 per-lane downs (Q4_0 and the 6 Q4_1 layers) with padded K | 2076 |
+Perplexity, 12 x 2048 tokens: 3.5615 against 3.5564 on MMQ (+-0.074). Switches: GGML_CUDA_GCN_KQ_MOE_Q40,
+GGML_CUDA_GCN_KQ_Q40, GGML_CUDA_GCN_KQ_MOE_Q4PAD (all default 1).
+- A `break` in the GEMM's unrolled r loop (padding early exit, kept for Q5_1 only) halved the unpadded Q4_0 GEMM's
+  speed (pp 2021 -> 1320): q4_0 / q4_1 fetch zero blocks with zero scales past k_valid instead.
+- test-backend-ops: the dup=1 MUL_MAT_ID cases (repeated expert ids) fail for q4_0 and q8_0 and can fault the device,
+  with or without these paths (stock MMQ); run the q4 sets with -p "type_a=q4_0,(?!.*dup=1)".
+- LLAMA_PLE_SHARD=1 mirrored the 27 GB PLE table on every device under "replicate attention" (2 KV heads on 4 lanes):
+  fixed in llama-model.cpp, but the direct-IO loader stages the whole table in host RAM (27 GB), which this 40 GB host
+  does not have to spare. Not needed: the table stays in page cache (36 GB cached) and the gather is not the bottleneck.

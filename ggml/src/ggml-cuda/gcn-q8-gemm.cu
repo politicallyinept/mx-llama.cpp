@@ -412,6 +412,11 @@ template <> struct gkq<GGML_TYPE_IQ4_NL> { static constexpr int bytes = 8*sizeof
 // q5_1 (v4 MoE only): 8 blocks of 32 (24 bytes each: d, m, 32 high bits, 32 nibbles) per 256 values, K may end inside a step
 template <> struct gkq<GGML_TYPE_Q5_1>   { static constexpr int bytes = 8*sizeof(block_q5_1);   static constexpr int nfetch = 10; };
 template <> struct gkq<GGML_TYPE_Q8_0>   { static constexpr int bytes = 8*sizeof(block_q8_0);   static constexpr int nfetch = 10; };
+// q4_0 (v4 MoE only): 8 blocks of 32 (18 bytes each: f16 scale, 16 nibble bytes) per 256 values; the fetch expands the
+// nibbles to (q - 8) as int8, so the tile is a q8_0 tile from there on (Flash-Next bartowski Q4_0 experts)
+template <> struct gkq<GGML_TYPE_Q4_0>   { static constexpr int bytes = 8*sizeof(block_q4_0);   static constexpr int nfetch = 6; };
+// q4_1 (v4 MoE only): 8 blocks of 32 (20 bytes each: d, m, 16 nibble bytes) per 256 values, the 6 Q4_1 expert downs
+template <> struct gkq<GGML_TYPE_Q4_1>   { static constexpr int bytes = 8*sizeof(block_q4_1);   static constexpr int nfetch = 5; };
 
 // 4-byte load at a 2-byte aligned address (q6_K super-blocks are 210 bytes; the alignment is uniform per super-block)
 static __device__ __forceinline__ int gkq_ld(const char * p) {
@@ -901,6 +906,28 @@ static __device__ __forceinline__ void gkq_ld_q8_0(const char * blk, int * q, un
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         q[i] = (int) __builtin_amdgcn_alignbyte(x[i + 1], x[i], sh);
+    }
+    const int dw = p[sh ? 0 : -1];
+    d = sh ? ((unsigned) dw & 0xFFFFu) : ((unsigned) dw >> 16);
+}
+
+// a q4_0 block (18 bytes at a 2-byte aligned address): values 0..15 (low nibbles) and 16..31 (high nibbles) as 8 dwords
+// of int8 (q - 8) in value order, and its f16 scale bits, from 6 aligned dword loads
+static __device__ __forceinline__ void gkq_ld_q4_0(const char * blk, int * q, unsigned & d) {
+    const uintptr_t a  = (uintptr_t) (blk + 2);
+    const int *     p  = (const int *) (a & ~(uintptr_t) 3);
+    const unsigned  sh = (unsigned) (a & 3);
+    int x[5];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[i] = p[i];
+    }
+    x[4] = p[sh ? 4 : 3];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned v = __builtin_amdgcn_alignbyte(x[i + 1], x[i], sh);
+        q[i]     = (int) (((( v       & 0x0F0F0F0Fu) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
+        q[4 + i] = (int) ((((((v >> 4) & 0x0F0F0F0Fu)) | 0x80808080u) - 0x08080808u) ^ 0x80808080u);
     }
     const int dw = p[sh ? 0 : -1];
     d = sh ? ((unsigned) dw & 0xFFFFu) : ((unsigned) dw >> 16);
@@ -1396,7 +1423,10 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         moe_ncols = min(BN, moe_bounds[te.x + 1] - moe_p0);
         w += te.x*sw_expert;
     }
-    constexpr bool HAS_MIN = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q5_1;
+    constexpr bool HAS_MIN = T == GGML_TYPE_Q4_K || T == GGML_TYPE_Q5_K || T == GGML_TYPE_Q5_1 || T == GGML_TYPE_Q4_1;
+    // 32-value block types whose K may end inside a 128-value step (MoE downs of ne0 % 256 != 0): k_valid columns are real
+    constexpr bool PADK    = T == GGML_TYPE_Q5_1 || T == GGML_TYPE_Q4_0 || T == GGML_TYPE_Q4_1;
+    const int      kvalid  = k_valid > 0 ? k_valid : K;
     // iq2_xs / iq3_xxs (GLM-5.3-Flash UD-Q2_K_XL experts): a sub-block's values are grid rows (8 / 4 magnitudes per
     // index) with 8-bit sign sets, decoded through LDS tables into the same int8 layout; iq2_xs has a scale per 16 values
     constexpr bool IS_IQ2XS  = T == GGML_TYPE_IQ2_XS;
@@ -1484,7 +1514,8 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
     const int nsb_all = K / QK_K;
     const int sb_beg  = zs*sb_per_split;
     const int nsb     = min(sb_per_split, nsb_all - sb_beg);
-    const int nstep   = T == GGML_TYPE_Q5_1 ? K/128 : 2*nsb;
+    // padded K steps over the whole (padded) row: MoE only (a k_valid given, no split-K); dense q4_0 keeps its K slice
+    const int nstep   = PADK && (T == GGML_TYPE_Q5_1 || k_valid > 0) ? K/128 : 2*nsb;
     dst += zs*split_stride;
     const char   * wbase = w   + (int64_t) row0*stride_row_w + (int64_t) sb_beg*gkq<T>::bytes;
     const int8_t * ybase = yq  + (int64_t) col0*K + (int64_t) sb_beg*QK_K;
@@ -1580,13 +1611,31 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         } else if constexpr (T == GGML_TYPE_Q5_1) {
             // past the end of the row: zero values with zero factors
             const int kb = 4*step + la_u;
-            if (kb*32 < k_valid) {
+            if (kb*32 < kvalid) {
                 const int2 * q = (const int2 *) (b + sizeof(block_q5_1)*(4*hs + la_u));
                 const int2 q0 = q[0], q1 = q[1], q2 = q[2];
                 R.a0 = make_int4(q0.x, q0.y, q1.x, q1.y);
                 R.a1 = make_int4(q2.x, q2.y, 1, 0);
             }
             else {
+                R.a1 = make_int4(0, 0, 0, 0);
+            }
+        } else if constexpr (T == GGML_TYPE_Q4_0) {
+            // past k_valid: zero values with a zero scale
+            if ((4*step + la_u)*32 < kvalid) {
+                int q[8];
+                unsigned d;
+                gkq_ld_q4_0(b + sizeof(block_q4_0)*(4*hs + la_u), q, d);
+                R.a0 = make_int4(q[0], q[1], q[2], q[3]);
+                R.a1 = make_int4(q[4], q[5], q[6], q[7]);
+                R.a2 = make_int4((int) d, 0, 0, 0);
+            }
+        } else if constexpr (T == GGML_TYPE_Q4_1) {
+            if ((4*step + la_u)*32 < kvalid) {
+                const int * q = (const int *) (b + sizeof(block_q4_1)*(4*hs + la_u)); // 20-byte blocks: 4-byte aligned
+                R.a0 = make_int4(q[0], q[1], q[2], q[3]);
+                R.a1 = make_int4(q[4], 1, 0, 0);
+            } else {
                 R.a1 = make_int4(0, 0, 0, 0);
             }
         } else if constexpr (T == GGML_TYPE_Q8_0) {
@@ -1792,7 +1841,22 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
             }
             const half2 dm = *(const half2 *) &R.a0.x;
             f = R.a1.z ? make_float2(__low2float(dm), -__high2float(dm)) : make_float2(0.0f, 0.0f);
-        } else if constexpr (T == GGML_TYPE_Q8_0) {
+        } else if constexpr (T == GGML_TYPE_Q4_1) {
+            // unsigned nibbles: values 0..15 low, 16..31 high; x = d*q + m, the min against the activation sums like q5_1
+            const unsigned q[4] = {(unsigned) R.a0.y, (unsigned) R.a0.z, (unsigned) R.a0.w, (unsigned) R.a1.x};
+            unsigned v[8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                v[k]     =  q[k]       & 0x0F0F0F0Fu;
+                v[4 + k] = (q[k] >> 4) & 0x0F0F0F0Fu;
+            }
+#pragma unroll
+            for (int k = 0; k < 8; k += 2) {
+                *(int2 *) &arow[la_u][g4_swz(la_row, k)] = make_int2((int) v[k], (int) v[k + 1]);
+            }
+            const half2 dm = *(const half2 *) &R.a0.x;
+            f = R.a1.y ? make_float2(__low2float(dm), -__high2float(dm)) : make_float2(0.0f, 0.0f);
+        } else if constexpr (T == GGML_TYPE_Q8_0 || T == GGML_TYPE_Q4_0) {
             // the int8 quants as they are, in value order (dword k = values 4k .. 4k + 3)
             *(int2 *) &arow[la_u][g4_swz(la_row, 0)] = make_int2(R.a0.x, R.a0.y);
             *(int2 *) &arow[la_u][g4_swz(la_row, 2)] = make_int2(R.a0.z, R.a0.w);
@@ -1927,8 +1991,9 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
             const int kb = r / 4, q = r % 4;
             const int buf = G4_PIPE ? r % 2 : 0;
             if constexpr (T == GGML_TYPE_Q5_1) {
-                // the rest of the last step is padding
-                if (q == 0 && (4*step + kb)*32 >= k_valid) {
+                // the rest of the last step is padding (q4_0 / q4_1 fetch zero blocks with zero scales there instead: a
+                // break here keeps the r loop from unrolling, which cost the unpadded q4_0 gate/up GEMM 2x)
+                if (q == 0 && (4*step + kb)*32 >= kvalid) {
                     break;
                 }
             }
@@ -2063,9 +2128,11 @@ bool ggml_cuda_gcn_kq_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         case GGML_TYPE_IQ2_XXS: bit = 1024; break; // lane2
         case GGML_TYPE_IQ3_S:  bit = 2048; break; // lane2 step2: v4-only new decode
         case GGML_TYPE_IQ2_S:  bit = 4096; break; // lane2 step3: v4-only new decode
+        case GGML_TYPE_Q4_0:   bit = 8192; break; // v4 only, the MoE path's int8 expansion; GGML_CUDA_GCN_KQ_Q40=0 off
         default: return false;
     }
-    if (!(mask & bit)) {
+    static const int env_q40 = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_Q40"); return e ? atoi(e) : 1; }();
+    if (bit == 8192 ? !(env == 1 ? env_q40 : (env & bit)) : !(mask & bit)) {
         return false;
     }
     // A/B INSTRUMENT (gcn-repro 2026-10-24): GGML_GCN_KQ_TRACE=1 prints the
@@ -2097,8 +2164,9 @@ bool ggml_cuda_gcn_kq_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         src0->nb[1] % wal == 0 && ((uintptr_t) src0->data) % wal == 0;
     const bool v4 = v34 && kqv_env == 4 && !(src0->type == GGML_TYPE_IQ4_XS && N <= 128);
     const bool v3 = v34 && kqv_env == 3;
-    if ((src0->type == GGML_TYPE_Q2_K || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_IQ3_S || src0->type == GGML_TYPE_IQ2_S || nbatch > 1) && !v4) {
-        return false; // q2_K, q8_0 and batches: v4 only
+    if ((src0->type == GGML_TYPE_Q2_K || src0->type == GGML_TYPE_Q8_0 || src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_IQ3_S ||
+            src0->type == GGML_TYPE_IQ2_S || nbatch > 1) && !v4) {
+        return false; // q2_K, q8_0, q4_0 and batches: v4 only
     }
     const int  BM  = v3 || v4 ? G3_BM : GQ_BM;
     const int  BN  = v3 || v4 ? G3_BN : GQ_BN;
@@ -2170,6 +2238,7 @@ bool ggml_cuda_gcn_kq_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * 
             case GGML_TYPE_Q3_K:   GKQ4_LAUNCH(GGML_TYPE_Q3_K);   break;
             case GGML_TYPE_Q2_K:   GKQ4_LAUNCH(GGML_TYPE_Q2_K);   break;
             case GGML_TYPE_Q8_0:   GKQ4_LAUNCH(GGML_TYPE_Q8_0);   break;
+            case GGML_TYPE_Q4_0:   GKQ4_LAUNCH(GGML_TYPE_Q4_0);   break;
             case GGML_TYPE_IQ3_XXS: GKQ4_LAUNCH(GGML_TYPE_IQ3_XXS); break; // lane2
             case GGML_TYPE_IQ2_XS:  GKQ4_LAUNCH(GGML_TYPE_IQ2_XS);  break; // lane2
             case GGML_TYPE_IQ2_XXS: GKQ4_LAUNCH(GGML_TYPE_IQ2_XXS); break; // lane2
@@ -2371,15 +2440,28 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
     // Q3_K experts (Qwen3.5-35B-A3B UD: routed gate/up are q3_K in 39/40 blocks): the v4 template supports it
     // (the dense path admits it); GGML_CUDA_GCN_KQ_MOE_Q3K=0 keeps q3_K experts on MMQ
     static const int env_q3k = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q3K"); return e ? atoi(e) : 1; }();
+    // q4_0 experts (Flash-Next bartowski Q4_0), as int8 tiles: GGML_CUDA_GCN_KQ_MOE_Q40=0 keeps them on MMQ
+    static const int env_q40 = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q40"); return e ? atoi(e) : 1; }();
     const bool type_ok = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q6_K ||
+                         (env_q40 && src0->type == GGML_TYPE_Q4_0) ||
                          (env_q3k && src0->type == GGML_TYPE_Q3_K) ||
                          (env_q2k && src0->type == GGML_TYPE_Q2_K) || (env_iq && iq);
     // q5_1 (Flash-Next UD-Q4_K_XL expert down, K 128 or 192 per lane under -sm tensor): GGML_CUDA_GCN_KQ_MOE_Q51=1, default off
     static const int env_q51 = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q51"); return e ? atoi(e) : 0; }();
-    const bool q51 = env_q51 && src0->type == GGML_TYPE_Q5_1;
+    // q4_0 / q4_1 experts with K padded like q5_1 (Flash-Next's per-lane downs, K 160): GGML_CUDA_GCN_KQ_MOE_Q4PAD=0 keeps
+    // them on MMQ. Flash-Next Q4_0 TP4 pp2048: 2021 -> 2080 t/s
+    static const int env_q4pad = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_Q4PAD"); return e ? atoi(e) : 1; }();
+    const bool q41p = env_q4pad && src0->type == GGML_TYPE_Q4_1;
+    const bool q51 = (env_q51 && src0->type == GGML_TYPE_Q5_1) || q41p ||
+                     (env_q4pad && src0->type == GGML_TYPE_Q4_0 && src0->ne[0] % QK_K != 0);
+    if (src0->type == GGML_TYPE_Q4_1 && !q41p) {
+        return false;
+    }
     // row / expert / base alignment the tile loads need: 16-byte int4 loads (q4_K, q5_K), int2 (iq4_xs), dwords around
     // 2-byte aligned blocks (q6_K, iq2_xs, iq3_xxs)
-    const size_t wal = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ? 16 : src0->type == GGML_TYPE_IQ4_XS || q51 ? 8 : 4;
+    // q4_0: 18-byte blocks, the loader finds each block's alignment, rows need only 2 (Flash-Next per-lane down: 90-byte rows)
+    const size_t wal = src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K ? 16 : src0->type == GGML_TYPE_Q4_0 ? 2 :
+                       src0->type == GGML_TYPE_Q4_1 ? 4 : src0->type == GGML_TYPE_IQ4_XS || q51 ? 8 : 4;
     const int64_t K = src0->ne[0], n_tokens = src1->ne[2], n_used = ids->ne[0], n_exp = src0->ne[2];
     // the i-quants have no mid-size MoE path but MMQ, which the v4 tiles beat from ~1 token per expert (Q2 TP4 prefill:
     // pp128 299 -> 404, pp256 405 -> 581 t/s); the K-quants keep their threshold (GGML_CUDA_GCN_KQ_MOE_MIN_AVG_IQ)
@@ -2395,7 +2477,8 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
     // 706 t/s with the tiles here, ub 1024 796 -> 789, ub 2048 (48) 798 -> 811); GGML_CUDA_GCN_KQ_MOE_MIN_AVG_IQ2XXS
     static const int min_avg_xxs = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MOE_MIN_AVG_IQ2XXS"); return e ? atoi(e) : 32; }();
     const int64_t min_avg_t = src0->type == GGML_TYPE_IQ2_XXS ? min_avg_xxs : min_avg_iq;
-    return (type_ok || q51) && (iq ? n_tokens > dec_max && avg >= min_avg_t : avg >= min_avg) && K % (q51 ? 64 : QK_K) == 0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+    const int64_t k_gran = q51 && (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q4_1) ? 32 : q51 ? 64 : QK_K;
+    return (type_ok || q51) && (iq ? n_tokens > dec_max && avg >= min_avg_t : avg >= min_avg) && K % k_gran == 0 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
         ids->type == GGML_TYPE_I32 && ids->nb[0] == sizeof(int32_t) && ids->ne[1] == n_tokens && src0->ne[3] == 1 &&
         src1->ne[3] == 1 && ggml_is_contiguous(src0) && src0->nb[1] % wal == 0 && src0->nb[2] % wal == 0 &&
         ((uintptr_t) src0->data) % wal == 0 && src1->nb[0] == sizeof(float) && src1->nb[2] == src1->ne[1]*src1->nb[1] &&
@@ -2407,7 +2490,7 @@ bool ggml_cuda_gcn_kq_moe_supported(int cc, const ggml_tensor * src0, const ggml
 void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                           const ggml_tensor * ids, ggml_tensor * dst, const ggml_tensor * up_src0, const float glu_limit) {
     cudaStream_t stream = ctx.stream();
-    const bool    q51 = src0->type == GGML_TYPE_Q5_1;
+    const bool    q51 = src0->type == GGML_TYPE_Q5_1 || src0->type == GGML_TYPE_Q4_1 || (src0->type == GGML_TYPE_Q4_0 && src0->ne[0] % QK_K != 0);
     const int64_t Kr = src0->ne[0], M = src0->ne[1], n_exp = src0->ne[2];
     const int64_t K = q51 ? GGML_PAD(Kr, 128) : Kr;
     const int64_t ne11 = src1->ne[1], n_tokens = src1->ne[2], n_used = ids->ne[0];
@@ -2467,6 +2550,8 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
             case GGML_TYPE_IQ4_XS:  GKQ4M_BN(GGML_TYPE_IQ4_XS);  break;
             case GGML_TYPE_Q2_K:    GKQ4M_BN(GGML_TYPE_Q2_K);    break;
             case GGML_TYPE_Q5_1:    GKQ4M_BN(GGML_TYPE_Q5_1);    break;
+            case GGML_TYPE_Q4_0:    GKQ4M_BN(GGML_TYPE_Q4_0);    break;
+            case GGML_TYPE_Q4_1:    GKQ4M_BN(GGML_TYPE_Q4_1);    break;
             default:                GKQ4M_BN(GGML_TYPE_Q6_K);    break;
         }
 #undef GKQ4M_BN
