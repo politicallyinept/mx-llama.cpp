@@ -539,15 +539,26 @@ void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * s
         (int64_t) (lo->nb[1]/sizeof(float)), scale ? ggml_get_op_params_f32(scale, 0) : 1.0f, ggml_get_op_params_f32(pre, 0));
 }
 
-// ---- decode: hc_down (Q8_0, many rows) and hc_inject (F32, 4 rows) on the same vector in one launch (gfx906) ----
+// ---- decode: hc_down (Q8_0 or Q4_0, many rows) and hc_inject (F32, 4 rows) on the same vector in one launch (gfx906) ----
 // qs/ds: the vector as int8 blocks of 32 and their scales. One row per block.
 #define HC_DI_VMAX 5 // streams of 2560 values: 5 float2 per thread, 5 blocks of 64 lanes for the whole vector
 
 // R rows of hc_down per block share the reads of the vector, which cost as much as the weights
-template <int NI, int NT, int R>
+// 4 consecutive inject weights as f32: F32, or BF16 (the bf16 bits are the high half of the f32)
+template <bool WB>
+static __device__ __forceinline__ float4 hc_inject_load4(const void * __restrict__ wi, const int64_t i4) {
+    if constexpr (WB) {
+        const uint2 b = ((const uint2 *) wi)[i4];
+        return make_float4(__uint_as_float(b.x << 16), __uint_as_float(b.x & 0xFFFF0000u), __uint_as_float(b.y << 16), __uint_as_float(b.y & 0xFFFF0000u));
+    } else {
+        return ((const float4 *) wi)[i4];
+    }
+}
+
+template <ggml_type WT, bool WB, int NI, int NT, int R>
 __launch_bounds__(64*NI)
 static __global__ void hc_down_inject_f32(
-        const char * __restrict__ w, const float * __restrict__ wi, const int8_t * __restrict__ qs, const float * __restrict__ ds,
+        const char * __restrict__ w, const void * __restrict__ wi, const int8_t * __restrict__ qs, const float * __restrict__ ds,
         const float * __restrict__ x, float * __restrict__ dst, float * __restrict__ dsti,
         const int M, const int64_t w_stride, const int64_t wi_stride) {
     __shared__ float red[NT*R][NI];
@@ -566,11 +577,11 @@ static __global__ void hc_down_inject_f32(
         acc[t] = 0.0f;
     }
     if (bx >= 4) {
-        // one Q8_0 block of the row per thread
-        hc_q8_raw raw[R];
+        // one block of the row per thread
+        typename hc_up_traits<WT>::raw raw[R];
 #pragma unroll
         for (int i = 0; i < R; ++i) {
-            raw[i] = hc_q8_load(w + min((bx - 4)*R + i, M - 1)*w_stride, tid);
+            raw[i] = hc_up_traits<WT>::load(w + min((bx - 4)*R + i, M - 1)*w_stride, tid);
         }
         int4  u0[NT], u1[NT];
         float xd[NT];
@@ -583,7 +594,7 @@ static __global__ void hc_down_inject_f32(
 #pragma unroll
         for (int i = 0; i < R; ++i) {
             int q[8];
-            const float wd = hc_q8_unpack(raw[i], tid, q);
+            const float wd = hc_up_traits<WT>::unpack(raw[i], tid, q);
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 int s = 0;
@@ -603,7 +614,7 @@ static __global__ void hc_down_inject_f32(
         float4 qv[8], av[NT][8];
 #pragma unroll
         for (int n = 0; n < 8; ++n) {
-            qv[n] = ((const float4 *) (wi + bx*wi_stride))[tid + 64*NI*n];
+            qv[n] = hc_inject_load4<WB>(wi, bx*wi_stride/4 + tid + 64*NI*n);
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 av[t][n] = ((const float4 *) (x + t*K))[tid + 64*NI*n];
@@ -717,10 +728,10 @@ static __global__ void hc_quantize(const float * __restrict__ x, int8_t * __rest
 
 bool ggml_cuda_hc_down_inject_supported(const int cc, const ggml_tensor * down, const ggml_tensor * inject) {
     const ggml_tensor * w = down->src[0], * wi = inject->src[0], * x = down->src[1];
-    return GGML_CUDA_CC_IS_GCN(cc) && inject->src[1] == x && w->type == GGML_TYPE_Q8_0 && wi->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 &&
+    return GGML_CUDA_CC_IS_GCN(cc) && inject->src[1] == x && (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q4_0) && (wi->type == GGML_TYPE_F32 || wi->type == GGML_TYPE_BF16) && x->type == GGML_TYPE_F32 &&
         ggml_is_contiguous(x) && ggml_nrows(x) <= 8 && ((uintptr_t) x->data) % 16 == 0 && x->ne[0] == HC_DI_VMAX*64*32 &&
         ggml_is_matrix(w) && ggml_is_matrix(wi) && w->ne[0] == x->ne[0] && wi->ne[0] == x->ne[0] && wi->ne[1] == 4 &&
-        wi->nb[0] == sizeof(float) && wi->nb[1] % 16 == 0 && ((uintptr_t) wi->data) % 16 == 0 &&
+        wi->nb[0] == ggml_type_size(wi->type) && (wi->nb[1]/wi->nb[0]) % 4 == 0 && ((uintptr_t) wi->data) % (4*wi->nb[0]) == 0 &&
         w->nb[1] % 4 == 0 && ((uintptr_t) w->data) % 4 == 0 && down->type == GGML_TYPE_F32 && inject->type == GGML_TYPE_F32 && ggml_is_contiguous(down) && ggml_is_contiguous(inject);
 }
 
@@ -731,10 +742,14 @@ static void hc_down_inject_launch(ggml_backend_cuda_context & ctx, const ggml_te
     const int NT = T <= 4 ? T : 1;
     const int R  = NT == 1 ? 1 : 2;
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(dim3((M + R - 1)/R + 4, T/NT, 1), dim3(64*HC_DI_VMAX, 1, 1), 0, ctx.stream());
-    const auto kernel = NT == 1 ? hc_down_inject_f32<HC_DI_VMAX, 1, 1> : NT == 2 ? hc_down_inject_f32<HC_DI_VMAX, 2, 2> :
-                        NT == 3 ? hc_down_inject_f32<HC_DI_VMAX, 3, 2> : hc_down_inject_f32<HC_DI_VMAX, 4, 2>;
-    ggml_cuda_kernel_launch(kernel, lp, (const char *) w->data, (const float *) wi->data, qs, ds, (const float *) down->src[1]->data,
-        (float *) down->data, (float *) inject->data, M, (int64_t) w->nb[1], (int64_t) (wi->nb[1]/sizeof(float)));
+    const bool q4 = w->type == GGML_TYPE_Q4_0, wb = wi->type == GGML_TYPE_BF16;
+#define HC_DI_K(wt, b) (NT == 1 ? hc_down_inject_f32<wt, b, HC_DI_VMAX, 1, 1> : NT == 2 ? hc_down_inject_f32<wt, b, HC_DI_VMAX, 2, 2> : \
+                        NT == 3 ? hc_down_inject_f32<wt, b, HC_DI_VMAX, 3, 2> : hc_down_inject_f32<wt, b, HC_DI_VMAX, 4, 2>)
+    const auto kernel = q4 ? (wb ? HC_DI_K(GGML_TYPE_Q4_0, true) : HC_DI_K(GGML_TYPE_Q4_0, false))
+                           : (wb ? HC_DI_K(GGML_TYPE_Q8_0, true) : HC_DI_K(GGML_TYPE_Q8_0, false));
+#undef HC_DI_K
+    ggml_cuda_kernel_launch(kernel, lp, (const char *) w->data, (const void *) wi->data, qs, ds, (const float *) down->src[1]->data,
+        (float *) down->data, (float *) inject->data, M, (int64_t) w->nb[1], (int64_t) (wi->nb[1]/wi->nb[0]));
 }
 
 void ggml_cuda_hc_down_inject(ggml_backend_cuda_context & ctx, const ggml_tensor * down, const ggml_tensor * inject) {

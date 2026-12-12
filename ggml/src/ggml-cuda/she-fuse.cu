@@ -259,9 +259,10 @@ template <bool MAX> static __device__ __forceinline__ uint32_t rt_wred(uint32_t 
     return (uint32_t) __builtin_amdgcn_readlane((int) v, 63);
 }
 
-template <int KS, int NE>
+// H: the router weight as f16 (GGML_CUDA_ROUTER_F16, a cached copy), half the bytes of the f32 stream
+template <int KS, int NE, bool H = false>
 __launch_bounds__(256)
-static __global__ void gcn_f32_mv_topk(const float * __restrict__ W, const float * __restrict__ y, float * __restrict__ logits,
+static __global__ void gcn_f32_mv_topk(const void * __restrict__ Wv, const float * __restrict__ y, float * __restrict__ logits,
         float * __restrict__ weights, int32_t * __restrict__ ids, const int K, const int M, const int64_t w_stride,
         const int n_expert_used, const float clamp_val, const float scale_val, const bool with_norm) {
     __shared__ float red[KS > 1 ? 4 : 1];
@@ -276,7 +277,8 @@ static __global__ void gcn_f32_mv_topk(const float * __restrict__ W, const float
     const int s_lo = ks*ns/KS;
     const int sn   = (ks + 1)*ns/KS - s_lo;
     const int rot  = sn > 0 ? row % sn : 0;
-    const float4 * wr = (const float4 *) (W + (int64_t) min(row, M - 1)*w_stride);
+    const float4 * wr = (const float4 *) ((const float *) Wv + (int64_t) min(row, M - 1)*w_stride);
+    const uint2  * wh = (const uint2  *) ((const half  *) Wv + (int64_t) min(row, M - 1)*w_stride);
     float acc = 0.0f;
     if (live) {
 #pragma unroll 4
@@ -285,7 +287,14 @@ static __global__ void gcn_f32_mv_topk(const float * __restrict__ W, const float
             if (c >= nc) {
                 continue;
             }
-            const float4 q = wr[c];
+            float4 q;
+            if constexpr (H) {
+                const uint2 b = wh[c];
+                const float2 lo = __half22float2(*(const half2 *) &b.x), hi = __half22float2(*(const half2 *) &b.y);
+                q = make_float4(lo.x, lo.y, hi.x, hi.y);
+            } else {
+                q = wr[c];
+            }
             const float4 a = *(const float4 *) (y + 4*c);
             acc = fmaf(q.x, a.x, acc);
             acc = fmaf(q.y, a.y, acc);
@@ -426,6 +435,46 @@ static __global__ void gcn_f32_mv_topk(const float * __restrict__ W, const float
     }
 }
 
+static __global__ void router_f32_to_f16(const float * __restrict__ x, half * __restrict__ y, const int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x*256 + threadIdx.x;
+    if (i < n) {
+        y[i] = __float2half(x[i]);
+    }
+}
+
+// GGML_CUDA_ROUTER_F16=1: an f16 copy of each router weight, made once per device outside graph capture (until then the
+// f32 weight is read). Keyed by the weight's address and size; weights are write-once, the copies live for the process.
+static const half * router_f16_copy(const ggml_tensor * w, const int device, cudaStream_t stream) {
+    static std::mutex mtx;
+    static std::unordered_map<std::string, half *> cache;
+    const std::string key = std::to_string(device) + ":" + std::to_string((uintptr_t) w->data) + ":" + std::to_string(ggml_nelements(w));
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = cache.find(key);
+    if (it != cache.end()) {
+        return it->second;
+    }
+#if defined(GGML_USE_HIP)
+    hipStreamCaptureStatus st = hipStreamCaptureStatusNone;
+    CUDA_CHECK(hipStreamIsCapturing(stream, &st));
+    if (st != hipStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#else
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &st));
+    if (st != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+#endif
+    const int64_t n = ggml_nelements(w);
+    half * h = nullptr;
+    CUDA_CHECK(cudaMalloc((void **) &h, n*sizeof(half)));
+    router_f32_to_f16<<<(unsigned) ((n + 255)/256), 256, 0, stream>>>((const float *) w->data, h, n);
+    CUDA_CHECK(cudaGetLastError());
+    cache[key] = h;
+    return h;
+}
+
 bool ggml_cuda_gcn_f32_mv_topk(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * logits,
         ggml_tensor * weights, ggml_tensor * ids, const float clamp_val, const float scale_val, const bool with_norm) {
     static const bool env = she_fuse_env("GGML_CUDA_ROUTER_TOPK", 0) != 0;
@@ -443,7 +492,20 @@ bool ggml_cuda_gcn_f32_mv_topk(ggml_backend_cuda_context & ctx, const ggml_tenso
     const int ks = env_ks ? env_ks : 4;
     const int64_t ws = src0->nb[1] / sizeof(float);
     cudaStream_t stream = ctx.stream();
-#define RT(KS_, NE_) gcn_f32_mv_topk<KS_, NE_><<<(unsigned) ((M + 4/(KS_) - 1)/(4/(KS_))), 256, 0, stream>>>((const float *) src0->data, \
+    static const bool f16 = she_fuse_env("GGML_CUDA_ROUTER_F16", 0) != 0;
+    const half * wh = f16 && ggml_is_contiguous(src0) ? router_f16_copy(src0, ctx.device, stream) : nullptr;
+    if (wh) {
+#define RTH(KS_, NE_) gcn_f32_mv_topk<KS_, NE_, true><<<(unsigned) ((M + 4/(KS_) - 1)/(4/(KS_))), 256, 0, stream>>>((const void *) wh, \
+        (const float *) src1->data, (float *) logits->data, (float *) weights->data, (int32_t *) ids->data, (int) K, (int) M, (int64_t) K, n_used, \
+        clamp_val, scale_val, with_norm)
+#define RTH_NE(KS_) switch (M) { case 128: RTH(KS_, 128); break; case 256: RTH(KS_, 256); break; default: RTH(KS_, 512); break; }
+        switch (ks) { case 4: RTH_NE(4); break; case 2: RTH_NE(2); break; default: RTH_NE(1); break; }
+#undef RTH_NE
+#undef RTH
+        CUDA_CHECK(cudaGetLastError());
+        return true;
+    }
+#define RT(KS_, NE_) gcn_f32_mv_topk<KS_, NE_><<<(unsigned) ((M + 4/(KS_) - 1)/(4/(KS_))), 256, 0, stream>>>((const void *) src0->data, \
         (const float *) src1->data, (float *) logits->data, (float *) weights->data, (int32_t *) ids->data, (int) K, (int) M, ws, n_used, \
         clamp_val, scale_val, with_norm)
 #define RT_NE(KS_) switch (M) { case 128: RT(KS_, 128); break; case 256: RT(KS_, 256); break; default: RT(KS_, 512); break; }

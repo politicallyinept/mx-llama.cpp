@@ -61,3 +61,22 @@ teacher-forced KL vs the Q4_K_XL distributions mean 0.19, 278/2048 top-1 flips.
 Where the time goes (rocprof, us/token, Q4_K_XL -> Q4_0): dense Q4_0 matvecs 1950 -> 4120 (repacked Q4_0 rp kernel
 against Q8_0 mmvq), the Q8_0-only HC fusions do not fire (about 2650 of fused kernels become separate ops), and the
 expert kernels themselves are slower too: gate/up 658 -> 751, down 418 -> 524. Q4_0 does not help this model here.
+
+## Flash-Next Q4_0 optimization passes (4x MI50, flash-next-tp4-q8wire, chat t/s at temp 0)
+| step | chat | tg 2K | pp 2K |
+|---|---|---|---|
+| UD-Q4_K_XL reference | 85.5 | 78.3 | 2055 |
+| Q4_0 as launched (production env has GGML_CUDA_REPACK_Q4_0=1) | 71.3 | 66.9 | 1760 |
+| GGML_CUDA_REPACK_Q4_0=0 (canonical Q4_0: stock mmvq, hc_up_mix1 Q4_0 fires) | 81.5 | 73.8 | 1858 |
+| hc_down_inject for Q4_0 hc_down + BF16 hc_inject weights | 92.4 | 84.9 | 1859 |
+| direct canonical Q4_0/Q4_1/Q5_0 block dots, 4 lanes per expert-down row | 91.9-92.7 | 84.8-85.7 | 1862 |
+Run-to-run spread is about +-1 t/s. KL against the unfused path: mean 0.016-0.021 at every step (floor).
+- The Q4_0 file stores hc_*_inject as BF16 (F32 in UD-Q4_K_XL), which kept hc_down_inject from firing: the HC block
+  split into an rp/mmvq matvec, a bf16 mul_mat_vec_f (1.7 ms/token), the unquantized post norm and extra quantizes.
+  Fused, the Q4_0 hc_down_inject takes 600 us/token against 1119 for Q8_0: the one place int4 halved the time.
+- GGML_CUDA_REPACK_Q4_0 must be 0 for this model. MX_PRESET does not override a variable that is already set, and the
+  production env sets it to 1, so the launch has to pass GGML_CUDA_REPACK_Q4_0=0 explicitly.
+- Not byte-bound: the expert kernels (gate/up 675, down 430 us/token) barely moved with direct loaders or launch
+  shapes (GGML_CUDA_MOE_SHE_G_UP 0-3 all within noise), and the router with an f16 weight copy
+  (GGML_CUDA_ROUTER_F16=1, opt-in) went 901 -> 805 us for half the bytes, no end-to-end change. These kernels run
+  5-20 us each at 150-380 GB/s; fixed per-launch latency, not bandwidth, is what is left.
