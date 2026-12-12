@@ -21,8 +21,13 @@ About 1,490 kernels per token per card, 10.6 ms per token; an engine with one pe
 f16 KV instead of q4_0 (+5%), GGML_CUDA_MOE_VEC=0 (+7%), GGML_CUDA_MOE_DEC8 (+3%), GGML_TP_AR_LL (+1%):
 91 -> 107 t/s.
 
-## Open lead
-Independent branches run one after another: in each MoE layer the shared expert's chain does not depend on the
-router and routed experts until the final add. Overlapping them on a second stream inside the captured token
-graph could hide a few steps per layer. Upstream's concurrency pass (GGML_CUDA_GRAPH_OPT) only handles a fork
-named attn_norm with exactly three branches and does not run under the TP whole-token graph.
+## Shared expert on a second stream (tried, dropped)
+The shared expert's gate/up/down chain ran on a second stream from the first routed MUL_MAT_ID, joined before the node
+that reads its down projection, with allocation deps so the routed tensors (including the router's ids and weights,
+which reach them as views) are not reused for it. Under -sm tensor the deps must go through
+ggml_backend_cuda_fusion_alloc_deps: the TP layer calls only that, not the backend's graph_optimize. Without them the
+shared expert overwrote the expert ids (illegal memory access). With them: greedy answers identical to the serial path,
+no gain (chat 106.2 against 107.6 t/s). The serial branch is already fully overlapped on the GPU, or the second stream
+costs what it saves.
+Side finding: GGML_CUDA_MOE_DEC8 fell back in 11 of 40 layers, where the allocator put its output on its inputs; it now
+adds its own allocation deps and runs in all 40.

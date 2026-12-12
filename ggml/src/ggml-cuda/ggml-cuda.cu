@@ -8606,6 +8606,30 @@ static void ggml_backend_cuda_fusion_alloc_deps(ggml_cgraph * cgraph, ggml_backe
     if (ggml_cuda_fusion_disabled()) {
         return;
     }
+    // GGML_CUDA_MOE_DEC8: the weighted sum is written while the down projection's inputs are read, which the layout must
+    // allow (it falls back to the stock kernels where the output overlaps them: 11 of 40 Qwen4 layers without these deps)
+    static const bool moe_dec8 = ggml_cuda_env_flag("GGML_CUDA_MOE_DEC8");
+    for (int i = 0; moe_dec8 && i < cgraph->n_nodes; ++i) {
+        ggml_tensor * down = cgraph->nodes[i];
+        if (down->op != GGML_OP_MUL_MAT_ID || down->src[1]->ne[2] != 1) {
+            continue;
+        }
+        int j = i + 1;
+        while (j < cgraph->n_nodes && (cgraph->nodes[j]->op == GGML_OP_RESHAPE || cgraph->nodes[j]->op == GGML_OP_VIEW ||
+                cgraph->nodes[j]->op == GGML_OP_PERMUTE || cgraph->nodes[j]->op == GGML_OP_TRANSPOSE || cgraph->nodes[j]->op == GGML_OP_NONE)) {
+            ++j;
+        }
+        ggml_cuda_moe_weighted_reduction_match wr;
+        if (j >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, j, wr, /* for_alloc_deps = */ true) || wr.experts != down) {
+            continue;
+        }
+        for (ggml_tensor * t : { down->src[1], down->src[2], const_cast<ggml_tensor *>(wr.weights) }) {
+            for (; t != nullptr; t = t->view_src) {
+                params->add_alloc_dep(params->user_data, t, wr.dst);
+            }
+        }
+        i = j + wr.node_count - 1;
+    }
     // the fused GDN convolution reads the new column while it writes the normalized q and k
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gdn_conv_dec_match m;
