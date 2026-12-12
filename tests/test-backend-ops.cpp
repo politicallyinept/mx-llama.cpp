@@ -15571,6 +15571,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // one-token Q8_0 / Q4_0 matvecs of a Qwen4 decode layer on one of two cards (m rows, k columns)
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (auto mk : std::vector<std::array<int64_t, 2>>{{260, 8192}, {2048, 2048}, {6144, 2048}, {2048, 4096}, {8192, 256}, {512, 2048}, {2048, 512}}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk[0], 1, mk[1], {1, 1}, {1, 1}));
+        }
+    }
     // one-token attention of a sparse-attention decode layer split over two cards: head size 256, 8 query heads on 1 KV head
     for (int64_t kv : {256, 2048, 8192}) {
         for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
