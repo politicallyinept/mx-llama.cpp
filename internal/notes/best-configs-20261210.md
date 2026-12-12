@@ -24,6 +24,11 @@ Serving decisions are not made here.
 | Q8_0 | 91.6 / 82.0 | 77.5 / 79.2 -> 90.9 / 91.8 |
 | Q4_0 | 93.3 / 82.4 | 87.5 / 86.7 -> 94.5 / 93.6 |
 
+- Decode work on 2026-12-11 (Q8_0, two cards, f16 KV, chat median at temp 0, screening): preset 96.3; `GGML_CUDA_MOE_VEC=0`
+  (the stock fused gate/up matvec instead of the row-per-lane expert kernels, which are slower at this size) 102.8;
+  plus `GGML_CUDA_MOE_DEC8=1` (now in the preset: the down projection of all 8 experts weighted and summed in one launch) 106.3.
+  Set `GGML_CUDA_MOE_VEC=0` yourself: the production environment sets 1, and a preset never overrides a variable that is set.
+  Decode gate mean .0274 against .0270 for the preset. DEC8 needs Q8_0 down experts and one token (not MTP rounds).
 - Prefer Q8_0. The Q4_0 file scores a perplexity of 4.46 against 3.34 on the same text, and 4.45 with this fork's kernels off.
 - MTP n-max 2 on top of the preset: -5 to +1.5 t/s at the median. Leave it off.
 - Accuracy against a layer split: Q8_0 mean KL .0222 (no preset .0213), Q4_0 .1184 (.1166). Q4_0 is over the .05 rule with and without

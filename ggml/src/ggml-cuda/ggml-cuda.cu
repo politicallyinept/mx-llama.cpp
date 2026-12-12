@@ -37,6 +37,7 @@
 #include "ggml-cuda/mm-tile-f.cuh"
 #include "ggml-cuda/gdn-fuse.cuh"
 #include "ggml-cuda/she-fuse.cuh"
+#include "ggml-cuda/moe-dec8.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/mmf.cuh"
@@ -6862,6 +6863,46 @@ static void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml
     return nullptr;
 }
 
+
+// one-token MoE down projection: MUL_MAT_ID(down) and the weighted reduction in one launch, see moe-dec8.cu
+// (GGML_CUDA_MOE_DEC8=1). Returns the nodes to skip.
+static int ggml_cuda_try_moe_dec8(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * down = cgraph->nodes[i];
+    if (down->src[1]->ne[2] != 1 || (down->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_get_src_scale(down, 0) ||
+            ggml_cuda_repack_mul_mat_should_fire(down->src[0])) {
+        return 0;
+    }
+    int j = i + 1;
+    while (j < cgraph->n_nodes && (cgraph->nodes[j]->op == GGML_OP_RESHAPE || cgraph->nodes[j]->op == GGML_OP_VIEW ||
+            cgraph->nodes[j]->op == GGML_OP_PERMUTE || cgraph->nodes[j]->op == GGML_OP_TRANSPOSE || cgraph->nodes[j]->op == GGML_OP_NONE)) {
+        ++j;
+    }
+    ggml_cuda_moe_weighted_reduction_match wr;
+    if (j >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, j, wr) || wr.experts != down || wr.expert_scale != nullptr) {
+        return 0;
+    }
+    const int last = j + wr.node_count - 1;
+    // the down projection is never written: it must have no reader outside of the fused nodes
+    for (int k = last + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (n->view_src == down) {
+            return 0;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (n->src[s] == down) {
+                return 0;
+            }
+        }
+    }
+    ggml_cuda_moe_dec8_args a;
+    a.glu = down->src[1]; a.ids = down->src[2]; a.weights = wr.weights; a.down_exps = down->src[0]; a.dst = const_cast<ggml_tensor *>(wr.dst);
+    if (!ggml_cuda_moe_dec8_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, a)) {
+        return 0;
+    }
+    ggml_cuda_moe_dec8(*cuda_ctx, a);
+    return last - i;
+}
+
 static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -6925,6 +6966,13 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
                 ggml_cuda_hc_post_norm_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, n[0]->src[0], n[2], n[3], n[4])) {
             ggml_cuda_hc_post_norm(*cuda_ctx, nullptr, n[0]->src[0], n[1], n[2], n[3], n[4], ggml_cuda_q8_1_produce(*cuda_ctx, cgraph, i + 4, n[4]));
             return 4;
+        }
+    }
+    static const bool moe_dec8 = ggml_cuda_env_flag("GGML_CUDA_MOE_DEC8");
+    if (moe_dec8 && node->op == GGML_OP_MUL_MAT_ID) {
+        const int skip = ggml_cuda_try_moe_dec8(cuda_ctx, cgraph, i);
+        if (skip > 0) {
+            return skip;
         }
     }
     static const bool moe_she = ggml_cuda_env_flag("GGML_CUDA_MOE_SHE");
