@@ -15571,6 +15571,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // one-token expert selection of a Flash-Next decode layer: 512 experts, top 10, softmax, renormalized
+    for (bool with_norm : {false, true}) {
+        test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, with_norm, false, GATING_FUNC_SOFTMAX, 0.0f));
+    }
+    // one-token expert matvecs of a Flash-Next decode layer on one of four cards: 10 of 512 experts,
+    // gate/up 160 x 2560 (q4_K / q5_K), down 2560 x 160 (q5_1 / q8_0)
+    for (ggml_type t : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 512, 10, true, 160, 1, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 512, 10, false, 2560, 1, 160));
+        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2560, 1, 2560, {1, 1}, {1, 1}));
+    }
     // one-token Q8_0 / Q4_0 matvecs of a Qwen4 decode layer on one of two cards (m rows, k columns)
     for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (auto mk : std::vector<std::array<int64_t, 2>>{{260, 8192}, {2048, 2048}, {6144, 2048}, {2048, 4096}, {8192, 256}, {512, 2048}, {2048, 512}}) {

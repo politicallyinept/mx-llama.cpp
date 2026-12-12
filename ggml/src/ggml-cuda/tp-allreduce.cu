@@ -1163,7 +1163,7 @@ void tp_custom_ar_destroy(CustomARContext * ctx) {
 // pointers baked into captured graphs stay valid across replays of any width.
 
 // ----------------------------------------------------------------------------
-// LL (flag-in-data) AllReduce for two ranks and small widths (GGML_TP_AR_LL=1).
+// LL (flag-in-data) AllReduce for small widths (GGML_TP_AR_LL=1).
 // Each value travels as one 8-byte peer store, (sequence << 32) | float bits, into the
 // peer's inbox, so the receiver polls the data itself: no system fence, no separate
 // flag and no barrier. Two inboxes alternate by the parity of the sequence: a rank can
@@ -1177,8 +1177,11 @@ void tp_custom_ar_destroy(CustomARContext * ctx) {
 // ----------------------------------------------------------------------------
 static constexpr int64_t kLLMaxElements = 65536;
 
+// N ranks: the inbox of a rank holds, per parity, one slot of n words per sender; a rank writes its value into its slot in
+// every peer's inbox and sums the N values in rank order (rank 0 first), the order of k_broadcast_reduce.
+template <int NRANKS>
 __global__ void __launch_bounds__(kThreads, 1)
-k_ll_reduce2(
+k_ll_reduce(
         RankData * __restrict__ _dp,
         Signal *   __restrict__ self_sg,
         const float * __restrict__ input,
@@ -1187,32 +1190,47 @@ k_ll_reduce2(
         int64_t                 n_elements) {
     const RankData dp = *_dp;
     const uint32_t seq = (uint32_t) self_sg->_flag[blockIdx.x] + 1u;
-    const int64_t  par = (int64_t) (seq & 1u) * n_elements;
-    uint64_t * peer_inbox = ((uint64_t *)(uintptr_t) dp.ptrs[rank ^ 1]) + par;
-    uint64_t * self_inbox = ((uint64_t *)(uintptr_t) dp.ptrs[rank])     + par;
+    const int64_t  set = (int64_t) (seq & 1u) * NRANKS * n_elements;  // this call's inbox set
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
     const int64_t i0     = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     for (int64_t i = i0; i < n_elements; i += stride) {
         const uint64_t w = ((uint64_t) seq << 32) | (uint64_t) __float_as_uint(input[i]);
-        __hip_atomic_store(peer_inbox + i, w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-    }
-    for (int64_t i = i0; i < n_elements; i += stride) {
-        uint64_t w;
-        uint32_t spins = 0;
-        while (true) {
-            w = __hip_atomic_load(self_inbox + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
-            if ((uint32_t) (w >> 32) == seq) {
-                break;
+#pragma unroll
+        for (int r = 0; r < NRANKS; ++r) {
+            if (r == rank) {
+                continue;
             }
-            if (++spins > (1u << 22)) {
-                __builtin_trap();
-            }
+            uint64_t * inbox = ((uint64_t *)(uintptr_t) dp.ptrs[r]) + set + (int64_t) rank*n_elements;
+            __hip_atomic_store(inbox + i, w, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         }
-        const float own  = input[i];
-        const float peer = __uint_as_float((uint32_t) w);
+    }
+    const uint64_t * self_inbox = ((const uint64_t *)(uintptr_t) dp.ptrs[rank]) + set;
+    for (int64_t i = i0; i < n_elements; i += stride) {
+        float v[NRANKS];
+#pragma unroll
+        for (int r = 0; r < NRANKS; ++r) {
+            if (r == rank) {
+                v[r] = input[i];
+                continue;
+            }
+            uint64_t w;
+            uint32_t spins = 0;
+            while (true) {
+                w = __hip_atomic_load(self_inbox + (int64_t) r*n_elements + i, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                if ((uint32_t) (w >> 32) == seq) {
+                    break;
+                }
+                if (++spins > (1u << 22)) {
+                    __builtin_trap();
+                }
+            }
+            v[r] = __uint_as_float((uint32_t) w);
+        }
         float sum = 0.0f;
-        sum += rank == 0 ? own  : peer;
-        sum += rank == 0 ? peer : own;
+#pragma unroll
+        for (int r = 0; r < NRANKS; ++r) {
+            sum += v[r];
+        }
         result[i] = sum;
     }
     __syncthreads();
@@ -1222,11 +1240,13 @@ k_ll_reduce2(
 }
 
 static bool tp_ar_ll_on(int nranks, int64_t n_elements, bool bf16) {
-    static const bool env = []{
+    // =1: two ranks only. =2: any rank count; slower at four ranks on gfx906 (Flash-Next chat 81.0 against 84.3 t/s):
+    // every rank writes twice the bytes to three peers
+    static const int env = []{
         const char * e = getenv("GGML_TP_AR_LL");
-        return e && e[0] != '\0' && e[0] != '0';
+        return e ? atoi(e) : 0;
     }();
-    return env && nranks == 2 && !bf16 && n_elements <= kLLMaxElements;
+    return (env == 1 ? nranks == 2 : env == 2 && nranks >= 2 && nranks <= kMaxRanks) && !bf16 && n_elements <= kLLMaxElements;
 }
 
 static bool csar_enabled() {
@@ -1293,8 +1313,8 @@ static bool csar_prepare_pool(CustomARContext * ctx,
         const size_t per_slot = bf16 ? (size_t) n_elements * sizeof(uint16_t)
                                      : (size_t) n_elements * sizeof(float);
         const bool   ll       = tp_ar_ll_on(nranks, n_elements, bf16);
-        // LL: two inboxes of 8-byte words for the one peer
-        const size_t bytes    = std::max(per_slot * (size_t) nranks * (s_xbar ? 2 : 1), ll ? (size_t) n_elements * 16 : (size_t) 0);
+        // LL: two sets of one 8-byte-word slot per rank
+        const size_t bytes    = std::max(per_slot * (size_t) nranks * (s_xbar ? 2 : 1), ll ? (size_t) n_elements * 16 * nranks : (size_t) 0);
         pool = new ARWidthPool();
         pool->n_elements = n_elements;
         pool->bf16 = bf16;
@@ -1781,9 +1801,9 @@ void tp_custom_ar_launch_rank(const CustomARPlan * plan, int rank) {
         if constexpr (N < 2) {
             GGML_ABORT("TP custom AR: unsupported nranks=%d (must be 2..%d)\n", nranks, kMaxRanks);
         } else        if (nranks == N) {
-            if constexpr (N == 2) {
+            {
                 if (plan->ll && plan->pool) {
-                    k_ll_reduce2<<<blocks, kThreads, 0, plan->streams[rank]>>>(
+                    k_ll_reduce<N><<<blocks, kThreads, 0, plan->streams[rank]>>>(
                         rank_data, self_signals, plan->inputs[rank], plan->outputs[rank], rank, n_elements);
                     CUDA_CHECK(cudaGetLastError());
                     return;
