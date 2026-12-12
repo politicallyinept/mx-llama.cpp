@@ -1,3 +1,4 @@
+#include <cfloat>
 #include "she-fuse.cuh"
 
 // Ported from CV (castagna-veloce): hc-dec.cu shexp_gate_add + gcn-f16-matvec.cu gcn_f32_mv.
@@ -226,6 +227,229 @@ bool ggml_cuda_gcn_f32_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor
     }
 #undef F32MV_KS
 #undef F32MV
+    CUDA_CHECK(cudaGetLastError());
+    return true;
+}
+
+
+// ---- router matvec + expert selection in one launch (GGML_CUDA_ROUTER_TOPK=1), one token ----
+// The router rows as in gcn_f32_mv; the block that finishes last (a device-global counter, reset by that block, so graph
+// replays need no host state) runs the selection of topk_moe_sorted_gcn on the logits, which are still in L2. The selection
+// is bit-identical to topk_moe_sorted_gcn: the same softmax, the same sums in the same order (cross-lane shuffles in place of
+// shared memory), the same ranking and tie rule, the same renormalization.
+__device__ unsigned int g_router_topk_cnt = 0;
+
+template <int width> static __device__ __forceinline__ float rt_wmax(float x) {
+#pragma unroll
+    for (int o = width/2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor(x, o, width));
+    return x;
+}
+template <int width> static __device__ __forceinline__ float rt_wsum(float x) {
+#pragma unroll
+    for (int o = width/2; o > 0; o >>= 1) x += __shfl_xor(x, o, width);
+    return x;
+}
+template <int ctrl, int row_mask = 0xF> static __device__ __forceinline__ uint32_t rt_dpp(uint32_t v) {
+    return (uint32_t) __builtin_amdgcn_update_dpp((int) v, (int) v, ctrl, row_mask, 0xF, false);
+}
+template <bool MAX> static __device__ __forceinline__ uint32_t rt_wred(uint32_t v) {
+    const auto op = [](uint32_t a, uint32_t b) { return MAX ? max(a, b) : min(a, b); };
+    v = op(v, rt_dpp<0xB1>(v)); v = op(v, rt_dpp<0x4E>(v)); v = op(v, rt_dpp<0x141>(v)); v = op(v, rt_dpp<0x140>(v));
+    v = op(v, rt_dpp<0x142, 0xA>(v)); v = op(v, rt_dpp<0x143, 0xC>(v));
+    return (uint32_t) __builtin_amdgcn_readlane((int) v, 63);
+}
+
+template <int KS, int NE>
+__launch_bounds__(256)
+static __global__ void gcn_f32_mv_topk(const float * __restrict__ W, const float * __restrict__ y, float * __restrict__ logits,
+        float * __restrict__ weights, int32_t * __restrict__ ids, const int K, const int M, const int64_t w_stride,
+        const int n_expert_used, const float clamp_val, const float scale_val, const bool with_norm) {
+    __shared__ float red[KS > 1 ? 4 : 1];
+    __shared__ bool last;
+    const int lane = threadIdx.x % 64;
+    const int wave = threadIdx.x / 64;
+    const int ks   = wave % KS;
+    const int row  = blockIdx.x*(4/KS) + wave / KS;
+    const bool live = row < M;
+    const int nc   = K / 4;
+    const int ns   = (nc + 63) / 64;
+    const int s_lo = ks*ns/KS;
+    const int sn   = (ks + 1)*ns/KS - s_lo;
+    const int rot  = sn > 0 ? row % sn : 0;
+    const float4 * wr = (const float4 *) (W + (int64_t) min(row, M - 1)*w_stride);
+    float acc = 0.0f;
+    if (live) {
+#pragma unroll 4
+        for (int s0 = 0; s0 < sn; ++s0) {
+            const int c = (s_lo + (s0 + rot < sn ? s0 + rot : s0 + rot - sn))*64 + lane;
+            if (c >= nc) {
+                continue;
+            }
+            const float4 q = wr[c];
+            const float4 a = *(const float4 *) (y + 4*c);
+            acc = fmaf(q.x, a.x, acc);
+            acc = fmaf(q.y, a.y, acc);
+            acc = fmaf(q.z, a.z, acc);
+            acc = fmaf(q.w, a.w, acc);
+        }
+    }
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        acc += __shfl_xor(acc, off, 64);
+    }
+    if constexpr (KS == 1) {
+        if (lane == 0 && live) {
+            logits[row] = acc;
+        }
+    } else {
+        if (lane == 0) {
+            red[wave] = acc;
+        }
+        __syncthreads();
+        if (ks == 0 && lane == 0 && live) {
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KS; ++k) {
+                v += red[wave + k];
+            }
+            logits[row] = v;
+        }
+    }
+    // the last block to finish selects the experts
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        last = atomicAdd(&g_router_topk_cnt, 1u) == gridDim.x - 1;
+    }
+    __syncthreads();
+    if (!last || wave != 0) {
+        return;
+    }
+    __threadfence();
+    constexpr int NL = 32, J = NE/64;
+    float v[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        v[j] = __builtin_nontemporal_load(logits + lane + 64*j);
+    }
+    float m = v[0];
+#pragma unroll
+    for (int j = 1; j < J; ++j) {
+        m = fmaxf(m, v[j]);
+    }
+    m = rt_wmax<64>(m);
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        v[j] = expf(v[j] - m);
+    }
+    // reference order: lane L < 32 sums experts L + 32 i in order; expert L + 64 j is v[j] of lane L, L + 32 + 64 j of lane L + 32
+    float s = 0.0f;
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        const float hi = __shfl(v[j], (lane + 32) & 63, 64);
+        s += v[j];
+        s += hi;
+    }
+    s = rt_wsum<NL>(s);
+    const float inv_sum = 1.0f / __shfl(s, 0, 64);
+    uint32_t key[J];
+    int      ex[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        float p = v[j] * inv_sum;
+        if (__isnanf(p)) {
+            p = -FLT_MAX;
+        }
+        const uint32_t u = __float_as_uint(p);
+        key[j] = u & 0x80000000u ? ~u : u | 0x80000000u;
+        ex[j]  = lane + 64*j;
+    }
+#pragma unroll
+    for (int pass = 0; pass < J; ++pass) {
+#pragma unroll
+        for (int j = pass & 1; j + 1 < J; j += 2) {
+            if (key[j + 1] > key[j]) {
+                const uint32_t tk = key[j]; key[j] = key[j + 1]; key[j + 1] = tk;
+                const int      te = ex[j];  ex[j]  = ex[j + 1];  ex[j + 1]  = te;
+            }
+        }
+    }
+    float my_p = 0.0f;
+    int   my_e = 0;
+    for (int r = 0; r < n_expert_used; ++r) {
+        const uint32_t mk = rt_wred<true>(key[0]);
+        const uint64_t tied = __ballot(key[0] == mk);
+        int win;
+        if (__popcll(tied) == 1) {
+            win = __ffsll((unsigned long long) tied) - 1;
+        } else {
+            const uint32_t me = rt_wred<false>(key[0] == mk ? (uint32_t) ex[0] : 0xFFFFFFFFu);
+            win = __ffsll((unsigned long long) __ballot(key[0] == mk && (uint32_t) ex[0] == me)) - 1;
+        }
+        const int e = __builtin_amdgcn_readlane(ex[0], win);
+        if (lane == r) {
+            my_p = __uint_as_float(mk & 0x80000000u ? mk & 0x7FFFFFFFu : ~mk);
+            my_e = e;
+        }
+        if (lane == win) {
+#pragma unroll
+            for (int j = 0; j + 1 < J; ++j) {
+                key[j] = key[j + 1];
+                ex[j]  = ex[j + 1];
+            }
+            key[J - 1] = 0;
+            ex[J - 1]  = 0x7FFFFFFF;
+        }
+    }
+    if (lane < n_expert_used) {
+        ids[lane] = my_e;
+    }
+    float inv = 1.0f;
+    if (with_norm) {
+        // reference: lane L < 32 sums the picks q (in q order) whose expert % 32 == L, then a 32-lane butterfly
+        float sn = 0.0f;
+        for (int q = 0; q < n_expert_used; ++q) {
+            const float p = __shfl(my_p, q, 64);
+            const int   e = __builtin_amdgcn_readlane(my_e, q);
+            if (e % NL == lane) {
+                sn += p;
+            }
+        }
+        sn = rt_wsum<NL>(sn);
+        inv = 1.0f / fmaxf(__shfl(sn, 0, 64), clamp_val);
+    }
+    if (lane < n_expert_used) {
+        weights[lane] = (with_norm ? my_p*inv : my_p) * scale_val;
+    }
+    if (lane == 0) {
+        g_router_topk_cnt = 0;
+    }
+}
+
+bool ggml_cuda_gcn_f32_mv_topk(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * logits,
+        ggml_tensor * weights, ggml_tensor * ids, const float clamp_val, const float scale_val, const bool with_norm) {
+    static const bool env = she_fuse_env("GGML_CUDA_ROUTER_TOPK", 0) != 0;
+    const int cc = ggml_cuda_info().devices[ctx.device].cc;
+    const int64_t K = src0->ne[0], M = src0->ne[1];
+    const int n_used = (int) weights->ne[1];
+    if (!env || !GGML_CUDA_CC_IS_GCN(cc) || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || logits->type != GGML_TYPE_F32 ||
+            ggml_nrows(src1) != 1 || (M != 128 && M != 256 && M != 512) || K % 4 != 0 || K < 1024 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src0->nb[0] != sizeof(float) || src0->nb[1] % 16 != 0 || ((uintptr_t) src0->data) % 16 != 0 ||
+            src1->nb[0] != sizeof(float) || ((uintptr_t) src1->data) % 16 != 0 || !ggml_is_contiguous(logits) || ggml_nelements(logits) != M ||
+            weights->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || n_used < 1 || n_used > 64 || ggml_nelements(weights) != n_used || ids->ne[0] != n_used || ids->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    static const int env_ks = she_fuse_env("GGML_CUDA_SHE_FUSE_KS", 0);
+    const int ks = env_ks ? env_ks : 4;
+    const int64_t ws = src0->nb[1] / sizeof(float);
+    cudaStream_t stream = ctx.stream();
+#define RT(KS_, NE_) gcn_f32_mv_topk<KS_, NE_><<<(unsigned) ((M + 4/(KS_) - 1)/(4/(KS_))), 256, 0, stream>>>((const float *) src0->data, \
+        (const float *) src1->data, (float *) logits->data, (float *) weights->data, (int32_t *) ids->data, (int) K, (int) M, ws, n_used, \
+        clamp_val, scale_val, with_norm)
+#define RT_NE(KS_) switch (M) { case 128: RT(KS_, 128); break; case 256: RT(KS_, 256); break; default: RT(KS_, 512); break; }
+    switch (ks) { case 4: RT_NE(4); break; case 2: RT_NE(2); break; default: RT_NE(1); break; }
+#undef RT_NE
+#undef RT
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

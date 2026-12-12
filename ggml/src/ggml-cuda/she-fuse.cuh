@@ -15,5 +15,10 @@ void ggml_cuda_shexp_gate_add(ggml_backend_cuda_context & ctx, const ggml_tensor
 // dense F32 x F32 matvec for 1..4 tokens and 65..8192 rows (MoE router): coalesced 16-byte loads, K split over waves
 bool ggml_cuda_gcn_f32_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
+// router matvec and the expert selection of topk_moe_sorted_gcn in one launch (one token, 128/256/512 experts,
+// softmax gating without bias): GGML_CUDA_ROUTER_TOPK=1. Returns false when it does not apply (nothing launched).
+bool ggml_cuda_gcn_f32_mv_topk(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * logits,
+        ggml_tensor * weights, ggml_tensor * ids, float clamp_val, float scale_val, bool with_norm);
+
 // GGML_CUDA_SHE_FUSE_TRACE=1
 bool ggml_cuda_she_fuse_trace(void);
