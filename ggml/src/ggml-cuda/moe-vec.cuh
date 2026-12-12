@@ -92,7 +92,8 @@ struct ggml_cuda_moe_she_args {
     ggml_tensor *       glu;        // f32 [M, n_used], written
     ggml_tensor *       down;       // f32 [N, n_used], written
     ggml_tensor *       dst;        // f32 [N]
-    bool                routed_rp = false; // the routed experts are in the repack buffer (q8_repack planar layout)
+    bool                gate_rp = false; // gate/up experts are in the repack buffer (q8_repack planar layout)
+    bool                down_rp = false; // down experts are in the repack buffer
 };
 bool ggml_cuda_moe_she_supported(int cc, const ggml_cuda_moe_she_args & a);
 void ggml_cuda_moe_she(ggml_backend_cuda_context & ctx, const ggml_cuda_moe_she_args & a);

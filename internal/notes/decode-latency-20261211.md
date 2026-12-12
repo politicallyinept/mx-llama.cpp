@@ -45,3 +45,19 @@ unfused (about 210 more kernels per token): 80.3 chat against 85.5 canonical. No
 - accuracy, teacher-forced decode KL against canonical: mean 0.019, against the unfused repacked path 0.018. Noise
   floor for comparison: canonical MOE_SHE=1 against MOE_SHE=0 gives mean 0.015, max 0.58.
 - prefill with the repacked experts is still 1334 against 2055 t/s at 2K, so the repacked config stays off.
+
+## Flash-Next bartowski Q4_0 (tried, slower than UD-Q4_K_XL)
+Bug found on the way: the repack buffer type sized canonical (non-repacked) quantized tensors as plain ggml_nbytes,
+without the stock MATRIX_ROW_PADDING expansion, so the inherited init_tensor never zeroed a pad and MMQ/MMVQ read the
+last row of any tensor with ne0 % 512 != 0 out of the next tensor's bytes. With this file the 640-wide Q8_0 shared
+down projection hit a NaN-pattern neighbour: NaN on every prompt under -sm tensor (layer split was clean). Fixed in
+q8_repack/buffer.cu; GGML_CUDA_NAN_CHECK=1 (with GGML_CUDA_DISABLE_GRAPHS=1 GGML_CUDA_DISABLE_FUSION=1) logs the first
+NaN node per device, which is how it was found.
+The file: Q4_0 experts (6 layers Q4_1 down), Q4_0 dense weights, shared experts Q8_0 or Q5_0. MOE_SHE now has a
+generic variant (moe_she_up_g / moe_she_down_g) taking each weight repacked or canonical: Q4_0/IQ4_NL/K-quant gate/up,
+Q5_1/Q4_0/IQ4_NL/Q4_1 down, Q8_0/Q5_0 shared. Fused against unfused: 65.5 -> 71.3 chat, KL mean 0.020 (floor).
+Against UD-Q4_K_XL (4x MI50, flash-next-tp4-q8wire): chat 71.3 vs 85.5, tg at 2K 66.9 vs 78.3, pp 1760 vs 2055;
+teacher-forced KL vs the Q4_K_XL distributions mean 0.19, 278/2048 top-1 flips.
+Where the time goes (rocprof, us/token, Q4_K_XL -> Q4_0): dense Q4_0 matvecs 1950 -> 4120 (repacked Q4_0 rp kernel
+against Q8_0 mmvq), the Q8_0-only HC fusions do not fire (about 2650 of fused kernels become separate ops), and the
+expert kernels themselves are slower too: gate/up 658 -> 751, down 418 -> 524. Q4_0 does not help this model here.

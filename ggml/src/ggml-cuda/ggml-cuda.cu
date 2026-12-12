@@ -6814,13 +6814,14 @@ static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
     a.gate_exps = gate->src[0]; a.up_exps = up->src[0]; a.down_exps = down->src[0];
     a.gate_sh = sg->src[0]->src[0]; a.up_sh = sg->src[1]->src[0]; a.down_sh = sd->src[0]; a.gate_inp = gm->src[0];
     a.glu = glu; a.down = down; a.dst = add;
-    // routed experts either all canonical or all repacked (MOE_CANONICAL=0 + REPACK_KQUANT=1); the shared expert canonical
+    // gate/up both canonical or both repacked, down either (a Q4_1 down stays canonical next to repacked Q4_0); shared canonical
     const bool rg = ggml_cuda_repack_mul_mat_should_fire(a.gate_exps), ru = ggml_cuda_repack_mul_mat_should_fire(a.up_exps),
                rd = ggml_cuda_repack_mul_mat_should_fire(a.down_exps);
-    if (rg != ru || rg != rd) {
+    if (rg != ru) {
         return 0;
     }
-    a.routed_rp = rg;
+    a.gate_rp = rg;
+    a.down_rp = rd;
     for (const ggml_tensor * w : { a.gate_sh, a.up_sh, a.down_sh }) {
         if (ggml_cuda_repack_mul_mat_should_fire(w)) {
             return 0;
@@ -8324,6 +8325,57 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+
+                // GGML_CUDA_NAN_CHECK=1 (debug, with GGML_CUDA_DISABLE_GRAPHS=1 and GGML_CUDA_DISABLE_FUSION=1): log the first
+                // F32 node per device whose output holds a NaN (masked -inf is legitimate), with its sources' types and shapes
+                {
+                    static const bool nan_check = getenv("GGML_CUDA_NAN_CHECK") != nullptr;
+                    static bool nan_seen[GGML_CUDA_MAX_DEVICES] = {};
+                    if (nan_check && !nan_seen[cuda_ctx->device] && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node)) {
+                        std::vector<float> h(ggml_nelements(node));
+                        CUDA_CHECK(cudaMemcpyAsync(h.data(), node->data, ggml_nbytes(node), cudaMemcpyDeviceToHost, cuda_ctx->stream()));
+                        CUDA_CHECK(cudaStreamSynchronize(cuda_ctx->stream()));
+                        for (size_t k = 0; k < h.size(); ++k) {
+                            if (std::isnan(h[k])) {
+                                nan_seen[cuda_ctx->device] = true;
+                                GGML_LOG_ERROR("NAN_CHECK dev %d: node %d '%s' op %s ne [%lld,%lld,%lld,%lld] first bad index %zu\n", cuda_ctx->device, i,
+                                    node->name, ggml_op_desc(node), (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2],
+                                    (long long) node->ne[3], k);
+                                for (int j = 0; j < GGML_MAX_SRC && node->src[j]; ++j) {
+                                    const ggml_tensor * s = node->src[j];
+                                    float amax = -1.0f;
+                                    if (s->type == GGML_TYPE_F32 && ggml_is_contiguous(s) && s->data) {
+                                        std::vector<float> hs(ggml_nelements(s));
+                                        CUDA_CHECK(cudaMemcpy(hs.data(), s->data, ggml_nbytes(s), cudaMemcpyDeviceToHost));
+                                        amax = 0.0f;
+                                        for (float v : hs) {
+                                            amax = std::isnan(v) || fabsf(v) > amax ? fabsf(v) : amax;
+                                        }
+                                    }
+                                    GGML_LOG_ERROR("NAN_CHECK   src%d '%s' %s op %s ne [%lld,%lld,%lld,%lld] max|x| %g\n", j, s->name, ggml_type_name(s->type),
+                                        ggml_op_desc(s), (long long) s->ne[0], (long long) s->ne[1], (long long) s->ne[2], (long long) s->ne[3], amax);
+                                }
+                                const ggml_tensor * w = node->src[0];
+                                if (w && w->type == GGML_TYPE_Q8_0 && ggml_is_contiguous(w)) {
+                                    // the weight as the card holds it: non-finite scales point at the upload, finite ones at the kernel
+                                    std::vector<block_q8_0> wb(ggml_nbytes(w)/sizeof(block_q8_0));
+                                    CUDA_CHECK(cudaMemcpy(wb.data(), w->data, ggml_nbytes(w), cudaMemcpyDeviceToHost));
+                                    const int64_t nbr = w->ne[0]/QK8_0;
+                                    int64_t nbad = 0, first = -1;
+                                    for (size_t q = 0; q < wb.size(); ++q) {
+                                        if (!std::isfinite(__half2float(wb[q].d))) {
+                                            nbad++;
+                                            first = first < 0 ? (int64_t) q : first;
+                                        }
+                                    }
+                                    GGML_LOG_ERROR("NAN_CHECK   src0 on device: %lld non-finite scales of %zu, first at row %lld; buffer %s\n", (long long) nbad,
+                                        wb.size(), (long long) (first < 0 ? -1 : first/nbr), w->buffer ? ggml_backend_buffer_name(w->buffer) : "?");
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
 
                 // GGML_CUDA_OP_SYNC=1: synchronize after every op so an
                 // asynchronously-detected fault is attributed to the node that

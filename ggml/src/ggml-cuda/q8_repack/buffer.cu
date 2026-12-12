@@ -855,7 +855,16 @@ static size_t ggml_backend_cuda_repack_buffer_type_get_alloc_size(
         }
         return bytes;
     }
-    return ggml_nbytes(tensor);
+    // Canonical passthrough: the stock CUDA padding [TAG_ALLOC_SIZE_EXPAND]. MMQ and MMVQ read whole MATRIX_ROW_PADDING
+    // chunks of K, so the last row of a quantized tensor with ne0 % 512 != 0 reads past ggml_nbytes; the inherited
+    // ggml_backend_cuda_buffer_init_tensor zeroes exactly the bytes this adds. Without it the last row read the
+    // next tensor's bytes, and a NaN-pattern scale there gave NaN * 0 = NaN (Flash-Next Q4_0: the 640-wide Q8_0
+    // shared-expert down, the last output row of every token).
+    size_t size = ggml_nbytes(tensor);
+    if (ggml_is_quantized(tensor->type) && tensor->ne[0] % MATRIX_ROW_PADDING != 0) {
+        size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - tensor->ne[0] % MATRIX_ROW_PADDING);
+    }
+    return size;
 }
 
 static const ggml_backend_buffer_type_i ggml_backend_cuda_repack_buffer_type_interface = {
