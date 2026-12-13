@@ -2534,6 +2534,27 @@ static __global__ void mul_mat_vec_repacked_nc_lds(
         GGML_GLU_OP_REGLU, 0);
 }
 
+// The fused FFN (up and gate dot products and the GLU in one pass) over the same staged activations: the MTP verify of
+// a dense model runs its gate/up/GLU as one launch instead of three, and stages the activations once for both matrices.
+template <int ROWS, int NWAVES, int NCOLS, int RPL, int LANES, ggml_type WT>
+__launch_bounds__(NWAVES * 64)
+static __global__ void mul_mat_vec_repacked_nc_lds_fused(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
+        float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
+        const uint32_t xs, const uint32_t ys,
+        const uint8_t * __restrict__ wbase_gate, const ggml_glu_op glu_op) {
+    extern __shared__ int nc_lds[];
+    const int n = NCOLS * (int) xs * (int) (sizeof(block_q8_1) / sizeof(int));
+    const int * src = (const int *) xq;
+    for (int i = threadIdx.x; i < n; i += NWAVES * 64) {
+        nc_lds[i] = src[i];
+    }
+    __syncthreads();
+    mul_mat_vec_repacked_nc_impl<ROWS, NWAVES, NCOLS, RPL, true, LANES, WT>(
+        wbase, (const block_q8_1 *) nc_lds, y, ne0, ne1, xs, ys, wbase_gate, nullptr, nullptr,
+        glu_op, 0);
+}
+
 // taskJ2 (port of ruquant 82c73b5 rq_q8_nc): the Q8_0 narrow-batch mat-vec at widths
 // 4..8 with each step's activation blocks staged in LDS once per workgroup.
 // mul_mat_vec_repacked_nc<2, 1, T, 2, 64, Q8_0> loads every token's activation block

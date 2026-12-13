@@ -824,6 +824,36 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
         const uint8_t * w, const block_q8_1 * xq, float * dst_d,
         const int64_t ne00, const int64_t ne01, const int64_t ne11,
         const uint32_t xs, const uint32_t ys, cudaStream_t stream) {
+    // GGML_CUDA_RP_NC_LDS (default 3): 16 lanes to a row, 64 rows to a 1024-thread block when the grid keeps 2 blocks per
+    // CU, else 32 rows to a 512-thread block, else the global-memory shapes below; 1 forces 32 rows, 2 forces 64 rows,
+    // 0 is off. The staging copy is per block, so it needs many rows per block (8-row blocks copied more activation
+    // bytes than they read weights). Qwen3.8-27B Q4_0 MTP verify, 8704 x 5120 per card: 3 columns 68 -> 46 us,
+    // 2 columns 73 -> 43 us.
+    static const int nc_lds = [] { const char * e = getenv("GGML_CUDA_RP_NC_LDS"); return e ? atoi(e) : 3; }();
+    // GGML_CUDA_RP_NC_LDS_Q8=1 (default off): repacked Q8_0 takes it ahead of its RESTYLE / taskJ2 arms (not bit-identical
+    // to stock then). Qwen3.8-27B Q8_0 MTP: tg at 2K 50.1 -> 51.5 but chat 46.5 -> 45.8 (acceptance 0.681 -> 0.664): Q8_0
+    // activations are no larger than its weights, so the L1 spill costs it less than Q4_0
+    static const bool nc_lds_q8 = [] { const char * e = getenv("GGML_CUDA_RP_NC_LDS_Q8"); return e != nullptr && atoi(e) != 0; }();
+    const int     nc_nsm    = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    const int64_t nc_min_grid = 2LL * nc_nsm;
+    const bool    nc_work_ok  = ne00 / 32 >= 4 * 32;
+    const size_t nc_shm = (size_t) ne11 * xs * sizeof(block_q8_1);
+    const bool rows64_ok = (ne01 + 63) / 64 >= nc_min_grid, rows32_ok = (ne01 + 31) / 32 >= nc_min_grid;
+    const int  nc_rows = nc_lds == 2 ? 64 : nc_lds == 1 ? 32 : rows64_ok ? 64 : rows32_ok ? 32 : 0;
+    if (nc_lds > 0 && (WT != GGML_TYPE_Q8_0 || nc_lds_q8) && !U4ACT && !U4P8 && !U4Q41 && ne11 >= 2 && ne11 <= 4 && nc_shm <= 48*1024 && nc_work_ok &&
+            (nc_rows == 64 ? rows64_ok || nc_lds == 2 : rows32_ok || nc_lds == 1)) {
+#define RP_NC_L(R, NWV, NC) mul_mat_vec_repacked_nc_lds<R, NWV, NC, 1, 16, WT><<<dim3((ne01 + R - 1)/R), NWV*64, nc_shm, stream>>>( \
+            w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys)
+#define RP_NC_LW(NC) if (nc_rows == 64) { RP_NC_L(64, 16, NC); } else { RP_NC_L(32, 8, NC); }
+        switch (ne11) {
+            case 2:  RP_NC_LW(2); break;
+            case 3:  RP_NC_LW(3); break;
+            default: RP_NC_LW(4); break;
+        }
+#undef RP_NC_LW
+#undef RP_NC_L
+        return;
+    }
     // taskJ2: LDS-staged Q8_0 nc at widths 4..8 (ruquant 82c73b5 port), env-gated
     // default OFF. When enabled it takes precedence over the RESTYLE arm: the LDS
     // kernel is bit-identical to the generic <2,1,T,2,64> shape below (same lanes,
@@ -947,29 +977,6 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
     const bool    lanes32_ok = work_ok && (ne01 +  7) /  8 >= min_grid;
     // activations staged in LDS for 2-4 columns (q8_1 activations, while they fit): see mul_mat_vec_repacked_nc_lds.
     // GGML_CUDA_RP_NC_LDS=0 reads them from global memory as before. Same launch shapes as the rules below.
-    // GGML_CUDA_RP_NC_LDS (default 3): 16 lanes to a row, 64 rows to a 1024-thread block when the grid keeps 2 blocks per
-    // CU, else 32 rows to a 512-thread block, else the global-memory shapes below; 1 forces 32 rows, 2 forces 64 rows,
-    // 0 is off. The staging copy is per block, so it needs many rows per block (8-row blocks copied more activation
-    // bytes than they read weights). Qwen3.8-27B Q4_0 MTP verify, 8704 x 5120 per card: 3 columns 68 -> 46 us,
-    // 2 columns 73 -> 43 us.
-    static const int nc_lds = [] { const char * e = getenv("GGML_CUDA_RP_NC_LDS"); return e ? atoi(e) : 3; }();
-    const size_t nc_shm = (size_t) ne11 * xs * sizeof(block_q8_1);
-    const bool rows64_ok = (ne01 + 63) / 64 >= min_grid, rows32_ok = (ne01 + 31) / 32 >= min_grid;
-    const int  nc_rows = nc_lds == 2 ? 64 : nc_lds == 1 ? 32 : rows64_ok ? 64 : rows32_ok ? 32 : 0;
-    if (nc_lds > 0 && nc_rows > 0 && !U4ACT && !U4P8 && !U4Q41 && ne11 >= 2 && ne11 <= 4 && nc_shm <= 48*1024 && work_ok &&
-            (nc_rows == 64 ? rows64_ok || nc_lds == 2 : rows32_ok || nc_lds == 1)) {
-#define RP_NC_L(R, NWV, NC) mul_mat_vec_repacked_nc_lds<R, NWV, NC, 1, 16, WT><<<dim3((ne01 + R - 1)/R), NWV*64, nc_shm, stream>>>( \
-            w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys)
-#define RP_NC_LW(NC) if (nc_rows == 64) { RP_NC_L(64, 16, NC); } else { RP_NC_L(32, 8, NC); }
-        switch (ne11) {
-            case 2:  RP_NC_LW(2); break;
-            case 3:  RP_NC_LW(3); break;
-            default: RP_NC_LW(4); break;
-        }
-#undef RP_NC_LW
-#undef RP_NC_L
-        return;
-    }
     // GGML_CUDA_RP_NC_GEOM (2 and 3 columns, A/B sweep): 0 the shape rules above; 1: 64 lanes x 16 rows (1024 threads,
     // the single-column kernel's shape); 2: 64 lanes x 8 rows; 3: 64 lanes x 4 rows; 4: 32 lanes x 16 rows
     static const int nc_geom = [] { const char * e = getenv("GGML_CUDA_RP_NC_GEOM"); return e ? atoi(e) : 0; }();
@@ -1453,6 +1460,50 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
 // Fused MMV entry for repacked weights (dense): single-token only, fuses the up and
 // gate dot products (shared quantized input) plus optional biases and the GLU op.
 // Dispatch: ggml_cuda_try_fuse `{op,op,GLU}` and `{op,ADD}` repack branches.
+// Dense fused gate/up/GLU at 2-4 columns (MTP verify) on the LDS-staged mat-vec: whether this shape can take it.
+// GGML_CUDA_RP_NC_FUSE=0 keeps three launches at those widths.
+bool ggml_cuda_repack_fused_nc_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_RP_NC_FUSE"); return e == nullptr || atoi(e) != 0; }();
+    const ggml_type wt = src0->type;
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne11 = src1->ne[1];
+    const int64_t xs = GGML_PAD(ne00, MATRIX_ROW_PADDING) / QK8_1;
+    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    return on && (wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q8_0) && ne11 >= 2 && ne11 <= 4 && ggml_is_matrix(src1) &&
+        src1->type == GGML_TYPE_F32 && src1->ne[0] == ne00 && dst->ne[1] == ne11 && dst->nb[0] == sizeof(float) &&
+        ne00 / 32 >= 4 * 32 && (ne01 + 31) / 32 >= 2 * nsm && (size_t) ne11 * xs * sizeof(block_q8_1) <= 48*1024 &&
+        ggml_is_contiguous(src0) && src0->view_src == nullptr; // the weight pointer is read directly (no view cache)
+}
+
+void ggml_cuda_mul_mat_vec_repacked_fused_nc(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+        const ggml_cuda_mm_fusion_args_host * fusion) {
+    GGML_ASSERT(ggml_cuda_repack_fused_nc_ok(src0, src1, dst) && fusion && fusion->gate && !fusion->x_bias && !fusion->gate_bias);
+    const int64_t ne00 = src0->ne[0], ne01 = src0->ne[1], ne11 = src1->ne[1];
+    cudaStream_t stream = ctx.stream();
+    const uint8_t * w      = (const uint8_t *) src0->data;
+    const uint8_t * w_gate = (const uint8_t *) fusion->gate->data;
+    const int64_t ne10_padded = GGML_PAD(ne00, MATRIX_ROW_PADDING);
+    const int64_t x_stride    = ne10_padded / QK8_1;
+    ggml_cuda_pool_alloc<block_q8_1> src1_q8_1_own;
+    const block_q8_1 * xq = repack_quantize_src1_q8_1(ctx, src0, src1, ne00, ne10_padded,
+        src1->nb[1] / sizeof(float), src1->nb[2] / sizeof(float), src1->nb[3] / sizeof(float), ne11, 1, 1,
+        (size_t) (ne11 * x_stride), src1_q8_1_own, stream);
+    float * dst_d = (float *) dst->data;
+    const uint32_t xs = (uint32_t) x_stride, ys = (uint32_t) (dst->nb[1] / sizeof(float));
+    const size_t shm = (size_t) ne11 * xs * sizeof(block_q8_1);
+    const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+    const bool rows64 = (ne01 + 63) / 64 >= 2 * nsm;
+#define RP_NCF(WT_, R, NWV, NC) mul_mat_vec_repacked_nc_lds_fused<R, NWV, NC, 1, 16, WT_><<<dim3((ne01 + R - 1)/R), NWV*64, shm, stream>>>( \
+        w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys, w_gate, fusion->glu_op)
+#define RP_NCF_R(WT_, NC) if (rows64) { RP_NCF(WT_, 64, 16, NC); } else { RP_NCF(WT_, 32, 8, NC); }
+#define RP_NCF_W(WT_) switch (ne11) { case 2: RP_NCF_R(WT_, 2); break; case 3: RP_NCF_R(WT_, 3); break; default: RP_NCF_R(WT_, 4); break; }
+    if (src0->type == GGML_TYPE_Q4_0) { RP_NCF_W(GGML_TYPE_Q4_0) } else { RP_NCF_W(GGML_TYPE_Q8_0) }
+#undef RP_NCF_W
+#undef RP_NCF_R
+#undef RP_NCF
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_mul_mat_vec_repacked_fused(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {

@@ -71,6 +71,16 @@ inline void ggml_cuda_mul_mat_id_vec_repacked_fused(
     GGML_ABORT("repacked weights are unavailable on MUSA");
 }
 
+inline bool ggml_cuda_repack_fused_nc_ok(const ggml_tensor *, const ggml_tensor *, const ggml_tensor *) {
+    return false;
+}
+
+inline void ggml_cuda_mul_mat_vec_repacked_fused_nc(
+        ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
+        const ggml_cuda_mm_fusion_args_host *) {
+    GGML_ABORT("repacked weights are unavailable on MUSA");
+}
+
 #else
 
 bool ggml_backend_buft_is_cuda_repack(ggml_backend_buffer_type_t buft);
@@ -79,6 +89,9 @@ ggml_backend_buffer_type_t ggml_backend_cuda_repack_buffer_type(int device);
 
 bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t);
 
+bool ggml_cuda_repack_fused_nc_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+void ggml_cuda_mul_mat_vec_repacked_fused_nc(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+        ggml_tensor * dst, const struct ggml_cuda_mm_fusion_args_host * fusion);
 bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0);
 
 // E4 gcn_kq yield (branch e4-gcnkq-yield): static half of the ggml_cuda_gcn_kq_gemm

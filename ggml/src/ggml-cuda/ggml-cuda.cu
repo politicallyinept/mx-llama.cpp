@@ -7766,17 +7766,22 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
             const bool fusion_types_ok = ids == nullptr
                 ? ggml_cuda_repack_mmv_fusion_supported(src0) && ggml_cuda_repack_mmv_fusion_supported(gate->src[0])
                 : ggml_cuda_repack_mmv_id_fusion_supported(src0) && ggml_cuda_repack_mmv_id_fusion_supported(gate->src[0]);
+            // dense at 2-4 columns (MTP verify): the LDS-staged fused mat-vec, when the shape takes it
+            const bool dense_nc = ids == nullptr && glu->ne[1] >= 2 && glu->ne[1] <= 4 &&
+                ggml_cuda_repack_fused_nc_ok(src0, src1, glu) && ggml_cuda_repack_fused_nc_ok(gate->src[0], src1, glu);
             if (ggml_cuda_repack_mul_mat_should_fire(src0) &&
                 ggml_cuda_repack_mul_mat_should_fire(gate->src[0]) &&
                 fusion_types_ok &&
                 ggml_cuda_repack_fusion_glu_ok(glu) &&
-                ggml_cuda_repack_mmv_fusion_width_ok(
-                    ids == nullptr ? glu->ne[1] : glu->ne[2], ids != nullptr, src0->type)) {
+                (dense_nc || ggml_cuda_repack_mmv_fusion_width_ok(
+                    ids == nullptr ? glu->ne[1] : glu->ne[2], ids != nullptr, src0->type))) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate   = gate->src[0];
                 fusion_data.glu_op = ggml_get_glu_op(glu);
 
-                if (ids == nullptr) {
+                if (dense_nc) {
+                    ggml_cuda_mul_mat_vec_repacked_fused_nc(*cuda_ctx, src0, src1, glu, &fusion_data);
+                } else if (ids == nullptr) {
                     ggml_cuda_mul_mat_vec_repacked_fused(*cuda_ctx, src0, src1, glu, &fusion_data);
                 } else {
                     // Activation witness for the K-quant expert fusion, once per type per process.

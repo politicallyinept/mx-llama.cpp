@@ -168,3 +168,10 @@ per weight block, and three 5120-wide columns (17 KB) spill the 16 KB L1 (the ga
   exceeds the weight bytes. Launch shape sweep without LDS (GGML_CUDA_RP_NC_GEOM 1-4): no better than the current rules.
   8704 x 5120 per card: 3 columns 68 -> 46 us, 2 columns 73 -> 43 us; nc total in the profile window 625 -> 487 ms.
   Q4_0 MTP: chat 59.2 -> 66.4, tg at 2K 61.9 -> 68.3 (both lane orientations), acceptance 0.659 -> 0.674.
+- Fused gate/up/GLU at 2-4 columns on the staged mat-vec (mul_mat_vec_repacked_nc_lds_fused, dense fusion for the MTP
+  verify, GGML_CUDA_RP_NC_FUSE=0 off): fires, same output, kernel time unchanged (both bandwidth-bound on the same
+  weights: 387 ms vs 180 + 207 ms in the profile window), only the GLU launches go; chat 66.4 -> 66.6 (noise).
+- Q8_0: its verify runs on the canonical mmvq at 2-3 columns, 1.58x the single-column time (verify 43.2 vs plain 27.8
+  ms). Repacked Q8_0 (REPACK_Q8_0=1, STOCK_ACC=0) with the staged path (GGML_CUDA_RP_NC_LDS_Q8=1, default off): tg
+  at 2K 50.1 -> 51.5, chat 46.5 -> 45.8: not a win, the canonical Q8_0 path stays.
+- MTP status (2x MI50, chat temp 0): Q4_0 59.1 -> 66.6 (plain 50.2: +33%), Q8_0 46.6 (plain 37.3: +25%).
