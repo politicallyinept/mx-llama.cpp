@@ -549,6 +549,22 @@ private:
     std::vector<llama_seq_id> graph_seq_ids;
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // LLAMA_SCHED_PER_SHAPE=1 (with LLAMA_GRAPH_RES_PER_SHAPE=1): decode-sized
+    // ubatches (<= 8 tokens) each get their own scheduler, keyed on the
+    // gf_res_prev slot. One scheduler only holds the splits/allocation of the
+    // last graph it allocated, so with MTP every verify/catch-up/draft width
+    // flip rebuilt and re-split the whole graph (1-9 ms host per decode). With
+    // a scheduler per shape a flip is a plain graph reuse. `sched` always holds
+    // the active one; the others are parked here with the graph they last
+    // allocated. Index 0 is the main scheduler, 1 + slot the per-shape ones.
+    std::array<ggml_backend_sched_ptr, 17> sched_park;
+    std::array<llm_graph_result *, 17>     sched_park_owner{};
+    int sched_key = -1;
+    void sched_switch(int key);
+    void graph_invalidate_all();
+    ggml_backend_sched_t sched_create(const sched_params & params);
+    int gf_res_slot(uint32_t n_tokens) const;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 

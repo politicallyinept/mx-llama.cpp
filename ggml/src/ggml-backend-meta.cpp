@@ -826,6 +826,8 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_simple_buffer(ggml_backend
     return buf_ctx->bufs[index].get();
 }
 
+static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor);
+
 static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
@@ -834,7 +836,22 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
     ggml_backend_meta_simple_tensor_container & stc = buf_ctx->get_simple_tensor_container(tensor);
     auto it = stc.simple_tensors.find(tensor);
     if (it == stc.simple_tensors.end()) {
-        return nullptr;
+        // The compute containers rotate on every graph rebuild, so the per-lane
+        // slices of a tensor registered for an older graph (typically a view of
+        // the KV cache or of a weight) are dropped once two other graphs have
+        // been rebuilt. That older graph can still be live: llama keeps one
+        // allocated graph per decode shape (LLAMA_SCHED_PER_SHAPE), and reusing
+        // it skips the scheduler allocation that would re-register the slices.
+        // The slices are a pure function of the tensor (its buffer offset, view
+        // source and split state), so re-create them in the current container.
+        if (&stc == &buf_ctx->stc_static ||
+                ggml_backend_meta_buffer_init_tensor_impl(stc, const_cast<ggml_tensor *>(tensor)) != GGML_STATUS_SUCCESS) {
+            return nullptr;
+        }
+        it = stc.simple_tensors.find(tensor);
+        if (it == stc.simple_tensors.end()) {
+            return nullptr;
+        }
     }
     return it->second[index];
 }
@@ -3014,6 +3031,7 @@ struct ggml_backend_meta_context {
         // `covered` is dispatched per-subgraph after the replay. Only the
         // GGML_META_TG_LIMIT debug knob makes this less than n_subgraphs.
         size_t              covered = SIZE_MAX;
+        size_t              n_sub   = 0;     // n_subgraphs of the split the capture was taken from
         // Scratch generation at capture time. The CUDA/HIP pool cudaFree's
         // cached scratch (OOM flush, pool-full free) without moving any
         // tensor->data; a capture bakes those pointers, so replay is only
@@ -3041,6 +3059,17 @@ struct ggml_backend_meta_context {
     // times before it can be recorded, or capture aborts inside
     // ggml_cuda_pool_leg::alloc.
     static const int      tg_warm_needed = 2;
+
+    // Lookup without creating an entry: nullptr on a miss.
+    tg_entry * tg_peek(size_t uid) {
+        for (size_t i = 0; i < tg_cache.size(); i++) {
+            if (tg_cache[i].uid == uid) {
+                std::rotate(tg_cache.begin() + i, tg_cache.begin() + i + 1, tg_cache.end());
+                return &tg_cache.back();
+            }
+        }
+        return nullptr;
+    }
 
     tg_entry * tg_lookup(size_t uid) {
         for (size_t i = 0; i < tg_cache.size(); i++) {
@@ -4057,6 +4086,42 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+
+    // GGML_META_TG_FAST=1: a graph whose uid differs from the last split one
+    // normally re-splits (the whole per-lane partition, ~1-5 ms host) before its
+    // token graph replays, although a complete capture needs nothing from that
+    // split: it bakes every kernel and allreduce of the token. With MTP the
+    // target and drafter flip between verify / catch-up / draft shapes every
+    // round, so each flip paid a full re-split. Replay a complete, current
+    // capture directly and leave the split state (backend_ctx->uid) untouched.
+    // Single-stage only: multi-stage runs need the host stage transfer.
+    {
+        static const bool tg_fast = [] () { const char * e = getenv("GGML_META_TG_FAST"); return e != nullptr && atoi(e) != 0; }();
+        if (tg_fast && needs_rebuild && cgraph->uid != 0 && backend_ctx->token_graph &&
+                backend_ctx->n_stages == 1 && backend_ctx->tg_graph_launch != nullptr) {
+            ggml_backend_meta_context::tg_entry * e = backend_ctx->tg_peek(cgraph->uid);
+            bool ok = e != nullptr && !e->runs.empty() && e->n_sub > 0 && e->covered >= e->n_sub &&
+                      e->gen == ggml_scratch_gen();
+            for (size_t r = 0; ok && r < e->runs.size(); r++) {
+                const auto & run = e->runs[r];
+                ok = run.seam == SIZE_MAX && run.exec.size() == backend_ctx->tps;
+                for (size_t k = 0; ok && k < run.exec.size(); k++) {
+                    ok = run.exec[k] != nullptr;
+                }
+            }
+            if (ok) {
+                static const bool gdiag_fast = [] () { const char * e = getenv("GGML_GRAPH_DIAG"); return e != nullptr && atoi(e) != 0; }();
+                if (gdiag_fast) { fprintf(stderr, "[GRAPH-DIAG] tg-fast uid=%zu\n", (size_t) cgraph->uid); }
+                for (const auto & run : e->runs) {
+                    const size_t lane_lo = run.stage * backend_ctx->tps;
+                    for (size_t k = 0; k < backend_ctx->tps; k++) {
+                        backend_ctx->tg_graph_launch(backend_ctx->backend_configs[lane_lo + k].backend, run.exec[k]);
+                    }
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+        }
+    }
     const uint64_t p2_rt0 = backend_ctx->p2 ? ggml_meta_prof_now() : 0;
 
     // uid == 0 marks a graph view from the scheduler's eval-callback path: a subrange
@@ -5049,6 +5114,13 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 }
             }
             backend_ctx->max_tmp_size = max_tmp_size;
+            // captures of other shapes may have baked the old temp buffers
+            for (auto & entry : backend_ctx->tg_cache) {
+                backend_ctx->tg_free_entry(entry);
+                entry.warm    = 0;
+                entry.failed  = false;
+                entry.covered = SIZE_MAX;
+            }
         }
 
         if (max_nnodes_raised || n_subgraphs > backend_ctx->max_subgraphs) {
@@ -5966,6 +6038,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 backend_ctx->tg_free_entry(*tge);
                 tge->runs    = runs;
                 tge->covered = n_cap;
+                tge->n_sub   = backend_ctx->n_subgraphs;
 
                 // Generation at capture start: scratch allocated during the
                 // capture run belongs to this generation; a bump *during*

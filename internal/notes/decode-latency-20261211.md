@@ -240,3 +240,27 @@ replies keep paying.
   buffer rotates two containers for per-device views of external views (stc_compute[2]); a rebuild for graph B drops
   graph A's views, so reusing A afterwards finds them missing. Needs per-graph view/split state in the meta backend
   before per-shape reuse can work.
+
+### Per-shape schedulers + token-graph fast replay (follow-up)
+- LLAMA_SCHED_PER_SHAPE=1 (needs LLAMA_GRAPH_RES_PER_SHAPE=1): one ggml_backend_sched per decode shape (<= 8 tokens,
+  keyed on the gf_res_prev slot), so a width flip is a graph reuse instead of a rebuild. The earlier abort is fixed
+  in the meta backend: a lookup that misses a per-lane slice (dropped by the stc_compute rotation) re-creates it from
+  the tensor (ggml_backend_meta_buffer_simple_tensor).
+- GGML_META_TG_FAST=1: a uid that differs from the last split one replays its complete token-graph capture directly
+  instead of re-splitting first (single stage only). Captures are dropped when the meta temp buffers grow.
+- Output-identical: temp-0 acceptance counts match the stock runs exactly in every config (3136/4763 at depth 2 etc.).
+
+| config (both on unless noted) | tg 2K | chat t0 | chat t0.7 |
+|---|---|---|---|
+| depth 2, stock | 81.2 | 73.5 | 70.1 |
+| depth 2, per-shape sched only | 81.9 | 74.6 | 71.2 |
+| depth 2 | **82.1** | **75.5** | **72.4** |
+| depth 3 | **90.1** | 69.7 | 67.1 |
+| depth 3, per-shape sched only | 89.4 | 69.0 | 65.0 |
+| depth 4 | 74.8 | 55.5 | 50.0 |
+| depth 3, p_min 0.7 | 74.4 | 41.0 | 42.4 |
+| depth 3, p_min 0.5 | 79.1 | 48.3 | 45.0 |
+
+Depth 3 loses on chat because of acceptance there, not rebuild overhead. Per-token p_min stays slow: about ten
+shapes rotate per KV padding step, each paying two uncaptured runs plus a capture. A round-level depth switch
+(depth 3 while recent rounds accept everything, else 2) would keep two shapes per context.
