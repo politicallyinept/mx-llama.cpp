@@ -325,8 +325,14 @@ bool ggml_cuda_q8_yield_eligible(const ggml_tensor * t) {
 // indexing (2 uint4 per sub-block) has no MXFP4 equivalent. MXFP4 reaches the GEMM
 // for every token count instead, so it must not be offered the fusion.
 bool ggml_cuda_repack_mmv_fusion_supported(const ggml_tensor * src0) {
+    // Q4_0 (the dense fused dispatch has its own branch): Qwen3.8-27B Q4_0 decode, gate/up/SwiGLU in one launch;
+    // GGML_CUDA_REPACK_Q4_0_FUSION=0 keeps three
+    static const bool q4_0 = [] {
+        const char * env = getenv("GGML_CUDA_REPACK_Q4_0_FUSION");
+        return env == nullptr || atoi(env) != 0;
+    }();
     const ggml_tensor * t = src0->view_src != nullptr ? src0->view_src : src0;
-    return (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_MXFP4) &&
+    return (t->type == GGML_TYPE_Q8_0 || t->type == GGML_TYPE_MXFP4 || (q4_0 && t->type == GGML_TYPE_Q4_0)) &&
            ggml_cuda_repack_mul_mat_should_fire(src0);
 }
 

@@ -1503,6 +1503,11 @@ void ggml_cuda_mul_mat_vec_repacked_fused(ggml_backend_cuda_context & ctx,
                 w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
                 nullptr, 1, 0, 0, 0,
                 w_gate, x_bias_s, gate_bias_s, glu_op);
+        } else if (src0->type == GGML_TYPE_Q4_0) {
+            mul_mat_vec_rp<GGML_TYPE_Q4_0, 16, 16, false, 64, true><<<grid, 1024, 0, stream>>>(
+                w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01,
+                nullptr, 1, 0, 0, 0,
+                w_gate, x_bias_s, gate_bias_s, glu_op);
         } else {
             if (rp_q8_0_restyle_on()) {
                 mul_mat_vec_q8_0_repacked8<2, true><<<dim3((unsigned) ne01), dim3(64, 2), 0, stream>>>(

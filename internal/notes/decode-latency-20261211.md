@@ -131,3 +131,16 @@ Per token its kernels cost ~150 us less than the preset path (fused gate/up mmvq
 The qwen4-tp2 preset does not set GGML_CUDA_MOE_SHE, so nothing changes by default.
 Also measured: Qwen4 bartowski Q4_0 with today's Q4_0 stack is no faster than Q8_0 (decode +1%, prefill equal; kernel
 time 9.74 vs 10.00 ms/token, the matvecs latency-bound and MOE_DEC8 Q8_0-only) at KL 0.17 vs Q8_0: stay on Q8_0.
+
+## Qwen3.8-27B dense, two cards (-sm tensor, -b/-ub 4096, f16 KV)
+Baselines (decode at 2K / chat / pp2048): Q8_0 37.2 / 37.3 / 620; Q4_0 repacked (production default) 48.4 / 48.7 / 604;
+Q4_0 canonical 46.9 / 47.0 / 609. Q4_0 vs Q8_0: KL 0.043, 119/2026 top-1 flips (much closer than the MoE models' 0.17).
+Per token (profiled): Q8_0 27.8 ms, its matvecs 20.1 ms at ~720 GB/s; Q4_0 21.5 ms, the repacked matvec ~640 GB/s;
+both carry ~7.5 ms of everything else: 1818 kernels per token, ~1300 of them small (allreduce 2.3-2.7 ms, quantize
+1.0, norms 1.1, adds and GLUs 1.4). Quartz plain decode on the Q8_0 file was ~50 t/s.
+- The Qwen4 fusion knobs (TP_AR_LL=2, Q8_PRODUCE, MM_SCALE, META_FUSION_DEPS, GDN_CONV_DEC, FA_SEL): +1% (Q4_0
+  49.1, Q8_0 37.6), KL 0.002: they mostly do not match this graph.
+- Repacked Q4_0 dense gate/up + SwiGLU in one launch (the fused dense dispatch had no Q4_0 branch and the admission
+  excluded it): 48.5 -> 50.0 decode, 48.7 -> 50.2 chat, bit-identical. GGML_CUDA_REPACK_Q4_0_FUSION=0 keeps three.
+- Q8_PRODUCE skips repacked consumers and only HC producers call it: the add + rms_norm + quantize and the GLU +
+  quantize producers for this graph do not exist yet.
