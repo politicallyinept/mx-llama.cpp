@@ -337,3 +337,16 @@ The two extra allreduces per drafted token cost less than the halved block reads
   re-created on mismatch (address reuse across rebuilt graph results).
 - Neither, nor GGML_META_STC_EPOCH=1, nor all three together stop the abort (LLAMA_SCHED_PER_SHAPE=2 +
   LLAMA_MTP_DEPTH_LO=2 still dies within ~6 chat requests). Open.
+
+### Quick probe: DFlash2 drafter on 27B Q4_0 (Qwen3.8-27B-DFlash2-Q4_K_M, --spec-type draft-dflash2)
+Same harness, per-shape sched + fast replay, no DFlash-specific tuning:
+
+| n-max | tg 2K | chat t0 | chat t0.7 | acceptance | mean len |
+|---|---|---|---|---|---|
+| 7 | 85.7 | 42.9 | 38.7 | 0.343 | 3.31 |
+| 4 | 78.5 | 52.3 | 46.3 | 0.495 | 2.99 |
+
+Longer accepted runs than MTP (3.31 vs 2.27 tokens/round) and near MTP's best at 2K (86.8), but chat is roughly half
+of MTP's 78: the selector truncates the block at varying lengths, so the target's verify width varies every round,
+the same rebuild/warm-up penalty that sinks adaptive MTP depth (target per-shape schedulers are still unsafe).
+Worth revisiting once the target can keep a graph per verify width.
