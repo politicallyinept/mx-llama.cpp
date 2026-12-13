@@ -175,3 +175,8 @@ per weight block, and three 5120-wide columns (17 KB) spill the 16 KB L1 (the ga
   ms). Repacked Q8_0 (REPACK_Q8_0=1, STOCK_ACC=0) with the staged path (GGML_CUDA_RP_NC_LDS_Q8=1, default off): tg
   at 2K 50.1 -> 51.5, chat 46.5 -> 45.8: not a win, the canonical Q8_0 path stays.
 - MTP status (2x MI50, chat temp 0): Q4_0 59.1 -> 66.6 (plain 50.2: +33%), Q8_0 46.6 (plain 37.3: +25%).
+- MTP head bug: the catch-up decode after each verify (process_decode, batch logits all 0) built the qwen35/qwen35moe
+  MTP graph with n_outputs == 0, where the 0-size out_ids is skipped, so the 248k-row LM head ran over every catch-up
+  row and was discarded (~1 ms of a ~41 ms Q4_0 round). The head is now not built without output rows. Same output
+  (acceptance counts identical). 27B TP2 MTP: Q4_0 chat 66.6 -> 69.5, tg at 2K 68.3 -> 77.3; Q8_0 chat 46.6 -> 47.9,
+  tg at 2K 50.1 -> 54.3 (one lane pair each).

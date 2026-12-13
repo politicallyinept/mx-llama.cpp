@@ -692,6 +692,14 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
 
+    // no output rows (the MTP catch-up decode: batch logits all 0): no LM head. Without this the head ran over every
+    // row, since a 0-size out_ids is skipped above: a full-vocab projection per accepted token, every round, discarded
+    // (Qwen3.8-27B TP2: ~1 ms of a ~41 ms round)
+    if (n_outputs == 0) {
+        ggml_build_forward_expand(gf, cur);
+        return;
+    }
+
     if (inp_out_ids) {
         cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     }
