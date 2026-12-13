@@ -945,6 +945,44 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
     const bool    work_ok   = n_blocks >= RP_NC_MIN_ACCUM * RP_NC_LANES_WIDE;
     const bool    lanes16_ok = work_ok && (ne01 + 31) / 32 >= min_grid;
     const bool    lanes32_ok = work_ok && (ne01 +  7) /  8 >= min_grid;
+    // activations staged in LDS for 2-4 columns (q8_1 activations, while they fit): see mul_mat_vec_repacked_nc_lds.
+    // GGML_CUDA_RP_NC_LDS=0 reads them from global memory as before. Same launch shapes as the rules below.
+    // GGML_CUDA_RP_NC_LDS (default 3): 16 lanes to a row, 64 rows to a 1024-thread block when the grid keeps 2 blocks per
+    // CU, else 32 rows to a 512-thread block, else the global-memory shapes below; 1 forces 32 rows, 2 forces 64 rows,
+    // 0 is off. The staging copy is per block, so it needs many rows per block (8-row blocks copied more activation
+    // bytes than they read weights). Qwen3.8-27B Q4_0 MTP verify, 8704 x 5120 per card: 3 columns 68 -> 46 us,
+    // 2 columns 73 -> 43 us.
+    static const int nc_lds = [] { const char * e = getenv("GGML_CUDA_RP_NC_LDS"); return e ? atoi(e) : 3; }();
+    const size_t nc_shm = (size_t) ne11 * xs * sizeof(block_q8_1);
+    const bool rows64_ok = (ne01 + 63) / 64 >= min_grid, rows32_ok = (ne01 + 31) / 32 >= min_grid;
+    const int  nc_rows = nc_lds == 2 ? 64 : nc_lds == 1 ? 32 : rows64_ok ? 64 : rows32_ok ? 32 : 0;
+    if (nc_lds > 0 && nc_rows > 0 && !U4ACT && !U4P8 && !U4Q41 && ne11 >= 2 && ne11 <= 4 && nc_shm <= 48*1024 && work_ok &&
+            (nc_rows == 64 ? rows64_ok || nc_lds == 2 : rows32_ok || nc_lds == 1)) {
+#define RP_NC_L(R, NWV, NC) mul_mat_vec_repacked_nc_lds<R, NWV, NC, 1, 16, WT><<<dim3((ne01 + R - 1)/R), NWV*64, nc_shm, stream>>>( \
+            w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys)
+#define RP_NC_LW(NC) if (nc_rows == 64) { RP_NC_L(64, 16, NC); } else { RP_NC_L(32, 8, NC); }
+        switch (ne11) {
+            case 2:  RP_NC_LW(2); break;
+            case 3:  RP_NC_LW(3); break;
+            default: RP_NC_LW(4); break;
+        }
+#undef RP_NC_LW
+#undef RP_NC_L
+        return;
+    }
+    // GGML_CUDA_RP_NC_GEOM (2 and 3 columns, A/B sweep): 0 the shape rules above; 1: 64 lanes x 16 rows (1024 threads,
+    // the single-column kernel's shape); 2: 64 lanes x 8 rows; 3: 64 lanes x 4 rows; 4: 32 lanes x 16 rows
+    static const int nc_geom = [] { const char * e = getenv("GGML_CUDA_RP_NC_GEOM"); return e ? atoi(e) : 0; }();
+    if (nc_geom > 0 && (ne11 == 2 || ne11 == 3)) {
+#define RP_NC_G(R, NWV, NC, L) mul_mat_vec_repacked_nc<R, NWV, NC, 1, L, WT, U4ACT, U4P8, false, U4Q41, SUMW><<<dim3((ne01 + R - 1)/R), NWV*64, 0, stream>>>( \
+            w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys)
+#define RP_NC_GW(NC) switch (nc_geom) { case 1: RP_NC_G(16, 16, NC, 64); break; case 2: RP_NC_G(8, 8, NC, 64); break; \
+            case 3: RP_NC_G(4, 4, NC, 64); break; default: RP_NC_G(16, 8, NC, 32); break; }
+        if (ne11 == 2) { RP_NC_GW(2) } else { RP_NC_GW(3) }
+#undef RP_NC_GW
+#undef RP_NC_G
+        return;
+    }
     switch (ne11) {
         case 2: {
             if (lanes16_ok) {

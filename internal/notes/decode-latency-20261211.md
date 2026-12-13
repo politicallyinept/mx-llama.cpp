@@ -154,3 +154,17 @@ both carry ~7.5 ms of everything else: 1818 kernels per token, ~1300 of them sma
 - Where the 27B decode time is: ~400 weight mat-vecs per token at 640-720 GB/s (~13 ms of 20 on Q4_0), the rest small
   kernels and two allreduces per layer. The 41 Q8_0/Q6_K/Q4_1 mat-vecs of the Q4_0 file run at ~640 GB/s, the 96 f32
   ssm alpha/beta mat-vecs (5120x24 per card) at ~50 GB/s, latency-bound (~1 ms/token).
+
+## Qwen3.8-27B MTP (draft-mtp, n-max 2, two cards)
+Before: chat Q8_0 46.7 (plain 37.3, +25%), Q4_0 59.1 (plain 50.2, +18%); acceptance 0.66-0.68, ~2.36 tokens a round,
+like quartz (2.35-2.73), but a round cost ~1.9x a plain step against quartz's ~1.3x. One Q4_0 round (profiled, ~41 ms):
+verify of 3 tokens 33.9 ms (82%; a plain step is 21.5), three MTP head passes ~4.5 ms (each mostly the 248k-row Q6_K
+output head), gaps ~2.5 ms. In the verify the repacked narrow-batch mat-vec (mul_mat_vec_repacked_nc, 2-3 columns)
+took ~3x the single-column time: the lanes read every column's activation blocks from global memory, 36 B per column
+per weight block, and three 5120-wide columns (17 KB) spill the 16 KB L1 (the gate/up mat-vec ran at ~370 GB/s).
+- mul_mat_vec_repacked_nc_lds: all columns' activations staged in LDS per block, 16 lanes to a row, 64 rows to a
+  1024-thread block (32 rows / 512 threads when the grid would drop under 2 blocks per CU), widths 2-4, q8_1
+  activations (GGML_CUDA_RP_NC_LDS, default 3 = adaptive; 0 off). 8-row blocks were slower: the per-block copy then
+  exceeds the weight bytes. Launch shape sweep without LDS (GGML_CUDA_RP_NC_GEOM 1-4): no better than the current rules.
+  8704 x 5120 per card: 3 columns 68 -> 46 us, 2 columns 73 -> 43 us; nc total in the profile window 625 -> 487 ms.
+  Q4_0 MTP: chat 59.2 -> 66.4, tg at 2K 61.9 -> 68.3 (both lane orientations), acceptance 0.659 -> 0.674.

@@ -2512,6 +2512,28 @@ static __global__ void mul_mat_vec_repacked_nc(
         GGML_GLU_OP_REGLU, 0);
 }
 
+// The same narrow-batch mat-vec with every column's activation blocks staged in LDS first (GGML_CUDA_RP_NC_LDS). The
+// lanes otherwise read 36 B of activations per column for every weight block from global memory: one 5120-wide column
+// is 5.8 KB and stays in the 16 KB L1, three are 17 KB and spill to L2 (Qwen3.8-27B Q4_0 MTP verify, 3 columns: the
+// gate/up mat-vec ran at ~370 GB/s against ~660 GB/s for one column). q8_1 activations only (no u4 variants).
+template <int ROWS, int NWAVES, int NCOLS, int RPL, int LANES, ggml_type WT>
+__launch_bounds__(NWAVES * 64)
+static __global__ void mul_mat_vec_repacked_nc_lds(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
+        float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
+        const uint32_t xs, const uint32_t ys) {
+    extern __shared__ int nc_lds[];
+    const int n = NCOLS * (int) xs * (int) (sizeof(block_q8_1) / sizeof(int));
+    const int * src = (const int *) xq;
+    for (int i = threadIdx.x; i < n; i += NWAVES * 64) {
+        nc_lds[i] = src[i];
+    }
+    __syncthreads();
+    mul_mat_vec_repacked_nc_impl<ROWS, NWAVES, NCOLS, RPL, false, LANES, WT>(
+        wbase, (const block_q8_1 *) nc_lds, y, ne0, ne1, xs, ys, nullptr, nullptr, nullptr,
+        GGML_GLU_OP_REGLU, 0);
+}
+
 // taskJ2 (port of ruquant 82c73b5 rq_q8_nc): the Q8_0 narrow-batch mat-vec at widths
 // 4..8 with each step's activation blocks staged in LDS once per workgroup.
 // mul_mat_vec_repacked_nc<2, 1, T, 2, 64, Q8_0> loads every token's activation block
