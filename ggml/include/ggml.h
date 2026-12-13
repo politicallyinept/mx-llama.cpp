@@ -2798,6 +2798,10 @@ extern "C" {
     //   byte-identical data-movement or layout choice additionally gated on its own
     //   structural matcher, so the mislabel is semantically sloppy but output-neutral.
 #define GGML_CGRAPH_FLAG_SPEC_VERIFY 0x00000001u
+    //   GGML_CGRAPH_FLAG_MTP_DRAFT: the graph belongs to an MTP draft context (catch-up and
+    //   draft steps). Its outputs only steer speculation - the target verifies every token -
+    //   so a backend may trade precision for speed on it (GGML_CUDA_W4A4_DRAFT).
+#define GGML_CGRAPH_FLAG_MTP_DRAFT   0x00000002u
 
     GGML_API void                 ggml_cgraph_set_flags(struct ggml_cgraph * cgraph, uint32_t flags);
     GGML_API uint32_t             ggml_cgraph_get_flags(const struct ggml_cgraph * cgraph);

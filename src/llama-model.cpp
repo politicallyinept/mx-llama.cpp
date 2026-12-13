@@ -2581,7 +2581,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
-        if (il >= (int) hparams.n_layer()) {
+        // LLAMA_MTP_REPACK=1: repack the MTP block like the trunk. Needed for the W4A4
+        // draft path (GGML_CUDA_W4A4_DRAFT), which only exists on repacked weights.
+        static const bool mtp_repack = [] { const char * e = getenv("LLAMA_MTP_REPACK"); return e != nullptr && atoi(e) != 0; }();
+        if (il >= (int) hparams.n_layer() && !mtp_repack) {
             return {dev, &pimpl->gpu_buft_list_plain.at(dev)};
         }
         return {dev, &pimpl->gpu_buft_list.at(dev)};

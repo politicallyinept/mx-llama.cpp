@@ -947,6 +947,11 @@ void llama_context::sched_switch(int key) {
     }
     const size_t cur = (size_t) (sched_key + 1);
     const size_t nxt = (size_t) (key + 1);
+    // with pipeline parallelism the active scheduler's graph may still be running;
+    // its successor reads the same memory (KV cache, recurrent state), so drain first
+    if (cparams.pipeline_parallel && sched) {
+        ggml_backend_sched_synchronize(sched.get());
+    }
     sched_park[cur]       = std::move(sched);
     sched_park_owner[cur] = gf_res_prev_active;
     if (!sched_park[nxt]) {
@@ -2334,6 +2339,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             const char * e2 = getenv("LLAMA_GRAPH_RES_PER_SHAPE");
             return e != nullptr && atoi(e) != 0 && e2 != nullptr && atoi(e2) != 0;
         }();
+        // Not with pipeline parallelism (the target under -sm tensor): the meta
+        // backend can drop the per-lane views of an older graph, and re-creating
+        // them is wrong for the recurrent rollback-cache views (empty slices ->
+        // get_rows launch failure). The MTP drafter, which only flips between
+        // catch-up and draft shapes, is unaffected.
         if (s_sched_per_shape && !cparams.pipeline_parallel) {
             sched_switch(ubatch.n_tokens <= 8 ? gf_res_slot(ubatch.n_tokens) : -1);
         }
@@ -2423,7 +2433,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             }
 
             ggml_cgraph_set_flags(gf,
-                (all_outputs && ubatch.n_tokens > ubatch.n_seqs) ? GGML_CGRAPH_FLAG_SPEC_VERIFY : 0u);
+                ((all_outputs && ubatch.n_tokens > ubatch.n_seqs) ? GGML_CGRAPH_FLAG_SPEC_VERIFY : 0u) |
+                (cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? GGML_CGRAPH_FLAG_MTP_DRAFT : 0u));
 
         }
 

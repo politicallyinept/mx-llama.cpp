@@ -75,6 +75,10 @@ inline bool ggml_cuda_repack_fused_nc_ok(const ggml_tensor *, const ggml_tensor 
     return false;
 }
 
+inline bool ggml_cuda_w4a4_draft_active(const ggml_backend_cuda_context &, const ggml_tensor *) {
+    return false;
+}
+
 inline void ggml_cuda_mul_mat_vec_repacked_fused_nc(
         ggml_backend_cuda_context &, const ggml_tensor *, const ggml_tensor *, ggml_tensor *,
         const ggml_cuda_mm_fusion_args_host *) {
@@ -90,6 +94,9 @@ ggml_backend_buffer_type_t ggml_backend_cuda_repack_buffer_type(int device);
 bool ggml_cuda_repack_tensor_supported(const ggml_tensor * t);
 
 bool ggml_cuda_repack_fused_nc_ok(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+// GGML_CUDA_W4A4_DRAFT: true when this Q4_0 mat-mul belongs to an MTP draft graph that takes the
+// W4A4 u4-activation path; the q8_1-activation fusions must step aside so the draft runs W4A4 throughout.
+bool ggml_cuda_w4a4_draft_active(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0);
 void ggml_cuda_mul_mat_vec_repacked_fused_nc(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
         ggml_tensor * dst, const struct ggml_cuda_mm_fusion_args_host * fusion);
 bool ggml_cuda_repack_mul_mat_should_fire(const ggml_tensor * src0);

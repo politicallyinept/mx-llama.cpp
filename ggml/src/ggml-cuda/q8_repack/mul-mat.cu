@@ -116,6 +116,19 @@ static bool ggml_cuda_no_gemm_chunk(void) {
     return v;
 }
 
+// GGML_CUDA_W4A4_DRAFT=1: MTP draft graphs (GGML_CGRAPH_FLAG_MTP_DRAFT) take the
+// W4A4 u4-activation path at every batch width, past the GGML_CUDA_W4A4_MIN_TOKENS
+// floor. The floor exists because u4 activations lose to q8_1 at narrow widths on
+// the target; a draft only steers speculation, so its precision is a free variable.
+static bool w4a4_draft_on(const ggml_backend_cuda_context & ctx) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_W4A4_DRAFT"); return e != nullptr && atoi(e) != 0; }();
+    return on && (ctx.cgraph_flags & GGML_CGRAPH_FLAG_MTP_DRAFT) != 0;
+}
+
+bool ggml_cuda_w4a4_draft_active(const ggml_backend_cuda_context & ctx, const ggml_tensor * src0) {
+    return src0->type == GGML_TYPE_Q4_0 && w4a4_draft_on(ctx) && !ggml_cuda_w4a4_skip(src0->name);
+}
+
 void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     GGML_ASSERT(src1->type == GGML_TYPE_F32);
@@ -322,7 +335,7 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
         // Width floor: below the floor this call runs the stock q8_1 activation
         // path (see w4a4_min_tokens above). min_tokens<=0 (default) => always
         // true => shipped gate behavior unchanged.
-        && (w4a4_min_tokens <= 0 || ne11 >= w4a4_min_tokens);
+        && (w4a4_min_tokens <= 0 || ne11 >= w4a4_min_tokens || w4a4_draft_on(ctx));
     // Mode semantics are EXCLUSIVE here: per-8 u4p is gate-2-only, per-16
     // u4x16 is gate-3-only — neither may fire at mode 4 (gate 4 = gate-1
     // per-32 Q4_0 semantics + Q4_1 u4).

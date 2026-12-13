@@ -281,3 +281,21 @@ VRAM: +~340 MiB per card at TP2. Same-run A/B, per-shape sched + fast replay on 
 | depth 3, Q4_0 head | 88.8 | 70.9 | 66.1 | 0.551 | 4.83 ms |
 
 Acceptance is unchanged; the draft step is 0.3-0.4 ms faster. Depth 3 moves are within lane noise (lanes swapped).
+
+### Round-level draft depth, repacked drafter, all-int4 drafter (27B Q4_0 + Q4_0 draft head, per-shape sched + fast replay)
+- LLAMA_MTP_DEPTH_LO=<d> (common/speculative.cpp): draft n_max after a round where every draft was accepted, else d.
+  Works as a policy (mean len 2.42 vs 2.27) but is slow: 3:2 gave chat 56.7 vs 76.0. The target's verify width
+  alternates and the target gets no per-shape scheduler (it runs pipeline_parallel); with one scheduler every flip
+  rebuilds the 6279-node graph (1073 rebuilds vs 80, 2-4 ms each). Enabling per-shape schedulers for the target
+  aborts in get_rows (invalid configuration): after the meta compute-container rotation, re-created slices of the
+  recurrent rollback-cache views (cache_spk_l*) come back empty on every lane. Needs per-graph view lifetimes in the
+  meta backend; the target stays excluded (comment in process_ubatch). Opt-in, off by default.
+- LLAMA_MTP_REPACK=1: repack the MTP block like the trunk (it was kept canonical on the assumption that repacked is
+  slower at draft width; it is not). Draft call 3.27 -> 2.82 ms, acceptance unchanged (3131 vs 3132 of ~4770);
+  tg 2K 82.7 -> 83.8, chat 76.3 -> 77.6, chat t0.7 72.8 -> 74.3.
+- GGML_CUDA_W4A4_DRAFT=1 (with LLAMA_MTP_REPACK=1): graphs of an MTP context carry GGML_CGRAPH_FLAG_MTP_DRAFT; their
+  Q4_0 mat-muls take the W4A4 u4-activation kernels at every width (past GGML_CUDA_W4A4_MIN_TOKENS) and the q8_1
+  fusions step aside. GGML_CUDA_W4A4_DRAFT_DEBUG=1 prints where each draft mat-mul goes: all 9 draft weights ran u4.
+  Draft call 2.88 ms (int8 repacked 2.82), acceptance 0.652 vs 0.656; tg 2K 84.2 vs 82.3, chat 78.1 vs 75.8,
+  chat t0.7 73.2 vs 72.6 (vs its own baseline lane). Same speed as the int8 repacked drafter within noise: draft
+  steps are weight-read bound, and the u4 decode kernel is a plain 2-row/64-lane shape, not the tuned slice.

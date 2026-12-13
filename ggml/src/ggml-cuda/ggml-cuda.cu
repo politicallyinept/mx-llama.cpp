@@ -4426,6 +4426,20 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_rms_norm_back(ctx, dst);
             break;
         case GGML_OP_MUL_MAT: {
+                // GGML_CUDA_W4A4_DRAFT_DEBUG=1: once per weight, where each MTP draft mat-mul is routed.
+                static const bool draft_dbg = [] { const char * e = getenv("GGML_CUDA_W4A4_DRAFT_DEBUG"); return e != nullptr && atoi(e) != 0; }();
+                if (draft_dbg && (ctx.cgraph_flags & GGML_CGRAPH_FLAG_MTP_DRAFT)) {
+                    static std::mutex mu;
+                    static std::set<std::string> seen;
+                    std::lock_guard<std::mutex> lock(mu);
+                    if (seen.insert(dst->src[0]->name).second) {
+                        const ggml_tensor * w = dst->src[0];
+                        fprintf(stderr, "[w4a4-draft] %s type=%s buft=%s ne11=%lld repack=%d u4=%d\n", w->name, ggml_type_name(w->type),
+                            w->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)) : "none",
+                            (long long) dst->src[1]->ne[1], (int) ggml_cuda_repack_mul_mat_should_fire(w),
+                            (int) ggml_cuda_w4a4_draft_active(ctx, w));
+                    }
+                }
                 const bool scale_folded = ggml_cuda_mul_mat(ctx, dst->src[0], dst->src[1], dst);
                 if (ggml_get_src_scale(dst, 0) != NULL && !scale_folded) {
                     ggml_cuda_op_mul_mat_scale(ctx, dst);
@@ -7771,6 +7785,7 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
                 ggml_cuda_repack_fused_nc_ok(src0, src1, glu) && ggml_cuda_repack_fused_nc_ok(gate->src[0], src1, glu);
             if (ggml_cuda_repack_mul_mat_should_fire(src0) &&
                 ggml_cuda_repack_mul_mat_should_fire(gate->src[0]) &&
+                !ggml_cuda_w4a4_draft_active(*cuda_ctx, src0) &&
                 fusion_types_ok &&
                 ggml_cuda_repack_fusion_glu_ok(glu) &&
                 (dense_nc || ggml_cuda_repack_mmv_fusion_width_ok(
@@ -8031,6 +8046,7 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         // above guarantees the bias matches the mm output layout the host expects.
         if (ggml_cuda_repack_mmv_fusion_supported(src0) &&
             ggml_cuda_repack_mmv_fusion_width_ok(mm_node->ne[1], false, src0->type) &&
+            !ggml_cuda_w4a4_draft_active(*cuda_ctx, src0) &&
             ids == nullptr && mm_node->ne[1] == 1) {
             ggml_cuda_mul_mat_vec_repacked_fused(*cuda_ctx, src0, src1, bias_node, &fusion_data);
             fused_mul_mat_vec = true;

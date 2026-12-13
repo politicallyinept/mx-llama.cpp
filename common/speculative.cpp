@@ -2865,6 +2865,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // Row 0 corresponds to the sampled token, row N to the Nth accepted draft token.
     std::vector<std::vector<float>> verify_h;
     std::vector<int32_t> verify_h_rows;
+    // LLAMA_MTP_DEPTH_LO=<d>: round-level draft depth. After a round in which the
+    // target accepted every drafted token the next round drafts up to n_max; after
+    // any rejection it drafts up to d. Unlike p_min this keeps two verify widths
+    // per context (d+1 and n_max+1), so the shape-keyed graph reuse and token-graph
+    // captures stay warm. 0/unset: always n_max.
+    int                  depth_lo = [] { const char * e = getenv("LLAMA_MTP_DEPTH_LO"); return e ? std::max(0, atoi(e)) : 0; }();
+    std::vector<int32_t> depth_cur;
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -3039,6 +3046,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
+        depth_cur.assign(n_seq, 0);
 
         disabled.assign(n_seq, false);
         // Non-finite draft probabilities mean the MTP hidden carry is invalid; fall back to target-only decode.
@@ -3703,7 +3711,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(q_dist.begin(), q_dist.end());
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                const int n_lim = (depth_lo > 0 && depth_lo < params.n_max && depth_cur[seq_id] > 0) ? depth_cur[seq_id] : params.n_max;
+                if (n_lim <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -3764,6 +3773,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         const int32_t n_rows = verify_h_rows[seq_id];
         if (n_rows <= 0) {
             return;
+        }
+
+        if (depth_lo > 0) {
+            // every drafted token accepted -> go deep, else shallow
+            depth_cur[seq_id] = (n_rows > 1 && n_accepted >= n_rows - 1) ? params.n_max : depth_lo;
         }
 
         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
