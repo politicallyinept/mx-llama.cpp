@@ -1,4 +1,5 @@
 #include "mmvq.cuh"
+#include "mmvq-q8nc.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1355,6 +1356,17 @@ static void mul_mat_vec_q_switch_ncols_dst(
             stride_channel_x, stride_channel_y, stride_channel_dst,
             ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
         return;
+    }
+
+    // gfx906, Q8_0 at 2-4 columns (dense MTP verify): the LDS-staged kernel in mmvq-q8nc.cu, when it takes the shape
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (!has_ids && nchannels_dst == 1 && nsamples_dst == 1 && ncols_dst >= 2 && ncols_dst <= 4 &&
+                !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up &&
+                fusion.out_scale == 1.0f &&
+                ggml_cuda_mmvq_q8nc(vx, vy, dst, fusion.gate, fusion.glu_op, ncols_x, nrows_x, ncols_dst, stride_row_x,
+                                    stride_col_y, stride_col_dst, stream)) {
+            return;
+        }
     }
 
     switch (ncols_dst) {

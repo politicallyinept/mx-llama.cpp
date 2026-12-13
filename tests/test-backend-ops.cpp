@@ -13653,6 +13653,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
+    // q8_0 at 2-4 columns on the gfx906 LDS-staged mat-vec (mmvq-q8nc.cu): Qwen3.8-27B per-lane shapes, a ragged M
+    for (int n : {2, 3, 4}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 8704, n, 5120, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 5120, n, 8704, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 4001, n, 4096, {1, 1}, {1, 1}));
+    }
     // q4_0 on the gfx906 dense tile GEMM (K % 256 == 0, N >= 32, M >= 128): Flash-Next per-lane shapes, and a ragged M / N
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 2560, 512, 2560, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 320, 256, 10240, {1, 1}, {1, 1}));
@@ -15227,6 +15233,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool with_bias : {false, true}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 32, 256,
             false, 1, 1, false, with_bias, false, true, {1, 1}));
+    }
+    // q8_0 gate/up + GLU at 2-4 columns on the gfx906 LDS-staged mat-vec (mmvq-q8nc.cu), single batch
+    for (int n : {2, 3, 4}) {
+        for (ggml_glu_op op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU}) {
+            test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q8_0, op, 8704, n, 5120,
+                false, 1, 1, false, false, true, false, {1, 1}));
+        }
     }
     test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_F8_E4M3, GGML_GLU_OP_SWIGLU, 16, 32, 256,
         false, 1, 1, false, false, false, true, {2, 1}));

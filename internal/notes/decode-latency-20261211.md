@@ -180,3 +180,8 @@ per weight block, and three 5120-wide columns (17 KB) spill the 16 KB L1 (the ga
   row and was discarded (~1 ms of a ~41 ms Q4_0 round). The head is now not built without output rows. Same output
   (acceptance counts identical). 27B TP2 MTP: Q4_0 chat 66.6 -> 69.5, tg at 2K 68.3 -> 77.3; Q8_0 chat 46.6 -> 47.9,
   tg at 2K 50.1 -> 54.3 (one lane pair each).
+- Canonical Q8_0 at 2-4 columns with LDS-staged activations (mmvq-q8nc.cu, GGML_CUDA_MMVQ_Q8NC=1, default off): passes
+  test-backend-ops (plain and gate+SwiGLU/GeGLU) but is no faster than the stock mmvq on 27B Q8_0 MTP (matvec time 1420
+  vs 1395 ms in the profile window; the 8704 x 5120 gate/up at 3 columns 131 us, ~360 GB/s: canonical 34-byte blocks
+  are only 2-byte aligned, and Q8_0's activations are no larger than its weights). Decode at 2K 54.5 -> 53.0.
+- MTP status (2x MI50, n-max 2): Q4_0 chat 69.5, tg at 2K 77.3 (plain 50.2); Q8_0 chat 47.9, tg at 2K 54.3 (plain 37.3).
