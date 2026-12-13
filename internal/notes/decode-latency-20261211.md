@@ -196,3 +196,15 @@ per weight block, and three 5120-wide columns (17 KB) spill the 16 KB L1 (the ga
   ~2.4-2.7 tokens a round at ~1.2x a plain step. Ours: ~2.36 tokens at ~1.7x. The verify pass is the gap.
 - Fewer sync points per layer: the 2 allreduces per layer are inherent to the TP split; replicating the mixer to drop
   one would save ~1.2 ms of allreduce per token but add ~2.2 GB of weight reads per card (~3 ms). Not pursued.
+
+## 27B Q4_0 MTP verify: where the 3-row pass costs more than a plain step
+Profiled, 3-row verify 28.7 ms vs plain step 21.1: mat-vecs +4.7 ms, other small kernels +1.6 (193 get_rows + 192
+buffer copies per verify: the GDN rollback snapshots, 4 per SSM layer, mostly rocprof-inflated tiny kernels), allreduce
++1.0 (3 rows of payload), GDN +0.3. The staged mat-vecs ran at ~535 GB/s: 8704 rows x 16 lanes is ~1.13 row-slices
+per lane slot of the 60 CUs, so the last round of blocks ran nearly empty.
+- Staged shape sweep (GGML_CUDA_RP_NC_SHAPE): 32 rows x 32 lanes best (staged total 491 -> 435 ms in the profile
+  window); 64 lanes is pathological for the fused kernel (690 us/call). Now the default for both staged kernels.
+- The staging floor lowered to half a 32-row block per CU (rows >= 960): attn_gate (3072 rows per card) and the like
+  now stage too (staged total 435 -> 417 ms).
+- End to end, 27B Q4_0 MTP n-max 2: chat 69.5 -> 74.0-74.9, tg at 2K 77.3 -> 81.7 (the floor is most of it; 32x32 vs
+  64x16 ~1% at 2K). Plain Q4_0 decode is 50: MTP now +48% chat, +63% at 2K.

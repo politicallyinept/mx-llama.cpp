@@ -17,8 +17,9 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         float * dst_d, int64_t ne00, int64_t ne01, int64_t ne11,
         cudaStream_t stream, bool u4act = false, uint32_t dst_s1 = 0,
         bool u4p8 = false, bool u4x16 = false, bool u4q41 = false);
-// GGML_CUDA_RP_NC_SHAPE (sweep switch for the staged 2-4 column mat-vecs): 0 the adaptive rows (64 or 32 rows, 16 lanes),
-// 1: 32 rows x 16 lanes, 2: 64 x 16, 3: 32 rows x 32 lanes, 4: 16 rows x 32 lanes
+// GGML_CUDA_RP_NC_SHAPE (sweep switch for the staged 2-4 column mat-vecs): 0 = 32 rows x 32 lanes (1024 threads; the
+// sweep's best on 27B Q4_0 and Q8_0: 32 lanes split each row's K loop finer, so the work spreads evenly over the CUs),
+// 1: 32 rows x 16 lanes, 2: 64 x 16, 3: 32 rows x 32 lanes, 4: 16 rows x 32 lanes, 5: 16 rows x 64 lanes, 6: 8 x 64
 static int rp_nc_shape() {
     static const int v = [] { const char * e = getenv("GGML_CUDA_RP_NC_SHAPE"); return e ? atoi(e) : 0; }();
     return v;
@@ -845,7 +846,9 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
     const int64_t nc_min_grid = 2LL * nc_nsm;
     const bool    nc_work_ok  = ne00 / 32 >= 4 * 32;
     const size_t nc_shm = (size_t) ne11 * xs * sizeof(block_q8_1);
-    const bool rows64_ok = (ne01 + 63) / 64 >= nc_min_grid, rows32_ok = (ne01 + 31) / 32 >= nc_min_grid;
+    // 32-row blocks also take tensors under the 2-blocks-per-CU floor down to half a block per CU (Qwen3.8-27B Q4_0
+    // attn_gate, 3072 rows per card: staged still beats the L1-spilling global reads)
+    const bool rows64_ok = (ne01 + 63) / 64 >= nc_min_grid, rows32_ok = (ne01 + 31) / 32 >= nc_nsm / 2;
     const int  nc_rows = nc_lds == 2 ? 64 : nc_lds == 1 ? 32 : rows64_ok ? 64 : rows32_ok ? 32 : 0;
     if (nc_lds > 0 && (WT != GGML_TYPE_Q8_0 || nc_lds_q8) && !U4ACT && !U4P8 && !U4Q41 && ne11 >= 2 && ne11 <= 4 && nc_shm <= 48*1024 && nc_work_ok &&
             (nc_rows == 64 ? rows64_ok || nc_lds == 2 : rows32_ok || nc_lds == 1)) {
@@ -854,7 +857,8 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
 #define RP_NC_LW(NC) switch (rp_nc_shape()) { \
             case 1: RP_NC_L(32, 8, NC, 16); break; case 2: RP_NC_L(64, 16, NC, 16); break; \
             case 3: RP_NC_L(32, 16, NC, 32); break; case 4: RP_NC_L(16, 8, NC, 32); break; \
-            default: if (nc_rows == 64) { RP_NC_L(64, 16, NC, 16); } else { RP_NC_L(32, 8, NC, 16); } break; }
+            case 5: RP_NC_L(16, 16, NC, 64); break; case 6: RP_NC_L(8, 8, NC, 64); break; \
+            default: RP_NC_L(32, 16, NC, 32); break; }
         switch (ne11) {
             case 2:  RP_NC_LW(2); break;
             case 3:  RP_NC_LW(3); break;
@@ -1480,7 +1484,7 @@ bool ggml_cuda_repack_fused_nc_ok(const ggml_tensor * src0, const ggml_tensor * 
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     return on && (wt == GGML_TYPE_Q4_0 || wt == GGML_TYPE_Q8_0) && ne11 >= 2 && ne11 <= 4 && ggml_is_matrix(src1) &&
         src1->type == GGML_TYPE_F32 && src1->ne[0] == ne00 && dst->ne[1] == ne11 && dst->nb[0] == sizeof(float) &&
-        ne00 / 32 >= 4 * 32 && (ne01 + 31) / 32 >= 2 * nsm && (size_t) ne11 * xs * sizeof(block_q8_1) <= 48*1024 &&
+        ne00 / 32 >= 4 * 32 && (ne01 + 31) / 32 >= nsm / 2 && (size_t) ne11 * xs * sizeof(block_q8_1) <= 48*1024 &&
         ggml_is_contiguous(src0) && src0->view_src == nullptr; // the weight pointer is read directly (no view cache)
 }
 
@@ -1508,7 +1512,8 @@ void ggml_cuda_mul_mat_vec_repacked_fused_nc(ggml_backend_cuda_context & ctx,
 #define RP_NCF_R(WT_, NC) switch (rp_nc_shape()) { \
         case 1: RP_NCF(WT_, 32, 8, NC, 16); break; case 2: RP_NCF(WT_, 64, 16, NC, 16); break; \
         case 3: RP_NCF(WT_, 32, 16, NC, 32); break; case 4: RP_NCF(WT_, 16, 8, NC, 32); break; \
-        default: if (rows64) { RP_NCF(WT_, 64, 16, NC, 16); } else { RP_NCF(WT_, 32, 8, NC, 16); } break; }
+        case 5: RP_NCF(WT_, 16, 16, NC, 64); break; case 6: RP_NCF(WT_, 8, 8, NC, 64); break; \
+        default: RP_NCF(WT_, 32, 16, NC, 32); break; }
 #define RP_NCF_W(WT_) switch (ne11) { case 2: RP_NCF_R(WT_, 2); break; case 3: RP_NCF_R(WT_, 3); break; default: RP_NCF_R(WT_, 4); break; }
     if (src0->type == GGML_TYPE_Q4_0) { RP_NCF_W(GGML_TYPE_Q4_0) } else { RP_NCF_W(GGML_TYPE_Q8_0) }
 #undef RP_NCF_W
