@@ -4239,6 +4239,64 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             buf_ctx->stc_compute[buf_ctx->stc_compute_index_next].reset();
             g_meta_stc_epoch.fetch_add(1, std::memory_order_relaxed);
         }
+        // GGML_META_CHECK=1 / GGML_META_SRC_REFRESH=1: a re-split edits per-lane tensors in place (the gather
+        // re-points a consumer's sources at a gathered copy or an aux view, zeroes get_rows row offsets, sets
+        // COMPUTE). With one scheduler every graph is re-allocated, so its lane tensors start pristine. A graph
+        // reused across re-splits (one scheduler per decode shape) keeps the edits of an earlier re-split: a source
+        // still pointing at an aux tensor recycled since (an empty cache view), and get_rows launches on nothing.
+        // Before partitioning, compare each lane tensor with what a fresh registration would hold and, with
+        // SRC_REFRESH, re-create the ones that drifted so this re-split applies its own edits to clean tensors.
+        {
+            static const bool chk = [] { const char * e = getenv("GGML_META_CHECK"); return e != nullptr && atoi(e) != 0; }();
+            static const bool fix = [] { const char * e = getenv("GGML_META_SRC_REFRESH"); return e != nullptr && atoi(e) != 0; }();
+            if (chk || fix) {
+                size_t n_drift = 0;
+                for (int i = 0; i < cgraph->n_nodes; i++) {
+                    ggml_tensor * node = cgraph->nodes[i];
+                    if (node->buffer == nullptr || !ggml_backend_buffer_is_meta(node->buffer)) {
+                        continue;
+                    }
+                    bool drift = false;
+                    for (size_t j = 0; j < n_backends && !drift; j++) {
+                        ggml_tensor * t_ij = ggml_backend_meta_buffer_simple_tensor(node, j);
+                        if (t_ij == nullptr) {
+                            continue;
+                        }
+                        for (int k = 0; k < GGML_MAX_SRC && !drift; k++) {
+                            const ggml_tensor * sm = node->src[k];
+                            const ggml_tensor * want = sm == nullptr ? nullptr : sm == node ? t_ij :
+                                (ggml_backend_buffer_is_meta(sm->buffer) ? ggml_backend_meta_buffer_simple_tensor(sm, j) : sm);
+                            if (t_ij->src[k] != want) {
+                                drift = true;
+                                if (chk && n_drift < 16) {
+                                    fprintf(stderr, "[meta-check] uid=%llu node=%s op=%s lane=%zu src%d=%s: lane src %p (%s [%lld,%lld]) != fresh %p (%s [%lld,%lld])\n",
+                                        (unsigned long long) cgraph->uid, node->name, ggml_op_name(node->op), j, k, sm ? sm->name : "-",
+                                        (void *) t_ij->src[k], t_ij->src[k] ? t_ij->src[k]->name : "-",
+                                        t_ij->src[k] ? (long long) t_ij->src[k]->ne[0] : -1LL, t_ij->src[k] ? (long long) t_ij->src[k]->ne[1] : -1LL,
+                                        (void *) want, want ? want->name : "-", want ? (long long) want->ne[0] : -1LL, want ? (long long) want->ne[1] : -1LL);
+                                }
+                            }
+                        }
+                        if (!drift && node->view_src != nullptr && ggml_backend_buffer_is_meta(node->view_src->buffer) &&
+                                t_ij->view_src != ggml_backend_meta_buffer_simple_tensor(node->view_src, j)) {
+                            drift = true;
+                        }
+                    }
+                    if (drift) {
+                        n_drift++;
+                        if (fix) {
+                            ggml_backend_meta_buffer_context * nb_ctx = (ggml_backend_meta_buffer_context *) node->buffer->context;
+                            ggml_backend_meta_buffer_init_tensor_impl(nb_ctx->get_simple_tensor_container(node), node);
+                        }
+                    }
+                }
+                if (chk && n_drift > 0) {
+                    fprintf(stderr, "[meta-check] uid=%llu n_nodes=%d drifted=%zu%s\n", (unsigned long long) cgraph->uid,
+                        cgraph->n_nodes, n_drift, fix ? " (re-created)" : "");
+                }
+            }
+        }
+
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
         backend_ctx->graph_has_moe_ops = false;

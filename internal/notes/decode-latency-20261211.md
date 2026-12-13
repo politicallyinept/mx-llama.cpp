@@ -350,3 +350,27 @@ Longer accepted runs than MTP (3.31 vs 2.27 tokens/round) and near MTP's best at
 of MTP's 78: the selector truncates the block at varying lengths, so the target's verify width varies every round,
 the same rebuild/warm-up penalty that sinks adaptive MTP depth (target per-shape schedulers are still unsafe).
 Worth revisiting once the target can keep a graph per verify width.
+
+### Target per-shape schedulers: fixed (GGML_META_SRC_REFRESH=1)
+Root cause, confirmed with GGML_META_CHECK=1: a meta re-split edits per-lane tensors in place (the gather re-points a
+consumer's sources at a gathered copy or an aux view from a reused pool, zeroes get_rows row offsets, sets COMPUTE).
+With one scheduler every graph is re-allocated, so its lane tensors are re-created pristine. A graph reused across
+re-splits (one scheduler per decode shape) kept an earlier re-split's edits; the check showed lane sources of the
+recurrent replay get_rows (cache_r/s/spk/spv/spgb views) and an attention K view pointing at stale objects, and the
+5th chat request aborted. GGML_META_SRC_REFRESH=1 compares every lane tensor with a fresh registration before
+partitioning and re-creates drifted ones: 20/20 chat requests clean (drift restored 9 times).
+Same-run A/B, Q4_0 draft head, LLAMA_MTP_REPACK=1, LLAMA_MTP_SPLIT=1, fast replay; "target sched" =
+LLAMA_SCHED_PER_SHAPE=2 GGML_META_SRC_REFRESH=1:
+
+| config | tg 2K | chat t0 | chat t0.7 | acceptance | mean len |
+|---|---|---|---|---|---|
+| depth 2, drafter-only sched (previous best) | 86.3 | 78.2 | 74.7 | 3132/4772 | 2.27 |
+| depth 2, target sched | 91.7 | 77.9 | 76.0 | 3132/4772 | 2.27 |
+| depth 3, target sched | 98.5 | 73.9 | 69.0 | 3443/6244 | 2.55 |
+| depth switch 3/2 (LLAMA_MTP_DEPTH_LO=2), target sched | **100.5** | 74.5 | 72.6 | 3325/5415 | 2.42 |
+| DFlash2 n7, target sched (stock Q4_0 target) | 87.1 | 43.7 | 39.1 | 3946/11492 | 3.31 |
+| DFlash2 n5, target sched | 81.0 | 51.8 | 47.9 | 3861/8323 | 3.34 |
+
+Depth 2 + target sched is output-identical to the previous best (same acceptance counts) and the best all-round
+config; the 3/2 switch is +16% on long contexts but -5% on chat. DFlash's chat deficit is not target rebuilds
+(unchanged by the fix); next suspect is the drafter's own per-round cost on short prompts.

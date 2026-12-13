@@ -2334,8 +2334,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // LLAMA_SCHED_PER_SHAPE: see sched_park in llama-context.h
     {
-        // 1 = drafter-style contexts only, 2 = also pipeline-parallel ones (the target). 2 is a diagnostic:
-        // it still crashes under -sm tensor with MTP (see internal/notes/decode-latency-20261211.md).
+        // 1 = drafter-style contexts only, 2 = also pipeline-parallel ones (the target). Under -sm tensor, 2
+        // needs GGML_META_SRC_REFRESH=1: a reused graph keeps the per-lane edits of an earlier meta re-split
+        // (stale gather sources) and its replay-branch get_rows aborts otherwise.
         static const int s_sched_per_shape = [] {
             const char * e  = getenv("LLAMA_SCHED_PER_SHAPE");
             const char * e2 = getenv("LLAMA_GRAPH_RES_PER_SHAPE");
