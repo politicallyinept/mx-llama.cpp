@@ -320,3 +320,20 @@ vocab-trimmed draft head).
 - Host-level observation, three times today: when a server on one GPU pair dies, the server on the OTHER pair logs
   "cleaning up before exit" (a shutdown signal) and hangs in a futex until a second TERM. Separate processes,
   disjoint GPUs. Avoid crash-prone configs in parallel lanes until this is understood.
+
+### Splitting the MTP block across the TP lanes (LLAMA_MTP_SPLIT=1)
+The MTP block was mirrored whole on every lane (each lane read all 228 MB per drafted token). Its attention/FFN tensors
+carry trunk names, so the trunk split rules apply unchanged; nextn.* stays mirrored (head: own vocab-split rule).
+27B Q4_0 + Q4_0 draft head, depth 2, LLAMA_MTP_REPACK=1, per-shape sched + fast replay, both lane orders:
+mirrored tg 2K 83.6/83.7, chat 77.7/77.8, chat t0.7 73.8/74.2, draft call 2.79 ms;
+split    tg 2K 86.8/86.8, chat 78.4/78.4, chat t0.7 74.8/75.0, draft call 2.52-2.55 ms; acceptance unchanged.
+The two extra allreduces per drafted token cost less than the halved block reads save.
+
+### Target per-shape schedulers, continued
+- The abort is the get_rows of the recurrent replay branch (rep_cols over the cache_spk rollback views).
+- Graph reuse did not check the replay mode (has_rep vs get_rs_replay()); now checked in every recurrent/hybrid
+  can_reuse (output-neutral on the default path: depth-2 temp-0 acceptance 3131/4774 unchanged).
+- GGML_META_STC_VALIDATE=1: compute-container entries carry a signature of the tensor they were made for and are
+  re-created on mismatch (address reuse across rebuilt graph results).
+- Neither, nor GGML_META_STC_EPOCH=1, nor all three together stop the abort (LLAMA_SCHED_PER_SHAPE=2 +
+  LLAMA_MTP_DEPTH_LO=2 still dies within ~6 chat requests). Open.

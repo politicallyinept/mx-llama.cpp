@@ -811,7 +811,13 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
                     il_blk = std::stol(tensor_name.substr(lpos + 2));
                 }
             }
-            if (il_blk >= (long) ud->model->hparams.n_layer()) {
+            // LLAMA_MTP_SPLIT=1: split the MTP block's attention and FFN like a trunk layer (same tensor
+            // names, so the sibling lookups below resolve), halving the weight bytes each lane reads per
+            // drafted token at the cost of the trunk's two allreduces per layer. The nextn.* tensors (the
+            // embedding/hidden projection and its norms) stay mirrored, the head has its own rule above.
+            static const bool mtp_split = [] { const char * e = getenv("LLAMA_MTP_SPLIT"); return e != nullptr && atoi(e) != 0; }();
+            const bool mtp_split_this = mtp_split && tensor_name.find(".nextn.") == std::string::npos;
+            if (il_blk >= (long) ud->model->hparams.n_layer() && !mtp_split_this) {
                 return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_MIRRORED);
             }
         }

@@ -680,6 +680,8 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
     res &= rs_in_place == mctx->get_rs_in_place();
+    // the replay branch (rep_cols gathers over the rollback cache) is part of the graph topology
+    res &= has_rep == mctx->get_rs_replay();
 
     if (mctx->uses_ring()) {
         const int64_t n_snap_now = std::min<int64_t>(
@@ -1422,6 +1424,8 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    // the replay branch (rep_cols gathers over the rollback cache) is part of the graph topology
+    res &= inp_rs->has_rep == mctx->get_recr()->get_rs_replay();
 
     if (mctx->get_recr()->uses_ring()) {
         const int64_t n_snap = std::min<int64_t>(params.ubatch.n_seq_tokens, mctx->get_recr()->get_n_planes());
@@ -1469,6 +1473,8 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    // the replay branch (rep_cols gathers over the rollback cache) is part of the graph topology
+    res &= inp_rs->has_rep == mctx->get_recr()->get_rs_replay();
 
     if (mctx->get_recr()->uses_ring()) {
         const int64_t n_snap = std::min<int64_t>(params.ubatch.n_seq_tokens, mctx->get_recr()->get_n_planes());
@@ -1542,6 +1548,8 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    // the replay branch (rep_cols gathers over the rollback cache) is part of the graph topology
+    res &= inp_rs->has_rep == mctx->get_recr()->get_rs_replay();
 
     return res;
 }
@@ -1630,6 +1638,8 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
     res &= inp_rs->rs_in_place == mctx->get_recr()->get_rs_in_place();
+    // the replay branch (rep_cols gathers over the rollback cache) is part of the graph topology
+    res &= inp_rs->has_rep == mctx->get_recr()->get_rs_replay();
 
     if (mctx->get_recr()->uses_ring()) {
         const int64_t n_snap = std::min<int64_t>(params.ubatch.n_seq_tokens, mctx->get_recr()->get_n_planes());

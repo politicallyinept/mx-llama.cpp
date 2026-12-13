@@ -727,6 +727,8 @@ struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_context_ptr> ctxs_full; // Retired by get_ctx, their tensors stay mapped until reset.
     std::map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
+    // GGML_META_STC_VALIDATE: identity signature of the meta tensor each entry was made for (see ggml_meta_stc_sig)
+    std::map<const ggml_tensor *, uint64_t> sigs;
 
     ggml_backend_meta_simple_tensor_container(const ggml_init_params & params, const int n_simple) {
         ctxs.reserve(n_simple);
@@ -760,6 +762,7 @@ struct ggml_backend_meta_simple_tensor_container {
         }
         ctxs_full.clear();
         simple_tensors.clear();
+        sigs.clear();
     }
 };
 
@@ -828,6 +831,29 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_simple_buffer(ggml_backend
 
 static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor);
 
+// GGML_META_STC_VALIDATE=1: compute-container entries are keyed by tensor address, and a graph rebuilt in the same
+// arena (llama per-shape graph results) puts different tensors at the same addresses. An entry made for an earlier
+// tensor at that address (an empty rollback-cache view, say) was then returned for the new one, and its lane slices
+// fed a get_rows an empty source (invalid launch configuration). Each entry records a signature of the tensor it was
+// made for; a lookup whose tensor no longer matches re-creates the slices instead.
+static bool ggml_meta_stc_validate_on() {
+    static const bool on = [] { const char * e = getenv("GGML_META_STC_VALIDATE"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+static uint64_t ggml_meta_stc_sig(const ggml_tensor * t) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
+    mix((uint64_t) t->type);
+    mix((uint64_t) t->op);
+    for (int i = 0; i < GGML_MAX_DIMS; i++) { mix((uint64_t) t->ne[i]); mix((uint64_t) t->nb[i]); }
+    mix((uint64_t) (uintptr_t) t->view_src);
+    mix((uint64_t) t->view_offs);
+    mix((uint64_t) (uintptr_t) t->data);
+    mix((uint64_t) (uintptr_t) t->buffer);
+    for (int i = 0; i < GGML_MAX_SRC; i++) { mix((uint64_t) (uintptr_t) t->src[i]); }
+    return h;
+}
+
 // GGML_META_STC_DEBUG=<name substring>: trace the per-lane split of matching tensors at (re)creation
 static thread_local bool g_meta_stc_lazy = false;
 
@@ -849,6 +875,12 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
 
     ggml_backend_meta_simple_tensor_container & stc = buf_ctx->get_simple_tensor_container(tensor);
     auto it = stc.simple_tensors.find(tensor);
+    if (it != stc.simple_tensors.end() && &stc != &buf_ctx->stc_static && ggml_meta_stc_validate_on()) {
+        const auto sit = stc.sigs.find(tensor);
+        if (sit == stc.sigs.end() || sit->second != ggml_meta_stc_sig(tensor)) {
+            it = stc.simple_tensors.end(); // made for an earlier tensor at this address: re-create below
+        }
+    }
     if (it == stc.simple_tensors.end()) {
         // The compute containers rotate on every graph rebuild, so the per-lane
         // slices of a tensor registered for an older graph (typically a view of
@@ -2136,6 +2168,9 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
     }
 
     stc.simple_tensors[tensor] = simple_tensors;
+    if (ggml_meta_stc_validate_on()) {
+        stc.sigs[tensor] = ggml_meta_stc_sig(tensor);
+    }
 
     return GGML_STATUS_SUCCESS;
 }
