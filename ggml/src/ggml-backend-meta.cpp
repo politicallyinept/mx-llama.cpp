@@ -3022,7 +3022,19 @@ struct ggml_backend_meta_context {
         std::vector<tg_run> runs;
     };
     std::vector<tg_entry> tg_cache;
-    static const size_t   tg_cache_max = 8;
+    // GGML_META_TG_CACHE: entries kept (default 8). Adaptive MTP draft depth
+    // (p_min) cycles verify widths 1..n+1 on the target plus catch-up/chain
+    // widths on the drafter; with 8 slots the LRU evicted each shape right
+    // before its reuse (1065 captures vs 73 at fixed depth), so no shape ever
+    // stayed warm long enough to replay.
+    static size_t tg_cache_cap() {
+        static const size_t v = [] () {
+            const char * e = getenv("GGML_META_TG_CACHE");
+            const int n = e ? atoi(e) : 0;
+            return n > 0 ? (size_t) n : (size_t) 8;
+        }();
+        return v;
+    }
 
     // The VRAM scratch pool still grows on the first few tokens, and hipMalloc
     // is illegal inside a stream capture, so a shape must run normally a few
@@ -3039,7 +3051,7 @@ struct ggml_backend_meta_context {
             }
         }
         static const bool tg_diag = [] () { const char * e = getenv("GGML_GRAPH_DIAG"); return e != nullptr && atoi(e) != 0; }();
-        if (tg_cache.size() >= tg_cache_max) {
+        if (tg_cache.size() >= tg_cache_cap()) {
             // Evict the oldest entry, releasing its graphs.
             if (tg_diag) { fprintf(stderr, "[GRAPH-DIAG] tg-evict uid=%zu cache=%zu\n", tg_cache.front().uid, tg_cache.size()); }
             tg_free_entry(tg_cache.front());

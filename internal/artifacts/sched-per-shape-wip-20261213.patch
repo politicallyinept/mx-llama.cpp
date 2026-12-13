@@ -1,0 +1,187 @@
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 54eb20685..87974b6d5 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -902,6 +902,7 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
+ }
+ 
+ void llama_context::sched_new(const sched_params & params) {
++    sched_switch(-1);
+     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
+     if (sched && params.can_reuse(sched_params_cur)) {
+         LLAMA_LOG_DEBUG("%s: reusing scheduler: max_nodes = %zu (current max_nodes = %zu)\n",
+@@ -909,8 +910,21 @@ void llama_context::sched_new(const sched_params & params) {
+         return;
+     }
+ 
+-    sched.reset(ggml_backend_sched_new(
+-            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
++    // the per-shape schedulers are sized like the main one: drop them
++    sched_switch(-1);
++    for (size_t i = 1; i < sched_park.size(); ++i) {
++        sched_park[i].reset();
++        sched_park_owner[i] = nullptr;
++    }
++
++    sched.reset(sched_create(params));
++
++    sched_params_cur = params;
++}
++
++ggml_backend_sched_t llama_context::sched_create(const sched_params & params) {
++    ggml_backend_sched_t s = ggml_backend_sched_new(
++            backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
+ 
+     // Tiny-ubatch multi-GPU pipelining can race split-input reuse on ROCm.
+     // Keep the policy local to this context. An explicit environment value
+@@ -919,13 +933,35 @@ void llama_context::sched_new(const sched_params & params) {
+     if (const char * value = getenv("GGML_SCHED_SYNC_NONGRAPH")) {
+         sync_non_graph_inputs = atoi(value) != 0;
+     }
+-    ggml_backend_sched_set_sync_non_graph_inputs(sched.get(), sync_non_graph_inputs);
++    ggml_backend_sched_set_sync_non_graph_inputs(s, sync_non_graph_inputs);
+ 
+-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+-    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
++    ggml_backend_sched_set_copy_callback(s, sched_copy_experts, this);
++    ggml_backend_sched_set_realloc_callback(s, sched_graph_realloc, this);
+ 
++    return s;
++}
+ 
+-    sched_params_cur = params;
++void llama_context::sched_switch(int key) {
++    if (key == sched_key) {
++        return;
++    }
++    const size_t cur = (size_t) (sched_key + 1);
++    const size_t nxt = (size_t) (key + 1);
++    sched_park[cur]       = std::move(sched);
++    sched_park_owner[cur] = gf_res_prev_active;
++    if (!sched_park[nxt]) {
++        GGML_ASSERT(key >= 0);
++        sched_park[nxt].reset(sched_create(sched_params_cur));
++        sched_park_owner[nxt] = nullptr;
++    }
++    sched              = std::move(sched_park[nxt]);
++    gf_res_prev_active = sched_park_owner[nxt];
++    sched_key          = key;
++}
++
++void llama_context::graph_invalidate_all() {
++    gf_res_prev_active = nullptr;
++    sched_park_owner.fill(nullptr);
+ }
+ 
+ void llama_context::sched_reserve() {
+@@ -948,7 +984,7 @@ void llama_context::sched_reserve() {
+ 
+     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
+ 
+-    gf_res_prev_active = nullptr;
++    graph_invalidate_all();
+ 
+     gf_res_reserve->set_max_nodes(max_nodes);
+     gf_res_reserve->reset();
+@@ -1253,7 +1289,8 @@ bool llama_context::memory_update(bool optimize) {
+         for (auto & res : gf_res_prev) {
+             res->reset();
+         }
+-        gf_res_prev_active = nullptr;
++        sched_switch(-1);
++        graph_invalidate_all();
+ 
+         if (!mctx->apply()) {
+             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
+@@ -2290,6 +2327,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    // LLAMA_SCHED_PER_SHAPE: see sched_park in llama-context.h
++    {
++        static const bool s_sched_per_shape = [] {
++            const char * e  = getenv("LLAMA_SCHED_PER_SHAPE");
++            const char * e2 = getenv("LLAMA_GRAPH_RES_PER_SHAPE");
++            return e != nullptr && atoi(e) != 0 && e2 != nullptr && atoi(e2) != 0;
++        }();
++        if (s_sched_per_shape && !cparams.pipeline_parallel) {
++            sched_switch(ubatch.n_tokens <= 8 ? gf_res_slot(ubatch.n_tokens) : -1);
++        }
++    }
++
+     auto * res = get_gf_res_prev(ubatch.n_tokens);
+     auto * gf  = res->get_gf();
+ 
+@@ -3734,7 +3783,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
+     return static_cast<llm_graph_result *>(gf_res_reserve.get());
+ }
+ 
+-llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
++int llama_context::gf_res_slot(uint32_t n_tokens) const {
+     // LLAMA_GRAPH_RES_PER_SHAPE=1: one res arena per graph shape (has-output x
+     // n_tokens bucket). The MTP draft context alternates a wide catch-up graph
+     // and a T=1 draft graph through the same slot every verify step; sharing one
+@@ -3758,6 +3807,11 @@ llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
+             n_tokens <= 32 ? 6 : 7;
+         slot = (n_outputs > 0 ? 8 : 0) + bucket;
+     }
++    return (int) slot;
++}
++
++llm_graph_result * llama_context::get_gf_res_prev(uint32_t n_tokens) {
++    const size_t slot = (size_t) gf_res_slot(n_tokens);
+     auto & res = gf_res_prev[slot];
+     if (!res) {
+         res.reset(new llm_graph_result(gf_res_reserve->get_max_nodes()));
+@@ -3832,13 +3886,14 @@ ggml_cgraph * llama_context::graph_reserve(
+         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
+     }
+ 
++    sched_switch(-1);
+     ggml_backend_sched_reset(sched.get());
+ 
+     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
+     for (auto & res : gf_res_prev) {
+         res->reset();
+     }
+-    gf_res_prev_active = nullptr;
++    graph_invalidate_all();
+ 
+     // store the n_outputs as it is, and restore it afterwards
+     // TODO: not sure if needed, might simplify in the future by removing this
+@@ -5339,7 +5394,7 @@ void llama_context::opt_epoch_iter(
+             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
+ 
+             // the optimizer graph is allocated outside sched, so the next decode must rebuild
+-            gf_res_prev_active = nullptr;
++            graph_invalidate_all();
+             res->reset();
+ 
+             auto * gf = model.build_graph(gparams);
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 56c73a858..5e51c6ac0 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -549,6 +549,22 @@ private:
+     std::vector<llama_seq_id> graph_seq_ids;
+     llm_graph_result * gf_res_prev_active = nullptr;
+ 
++    // LLAMA_SCHED_PER_SHAPE=1 (with LLAMA_GRAPH_RES_PER_SHAPE=1): decode-sized
++    // ubatches (<= 8 tokens) each get their own scheduler, keyed on the
++    // gf_res_prev slot. One scheduler only holds the splits/allocation of the
++    // last graph it allocated, so with MTP every verify/catch-up/draft width
++    // flip rebuilt and re-split the whole graph (1-9 ms host per decode). With
++    // a scheduler per shape a flip is a plain graph reuse. `sched` always holds
++    // the active one; the others are parked here with the graph they last
++    // allocated. Index 0 is the main scheduler, 1 + slot the per-shape ones.
++    std::array<ggml_backend_sched_ptr, 17> sched_park;
++    std::array<llm_graph_result *, 17>     sched_park_owner{};
++    int sched_key = -1;
++    void sched_switch(int key);
++    void graph_invalidate_all();
++    ggml_backend_sched_t sched_create(const sched_params & params);
++    int gf_res_slot(uint32_t n_tokens) const;
++
+     // host buffer for the model output (logits and embeddings)
+     ggml_backend_buffer_ptr buf_output;
+ 

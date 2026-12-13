@@ -214,3 +214,29 @@ per lane slot of the 60 CUs, so the last round of blocks ran nearly empty.
   staged route for repacked Q8_0, GGML_CUDA_RP_NC_LDS_Q8, is now on by default): chat 48.0 -> 51.3, tg at 2K 54.4 ->
   59.9 (both lane orientations), pp unchanged, acceptance 0.681 -> 0.673, PPL (12 x 2048) 3.6967 vs 3.6961 canonical.
   The two repack settings stay a launch choice: STOCK_ACC=1 is the bit-identical-to-stock default for Q8_0.
+
+## 27B Q4_0 MTP draft depth: why adaptive depth (p_min) halves chat speed
+Sweep (2 lanes in parallel, tg at 2K / chat median):
+
+| config | tg 2K | chat | acceptance | mean len |
+|---|---|---|---|---|
+| n-max 2, p_min 0 (current) | 81.5 | 73-74 | 0.658 | 2.28 |
+| n-max 3, p_min 0 | **89.6** | 68.7 | 0.552 | 2.57 |
+| n-max 4, p_min 0 | 74.1 | 56.4 | 0.447 | 2.76 |
+| n-max 3, p_min 0.5 | 73.8 | 43.4 | 0.716 | 2.69 |
+| n-max 3, p_min 0.7 | 67.5 | 37.2 | 0.862 | 2.70 |
+| n-max 4, p_min 0.8 | 58.6 | 36.8 | 0.884 | 2.84 |
+
+Cause: every change of ubatch width is a full llama graph rebuild plus a meta-backend re-split. llama reuses a graph
+only when it is the last one the (single) scheduler allocated, and the meta backend keeps one compiled split state
+(backend_ctx->uid). Adaptive depth varies the verify width 1..n+1 and the drafter catch-up width, so most decodes
+rebuild: graph build 1.4-9.3 ms and compute-submit 1.5-5.6 ms per decode (LLAMA_DEC_TIMING) vs 0.29 / 0.7 ms when
+reused. Each new shape also needs 2 warm runs + a token-graph capture (~45 ms) per KV padding bucket, which short chat
+replies keep paying.
+- Meta token-graph cache thrash: 8 entries; p_min 0.7 made 1065 captures (1049 evictions) vs 73 at fixed depth
+  (GGML_GRAPH_DIAG). GGML_META_TG_CACHE=32 cuts it to 382 but changes neither speed number: the rebuilds dominate.
+- Tried one scheduler per decode shape in llama_context (patch kept in internal/artifacts/sched-per-shape-wip-20261213.patch,
+  LLAMA_SCHED_PER_SHAPE, default off). Aborts under -sm tensor: GGML_ASSERT(bcj.nodes[i]) in meta graph_compute. The meta
+  buffer rotates two containers for per-device views of external views (stc_compute[2]); a rebuild for graph B drops
+  graph A's views, so reusing A afterwards finds them missing. Needs per-graph view/split state in the meta backend
+  before per-shape reuse can work.
