@@ -122,3 +122,12 @@ The Q8_0 experts prefilled on stock MMQ: gcn_kq_moe admitted no Q8_0, though gcn
 path. Admitted now (GGML_CUDA_GCN_KQ_MOE_Q80, default 1). TP2 (2x MI50), qwen4-tp2 preset, f16 KV, two lane pairs with
 the A/B swapped: pp2048 2187 -> 2347 and 2170 -> 2351 t/s (+8%); decode unchanged (tg at 2K 98-99, chat 105-108, the
 spread is the card pair). PPL 12 x 2048: 3.9092 vs 3.9068 on MMQ (+-0.082).
+
+## Qwen4: the fused MoE block (GGML_CUDA_MOE_SHE) with 8 experts and Q8_0 experts (tried, slower, stays off)
+MOE_SHE now takes 8 experts per token and canonical Q8_0 routed experts (gate/up/down). On Qwen4 Q8_0 TP2 it fires
+(KL vs the preset path 0.017, the floor) but is slower: chat 106 -> 103, tg at 2K 99 -> 95.7, both lane orientations.
+Per token its kernels cost ~150 us less than the preset path (fused gate/up mmvq + MOE_DEC8 + shexp_gate_add, about
+2180 against 2025 us), but the allreduce wait grows 1539 -> 1818 us: the two lanes drift further apart at each sync.
+The qwen4-tp2 preset does not set GGML_CUDA_MOE_SHE, so nothing changes by default.
+Also measured: Qwen4 bartowski Q4_0 with today's Q4_0 stack is no faster than Q8_0 (decode +1%, prefill equal; kernel
+time 9.74 vs 10.00 ms/token, the matvecs latency-bound and MOE_DEC8 Q8_0-only) at KL 0.17 vs Q8_0: stay on Q8_0.
