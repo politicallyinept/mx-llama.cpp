@@ -838,10 +838,10 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
     // bytes than they read weights). Qwen3.8-27B Q4_0 MTP verify, 8704 x 5120 per card: 3 columns 68 -> 46 us,
     // 2 columns 73 -> 43 us.
     static const int nc_lds = [] { const char * e = getenv("GGML_CUDA_RP_NC_LDS"); return e ? atoi(e) : 3; }();
-    // GGML_CUDA_RP_NC_LDS_Q8=1 (default off): repacked Q8_0 takes it ahead of its RESTYLE / taskJ2 arms (not bit-identical
-    // to stock then). Qwen3.8-27B Q8_0 MTP: tg at 2K 50.1 -> 51.5 but chat 46.5 -> 45.8 (acceptance 0.681 -> 0.664): Q8_0
-    // activations are no larger than its weights, so the L1 spill costs it less than Q4_0
-    static const bool nc_lds_q8 = [] { const char * e = getenv("GGML_CUDA_RP_NC_LDS_Q8"); return e != nullptr && atoi(e) != 0; }();
+    // repacked Q8_0 takes it ahead of its RESTYLE / taskJ2 arms (not bit-identical to stock then); GGML_CUDA_RP_NC_LDS_Q8=0
+    // keeps those. Qwen3.8-27B Q8_0 MTP (REPACK_Q8_0=1, STOCK_ACC=0) with the 32 x 32 shape and the lower floor: chat
+    // 48.0 -> 51.3, tg at 2K 54.4 -> 59.9 against the canonical path, PPL 3.6967 vs 3.6961
+    static const bool nc_lds_q8 = [] { const char * e = getenv("GGML_CUDA_RP_NC_LDS_Q8"); return e == nullptr || atoi(e) != 0; }();
     const int     nc_nsm    = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const int64_t nc_min_grid = 2LL * nc_nsm;
     const bool    nc_work_ok  = ne00 / 32 >= 4 * 32;

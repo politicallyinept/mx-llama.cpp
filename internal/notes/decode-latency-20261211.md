@@ -208,3 +208,9 @@ per lane slot of the 60 CUs, so the last round of blocks ran nearly empty.
   now stage too (staged total 435 -> 417 ms).
 - End to end, 27B Q4_0 MTP n-max 2: chat 69.5 -> 74.0-74.9, tg at 2K 77.3 -> 81.7 (the floor is most of it; 32x32 vs
   64x16 ~1% at 2K). Plain Q4_0 decode is 50: MTP now +48% chat, +63% at 2K.
+- Repacked Q6_K output head and attn_q (GGML_CUDA_REPACK_KQUANT=1) on Q4_0 MTP: chat 73.9 -> 75.3, tg at 2K 81.3 -> 78.7:
+  mixed, left off.
+- 27B Q8_0 MTP with repacked Q8_0 and the staged path (GGML_CUDA_REPACK_Q8_0=1 GGML_CUDA_REPACK_Q8_0_STOCK_ACC=0; the
+  staged route for repacked Q8_0, GGML_CUDA_RP_NC_LDS_Q8, is now on by default): chat 48.0 -> 51.3, tg at 2K 54.4 ->
+  59.9 (both lane orientations), pp unchanged, acceptance 0.681 -> 0.673, PPL (12 x 2048) 3.6967 vs 3.6961 canonical.
+  The two repack settings stay a launch choice: STOCK_ACC=1 is the bit-identical-to-stock default for Q8_0.
