@@ -2334,17 +2334,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // LLAMA_SCHED_PER_SHAPE: see sched_park in llama-context.h
     {
-        static const bool s_sched_per_shape = [] {
+        // 1 = drafter-style contexts only, 2 = also pipeline-parallel ones (the target). 2 is a diagnostic:
+        // it still crashes under -sm tensor with MTP (see internal/notes/decode-latency-20261211.md).
+        static const int s_sched_per_shape = [] {
             const char * e  = getenv("LLAMA_SCHED_PER_SHAPE");
             const char * e2 = getenv("LLAMA_GRAPH_RES_PER_SHAPE");
-            return e != nullptr && atoi(e) != 0 && e2 != nullptr && atoi(e2) != 0;
+            return (e != nullptr && e2 != nullptr && atoi(e2) != 0) ? atoi(e) : 0;
         }();
         // Not with pipeline parallelism (the target under -sm tensor): the meta
         // backend can drop the per-lane views of an older graph, and re-creating
         // them is wrong for the recurrent rollback-cache views (empty slices ->
         // get_rows launch failure). The MTP drafter, which only flips between
         // catch-up and draft shapes, is unaffected.
-        if (s_sched_per_shape && !cparams.pipeline_parallel) {
+        if (s_sched_per_shape >= 2 || (s_sched_per_shape == 1 && !cparams.pipeline_parallel)) {
             sched_switch(ubatch.n_tokens <= 8 ? gf_res_slot(ubatch.n_tokens) : -1);
         }
     }

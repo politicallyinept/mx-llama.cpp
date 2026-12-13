@@ -828,6 +828,20 @@ static ggml_backend_buffer_t ggml_backend_meta_buffer_simple_buffer(ggml_backend
 
 static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_meta_simple_tensor_container & stc, ggml_tensor * tensor);
 
+// GGML_META_STC_DEBUG=<name substring>: trace the per-lane split of matching tensors at (re)creation
+static thread_local bool g_meta_stc_lazy = false;
+
+// GGML_META_STC_EPOCH=1: bumped on every compute-container reset. A backend's compiled per-lane graphs point at
+// simple tensors in those containers, so a backend whose compiled state predates the latest reset must rebuild
+// (re-resolving, and if needed re-creating, every slice) instead of running stale pointers. With one scheduler per
+// decode shape, or two contexts (target and drafter) sharing buffers, a graph can come back after another graph's
+// rebuild rotated its slices away.
+static std::atomic<uint64_t> g_meta_stc_epoch{0};
+static bool ggml_meta_stc_epoch_on() {
+    static const bool on = [] { const char * e = getenv("GGML_META_STC_EPOCH"); return e != nullptr && atoi(e) != 0; }();
+    return on;
+}
+
 static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct ggml_tensor * tensor, size_t index) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(tensor->buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) tensor->buffer->context;
@@ -844,8 +858,12 @@ static struct ggml_tensor * ggml_backend_meta_buffer_simple_tensor(const struct 
         // it skips the scheduler allocation that would re-register the slices.
         // The slices are a pure function of the tensor (its buffer offset, view
         // source and split state), so re-create them in the current container.
-        if (&stc == &buf_ctx->stc_static ||
-                ggml_backend_meta_buffer_init_tensor_impl(stc, const_cast<ggml_tensor *>(tensor)) != GGML_STATUS_SUCCESS) {
+        const bool lazy_prev = g_meta_stc_lazy;
+        g_meta_stc_lazy = true;
+        const bool fail = &stc == &buf_ctx->stc_static ||
+                ggml_backend_meta_buffer_init_tensor_impl(stc, const_cast<ggml_tensor *>(tensor)) != GGML_STATUS_SUCCESS;
+        g_meta_stc_lazy = lazy_prev;
+        if (fail) {
             return nullptr;
         }
         it = stc.simple_tensors.find(tensor);
@@ -1910,6 +1928,17 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 
     int split_dim = split_state.axis;
     const uint32_t mirror_lanes = &stc == &buf_ctx->stc_static ? ggml_backend_meta_mirror_lane_mask(split_state, tensor) : 0;
+    {
+        static const char * dbg = getenv("GGML_META_STC_DEBUG");
+        if (dbg != nullptr && strstr(tensor->name, dbg) != nullptr) {
+            fprintf(stderr, "[stc] %s %s op=%s axis=%d nseg=%d ne=[%lld,%lld,%lld,%lld] lane_ne=[%lld,%lld] view_src=%s offs=%zu stc=%s\n",
+                g_meta_stc_lazy ? "LAZY" : "init", tensor->name, ggml_op_name(tensor->op), split_state.axis, (int) split_state.n_segments,
+                (long long) tensor->ne[0], (long long) tensor->ne[1], (long long) tensor->ne[2], (long long) tensor->ne[3],
+                (long long) split_state.ne[0], (long long) (n_simple_bufs > 1 ? split_state.ne[1] : -1),
+                tensor->view_src ? tensor->view_src->name : "-", tensor->view_offs,
+                &stc == &buf_ctx->stc_static ? "static" : "compute");
+        }
+    }
 
     std::vector<ggml_tensor *> simple_tensors;
     simple_tensors.reserve(n_simple_bufs);
@@ -2907,6 +2936,7 @@ struct ggml_backend_meta_context {
     size_t                      max_subgraphs = 0;
     size_t                      n_subgraphs   = 0;
     uint64_t                    uid           = 0;
+    uint64_t                    stc_epoch     = 0; // g_meta_stc_epoch when the per-lane graphs were last resolved
 
     // Per-subgraph metadata for multi-stage. closure indicates what to do after the
     // subgraph runs:
@@ -4085,7 +4115,8 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     }
 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
-    const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+    const bool stc_stale = ggml_meta_stc_epoch_on() && backend_ctx->stc_epoch != g_meta_stc_epoch.load(std::memory_order_relaxed);
+    const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid) || stc_stale;
 
     // GGML_META_TG_FAST=1: a graph whose uid differs from the last split one
     // normally re-splits (the whole per-lane partition, ~1-5 ms host) before its
@@ -4145,7 +4176,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // of the previous build (see meta_fp). Fragments (uid==0) and graphs that
     // raised the nnodes maxima always rebuild.
     bool fp_skip = false;
-    if (needs_rebuild && backend_ctx->skip_rebuild && !fragment && !max_nnodes_raised) {
+    if (needs_rebuild && backend_ctx->skip_rebuild && !fragment && !max_nnodes_raised && !stc_stale) {
         fp_skip = ggml_meta_fp_match(backend_ctx->fp, cgraph);
     }
 
@@ -4171,6 +4202,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         (unsigned long long) cgraph->uid, cgraph->n_nodes, cgraph->n_leafs);
             }
             buf_ctx->stc_compute[buf_ctx->stc_compute_index_next].reset();
+            g_meta_stc_epoch.fetch_add(1, std::memory_order_relaxed);
         }
         size_t n_subgraphs  = 0;
         size_t max_tmp_size = 0;
@@ -5100,6 +5132,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
 
         backend_ctx->uid         = cgraph->uid;
+        backend_ctx->stc_epoch   = g_meta_stc_epoch.load(std::memory_order_relaxed);
         backend_ctx->n_subgraphs = n_subgraphs;
 
         if (max_tmp_size > backend_ctx->max_tmp_size) {

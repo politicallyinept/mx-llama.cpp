@@ -2534,6 +2534,27 @@ static __global__ void mul_mat_vec_repacked_nc_lds(
         GGML_GLU_OP_REGLU, 0);
 }
 
+// The staged mat-vec for W4A4 u4 activations (GGML_CUDA_U4_NC_LDS): the same LDS staging as above over the 20 B
+// block_q8_1_u4 layout, then the U4ACT (dp8a) dot. A u4 column is 5/9 the size of a q8_1 one, so even the
+// 17408-wide down projection stages 4 columns in 43.5 KB.
+template <int ROWS, int NWAVES, int NCOLS, int RPL, int LANES, bool SUMW>
+__launch_bounds__(NWAVES * 64)
+static __global__ void mul_mat_vec_repacked_nc_lds_u4(
+        const uint8_t * __restrict__ wbase, const block_q8_1 * __restrict__ xq,
+        float * __restrict__ y, const uint32_t ne0, const uint32_t ne1,
+        const uint32_t xs, const uint32_t ys) {
+    extern __shared__ int nc_lds[];
+    const int n = NCOLS * (int) xs * (int) (sizeof(block_q8_1_u4) / sizeof(int));
+    const int * src = (const int *) xq;
+    for (int i = threadIdx.x; i < n; i += NWAVES * 64) {
+        nc_lds[i] = src[i];
+    }
+    __syncthreads();
+    mul_mat_vec_repacked_nc_impl<ROWS, NWAVES, NCOLS, RPL, false, LANES, GGML_TYPE_Q4_0, true, false, false, false, SUMW>(
+        wbase, (const block_q8_1 *) nc_lds, y, ne0, ne1, xs, ys, nullptr, nullptr, nullptr,
+        GGML_GLU_OP_REGLU, 0);
+}
+
 // The fused FFN (up and gate dot products and the GLU in one pass) over the same staged activations: the MTP verify of
 // a dense model runs its gate/up/GLU as one launch instead of three, and stages the activations once for both matrices.
 template <int ROWS, int NWAVES, int NCOLS, int RPL, int LANES, ggml_type WT>

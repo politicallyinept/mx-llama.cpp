@@ -25,6 +25,35 @@ static int rp_nc_shape() {
     return v;
 }
 
+// W4A4 decode geometry sweep. GGML_CUDA_U4_SHAPE picks the single-token u4 mat-vec shape as
+// rows-per-block / waves / rows-per-lane / lanes-per-row: 0 = 2/1/2/64 (shipped), 1 = 4/1/2/32, 2 = 8/2/2/32,
+// 3 = 16/4/2/32, 4 = 32/16/1/32 (the staged verify's best), 5 = 16/4/1/16, 6 = 8/1/1/8.
+// GGML_CUDA_U4_NC_LDS=1 stages the u4 activations in LDS at 2-4 columns (32 rows x 32 lanes).
+static int u4_shape() {
+    static const int v = [] { const char * e = getenv("GGML_CUDA_U4_SHAPE"); return e ? atoi(e) : 0; }();
+    return v;
+}
+static bool u4_nc_lds() {
+    static const bool v = [] { const char * e = getenv("GGML_CUDA_U4_NC_LDS"); return e != nullptr && atoi(e) != 0; }();
+    return v;
+}
+template <bool SUMW>
+static void u4_decode_launch(const uint8_t * w, const block_q8_1 * xq, float * dst_d,
+        int64_t ne00, int64_t ne01, uint32_t xs, uint32_t ys, cudaStream_t stream) {
+#define U4_L1(R, NW, RPL, L) mul_mat_vec_repacked_nc<R, NW, 1, RPL, L, GGML_TYPE_Q4_0, true, false, false, false, SUMW> \
+        <<<dim3((unsigned) ((ne01 + R - 1) / R)), NW * 64, 0, stream>>>(w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys)
+    switch (u4_shape()) {
+        case 1:  U4_L1(4, 1, 2, 32);   break;
+        case 2:  U4_L1(8, 2, 2, 32);   break;
+        case 3:  U4_L1(16, 4, 2, 32);  break;
+        case 4:  U4_L1(32, 16, 1, 32); break;
+        case 5:  U4_L1(16, 4, 1, 16);  break;
+        case 6:  U4_L1(8, 1, 1, 8);    break;
+        default: U4_L1(2, 1, 2, 64);   break;
+    }
+#undef U4_L1
+}
+
 template <ggml_type WT, bool U4ACT = false, bool U4P8 = false, bool U4Q41 = false, bool SUMW = false>
 static void ggml_cuda_mul_mat_repacked_nc_t(
         const uint8_t * w, const block_q8_1 * xq, float * dst_d,
@@ -532,20 +561,14 @@ void ggml_cuda_mul_mat_repacked(ggml_backend_cuda_context & ctx,
                         <<<grid, 64, 0, stream>>>(w, xq, dst_d,
                             (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride, dst_s1);
                 } else if (u4act) {
-                    // Single-token decode: the nc kernel at NCOLS=1, same
-                    // 2-row / RPL=2 / 64-lane shape as widths 4-8. Stock
-                    // single-token kernels stay for every other weight type.
-                    const dim3 grid((ne01 + 1) / 2, 1, 1);
-                    // SUMW plane gate (GGML_CUDA_W4A4_SUMW): runtime branch
-                    // selects the template instantiation (fork pattern).
+                    // Single-token decode: the nc kernel at NCOLS=1. Shape 0 is
+                    // the shipped 2-row / RPL=2 / 64-lane one; GGML_CUDA_U4_SHAPE
+                    // sweeps others. SUMW plane gate (GGML_CUDA_W4A4_SUMW):
+                    // runtime branch selects the template instantiation.
                     if (repack_sumw_plane_on()) {
-                        mul_mat_vec_repacked_nc<2, 1, 1, 2, 64, GGML_TYPE_Q4_0, true, false, false, false, true>
-                            <<<grid, 64, 0, stream>>>(w, xq, dst_d,
-                                (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride, dst_s1);
+                        u4_decode_launch<true>(w, xq, dst_d, ne00, ne01, (uint32_t) x_stride, dst_s1, stream);
                     } else {
-                        mul_mat_vec_repacked_nc<2, 1, 1, 2, 64, GGML_TYPE_Q4_0, true>
-                            <<<grid, 64, 0, stream>>>(w, xq, dst_d,
-                                (uint32_t) ne00, (uint32_t) ne01, (uint32_t) x_stride, dst_s1);
+                        u4_decode_launch<false>(w, xq, dst_d, ne00, ne01, (uint32_t) x_stride, dst_s1, stream);
                     }
                 } else if (u4q41) {
                     // Q4_1 u4 single-token decode: same nc shape, U4Q41 variant.
@@ -845,6 +868,21 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
         const uint8_t * w, const block_q8_1 * xq, float * dst_d,
         const int64_t ne00, const int64_t ne01, const int64_t ne11,
         const uint32_t xs, const uint32_t ys, cudaStream_t stream) {
+    // GGML_CUDA_U4_NC_LDS=1: staged u4 activations at 2-4 columns (see u4_nc_lds)
+    if constexpr (WT == GGML_TYPE_Q4_0 && U4ACT && !U4P8 && !U4Q41) {
+        const size_t u4_shm = (size_t) ne11 * xs * sizeof(block_q8_1_u4);
+        if (u4_nc_lds() && ne11 >= 2 && ne11 <= 4 && u4_shm <= 48*1024) {
+#define U4_NC_LDS(NC) mul_mat_vec_repacked_nc_lds_u4<32, 16, NC, 1, 32, SUMW> \
+            <<<dim3((unsigned) ((ne01 + 31) / 32)), 16 * 64, u4_shm, stream>>>(w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys)
+            switch (ne11) {
+                case 2:  U4_NC_LDS(2); break;
+                case 3:  U4_NC_LDS(3); break;
+                default: U4_NC_LDS(4); break;
+            }
+#undef U4_NC_LDS
+            return;
+        }
+    }
     // GGML_CUDA_RP_NC_LDS (default 3): 16 lanes to a row, 64 rows to a 1024-thread block when the grid keeps 2 blocks per
     // CU, else 32 rows to a 512-thread block, else the global-memory shapes below; 1 forces 32 rows, 2 forces 64 rows,
     // 0 is off. The staging copy is per block, so it needs many rows per block (8-row blocks copied more activation

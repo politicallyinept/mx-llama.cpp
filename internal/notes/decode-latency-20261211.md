@@ -299,3 +299,24 @@ Acceptance is unchanged; the draft step is 0.3-0.4 ms faster. Depth 3 moves are 
   Draft call 2.88 ms (int8 repacked 2.82), acceptance 0.652 vs 0.656; tg 2K 84.2 vs 82.3, chat 78.1 vs 75.8,
   chat t0.7 73.2 vs 72.6 (vs its own baseline lane). Same speed as the int8 repacked drafter within noise: draft
   steps are weight-read bound, and the u4 decode kernel is a plain 2-row/64-lane shape, not the tuned slice.
+
+### W4A4 draft mat-vec tuning: no headroom
+27B Q4_0 MTP depth 2, repacked W4A4 drafter, tg at 2K (one lane, sequential):
+GGML_CUDA_U4_SHAPE 0 (2/1/2/64, shipped) 83.4, 1 (4/1/2/32) 83.8, 2 (8/2/2/32) 83.4, 3 (16/4/2/32) 83.3,
+4 (32/16/1/32) 83.6, 5 (16/4/1/16) 35.3 (pathological), 6 (8/1/1/8) 81.5; GGML_CUDA_U4_NC_LDS=1 (LDS-staged u4 at
+2-4 columns, mul_mat_vec_repacked_nc_lds_u4) 83.3. Acceptance identical in every config. The draft step is not
+bound by its mat-vec kernel: per card it reads ~570 MB (the whole mirrored 228 MB MTP block + half the Q4_0 head),
+about 1.4 ms of a ~30 ms round. Fewer bytes per draft step is the only lever left there (split the MTP block, or a
+vocab-trimmed draft head).
+
+### Target per-shape schedulers: still unsafe
+- GGML_META_STC_DEBUG=<name>: traces per-lane splits at creation and re-creation. Re-created slices of the
+  cache_spk rollback views match their originals (names are not unique; the empty [0,1] views are legitimate), so
+  the get_rows abort is a stale reference: a compiled per-lane graph points at a slice object freed by a container
+  rotation, whose memory now holds a different (empty) view.
+- GGML_META_STC_EPOCH=1: a global epoch bumped on every container reset forces a full rebuild (no fingerprint skip)
+  of any backend whose compiled state predates it. Did not fix it: with LLAMA_SCHED_PER_SHAPE=2 and
+  LLAMA_MTP_DEPTH_LO=2 the server still died mid-chat (no error in the log this time). Left opt-in, unproven.
+- Host-level observation, three times today: when a server on one GPU pair dies, the server on the OTHER pair logs
+  "cleaning up before exit" (a shutdown signal) and hangs in a futex until a second TERM. Separate processes,
+  disjoint GPUs. Avoid crash-prone configs in parallel lanes until this is understood.
