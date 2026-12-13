@@ -144,3 +144,13 @@ both carry ~7.5 ms of everything else: 1818 kernels per token, ~1300 of them sma
   excluded it): 48.5 -> 50.0 decode, 48.7 -> 50.2 chat, bit-identical. GGML_CUDA_REPACK_Q4_0_FUSION=0 keeps three.
 - Q8_PRODUCE skips repacked consumers and only HC producers call it: the add + rms_norm + quantize and the GLU +
   quantize producers for this graph do not exist yet.
+- Fused decode prologue ADD -> RMS_NORM -> MUL -> q8_1 (add-norm-q8.cu, GGML_CUDA_ADD_NORM_Q8=1, default off): the
+  q8_1 copy goes to the q8_1 cache entry of the next mat-vec, now also for repacked consumers (they quantize through
+  the same entry) and past f32 consumers. Correct (KL 0.002-0.005 vs unfused), 8 us/row once every global load is in
+  the first loop (32 us with the norm weight loaded behind the quantize reductions). rocprof: -1 ms of work per token
+  on each card. Unprofiled decode: unchanged (Q4_0 50.2 vs 50.0, Q8_0 37.1 vs 37.2). rocprof inflates the small
+  kernels this replaces to ~4 us each; under graph replay they cost about what the one-block fused kernel does. Small
+  kernel fusions on this model are worth far less than the profile suggests.
+- Where the 27B decode time is: ~400 weight mat-vecs per token at 640-720 GB/s (~13 ms of 20 on Q4_0), the rest small
+  kernels and two allreduces per layer. The 41 Q8_0/Q6_K/Q4_1 mat-vecs of the Q4_0 file run at ~640 GB/s, the 96 f32
+  ssm alpha/beta mat-vecs (5120x24 per card) at ~50 GB/s, latency-bound (~1 ms/token).

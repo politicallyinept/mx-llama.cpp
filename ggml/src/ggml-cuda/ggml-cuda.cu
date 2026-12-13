@@ -37,6 +37,7 @@
 #include "ggml-cuda/mm-tile-f.cuh"
 #include "ggml-cuda/gdn-fuse.cuh"
 #include "ggml-cuda/she-fuse.cuh"
+#include "ggml-cuda/add-norm-q8.cuh"
 #include "ggml-cuda/moe-dec8.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
@@ -6846,11 +6847,11 @@ static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
 // A producer that writes the q8_1 copy of its output for the next matvec, which then finds it in the q8_1 cache
 // (GGML_CUDA_Q8_PRODUCE=1). Returns the buffer to fill, or null: no such consumer, a hit already, or no memory.
 // Call it only once the producer kernel is certain to run.
-static void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i_last, const ggml_tensor * out) {
-    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_Q8_PRODUCE");
-    if (!enabled) {
-        return nullptr;
-    }
+// repacked: the repacked mat-vec quantizes through the same cache entry (repack_quantize_src1_q8_1, variant 0, plain
+// row layout), so it may be the consumer too; a consumer with an unquantized weight (an f32 projection reading the same
+// row) is skipped instead of ending the search
+static void * ggml_cuda_q8_1_produce_impl(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i_last, const ggml_tensor * out,
+                                          const bool repacked) {
     for (int j = i_last + 1; j < cgraph->n_nodes && j <= i_last + 8; ++j) {
         const ggml_tensor * mm = cgraph->nodes[j];
         if (mm->op != GGML_OP_MUL_MAT) {
@@ -6864,9 +6865,12 @@ static void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml
         if (root != out) {
             continue;
         }
+        if (repacked && !ggml_is_quantized(mm->src[0]->type)) {
+            continue;
+        }
         if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_quantized(mm->src[0]->type) || ggml_get_src_scale(mm, 0) ||
                 ggml_nrows(src1) > MMVQ_MAX_BATCH_SIZE || src1->ne[0] % MATRIX_ROW_PADDING != 0 || src1->data != out->data ||
-                ggml_cuda_repack_mul_mat_should_fire(mm->src[0])) {
+                (!repacked && ggml_cuda_repack_mul_mat_should_fire(mm->src[0]))) {
             return nullptr;
         }
         const int64_t ne10 = src1->ne[0];
@@ -6877,6 +6881,11 @@ static void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml
         return hit ? nullptr : buf;
     }
     return nullptr;
+}
+
+static void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i_last, const ggml_tensor * out) {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_Q8_PRODUCE");
+    return enabled ? ggml_cuda_q8_1_produce_impl(ctx, cgraph, i_last, out, /*repacked =*/ false) : nullptr;
 }
 
 
@@ -7357,6 +7366,37 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         if (types_ok && shape_ok && dim_ok && contig_ok && x_in_add == x) {
             ggml_cuda_op_snake_fused(*cuda_ctx, x, a, inv_b, add);
             return 4;
+        }
+    }
+
+    // decode sublayer prologue: ADD (residual) -> RMS_NORM -> MUL (weight), with the q8_1 copy of the result for the
+    // next quantized mat-vec, in one launch (GGML_CUDA_ADD_NORM_Q8=1, default off). The residual sum stays an output.
+    // Qwen3.8-27B TP2: rocprof shows -1 ms of work per token per card, but unprofiled decode is unchanged (50.2 vs 50.0
+    // Q4_0, 37.1 vs 37.2 Q8_0): under graph replay the three small kernels cost about what this one-block kernel does.
+    // GGML_CUDA_ADD_NORM_Q8_DEBUG=1 names the nodes after a prologue whose q8_1 copy found no consumer.
+    static const bool add_norm_q8 = [] { const char * e = getenv("GGML_CUDA_ADD_NORM_Q8"); return e != nullptr && atoi(e) != 0; }();
+    if (add_norm_q8 && node->op == GGML_OP_ADD && i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + 2]->op == GGML_OP_MUL) {
+        static const enum ggml_op anq_ops[3] = { GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int anq_outs[2] = { i, i + 2 };
+        ggml_tensor * norm = cgraph->nodes[i + 1], * mul = cgraph->nodes[i + 2];
+        if (ggml_can_fuse_subgraph(cgraph, i, 3, anq_ops, anq_outs, 2) && GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[cuda_ctx->device].cc) &&
+                ggml_cuda_add_norm_q8_supported(node, norm, mul)) {
+            void * q8 = ggml_cuda_q8_1_produce_impl(*cuda_ctx, cgraph, i + 2, mul, /*repacked =*/ true);
+            static const bool anq_dbg = getenv("GGML_CUDA_ADD_NORM_Q8_DEBUG") != nullptr;
+            static int anq_n = 0;
+            if (anq_dbg && !q8 && anq_n++ < 8) {
+                // the nodes the q8_1 producer searched, to see why no consumer took the copy
+                fprintf(stderr, "[anq] no q8 consumer after '%s':", mul->name);
+                for (int j = i + 3; j < cgraph->n_nodes && j <= i + 10; ++j) {
+                    const ggml_tensor * t = cgraph->nodes[j];
+                    fprintf(stderr, " %s(%s%s%s)", ggml_op_desc(t), t->src[0] ? ggml_type_name(t->src[0]->type) : "-",
+                            t->src[1] && t->src[1]->op != GGML_OP_NONE ? "," : "", t->src[1] ? ggml_op_desc(t->src[1]) : "");
+                }
+                fprintf(stderr, "\n");
+            }
+            ggml_cuda_add_norm_q8(*cuda_ctx, node, norm, mul, q8);
+            return 2;
         }
     }
 
