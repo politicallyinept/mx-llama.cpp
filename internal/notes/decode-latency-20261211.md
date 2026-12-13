@@ -185,3 +185,14 @@ per weight block, and three 5120-wide columns (17 KB) spill the 16 KB L1 (the ga
   vs 1395 ms in the profile window; the 8704 x 5120 gate/up at 3 columns 131 us, ~360 GB/s: canonical 34-byte blocks
   are only 2-byte aligned, and Q8_0's activations are no larger than its weights). Decode at 2K 54.5 -> 53.0.
 - MTP status (2x MI50, n-max 2): Q4_0 chat 69.5, tg at 2K 77.3 (plain 50.2); Q8_0 chat 47.9, tg at 2K 54.3 (plain 37.3).
+- Shape sweep of the staged 2-4 column kernels on repacked Q8_0 MTP (GGML_CUDA_RP_NC_SHAPE, default 0 = unchanged):
+  32 rows x 32 lanes (3) is best: fused gate/up 218 -> 176 us (~534 GB/s), staged total -6%. Repacked Q8_0 MTP is only on
+  par with the canonical path, and it needs non-default repack settings: not enabled.
+- MTP round breakdown, LLAMA_SPEC_TIMING=1, 27B Q4_0 (~34 ms a round): verify + host accept ~30.5 ms (87%); draft
+  phase 3.6 ms, of which GPU 1.4 ms and host ~2.2 ms (catch-up 0.5, two graph submits 0.64, sampling 0.16, syncs).
+- How quartz gets > 2x from MTP (qwen35_cycle.hip, qwen35_mtp.hip): one persistent kernel per card runs a round end to
+  end (verify of T rows, accept on device, MTP catch-up and drafts with on-device argmax merged across cards, no host
+  sync); hand-written 2-4 row GEMVs that read each weight once for all rows; 3 drafts with an acceptance-adapted width.
+  ~2.4-2.7 tokens a round at ~1.2x a plain step. Ours: ~2.36 tokens at ~1.7x. The verify pass is the gap.
+- Fewer sync points per layer: the 2 allreduces per layer are inherent to the TP split; replicating the mixer to drop
+  one would save ~1.2 ms of allreduce per token but add ~2.2 GB of weight reads per card (~3 ms). Not pursued.

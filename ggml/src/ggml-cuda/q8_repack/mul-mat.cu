@@ -17,6 +17,13 @@ static void ggml_cuda_mul_mat_repacked_slice(ggml_backend_cuda_context & ctx,
         float * dst_d, int64_t ne00, int64_t ne01, int64_t ne11,
         cudaStream_t stream, bool u4act = false, uint32_t dst_s1 = 0,
         bool u4p8 = false, bool u4x16 = false, bool u4q41 = false);
+// GGML_CUDA_RP_NC_SHAPE (sweep switch for the staged 2-4 column mat-vecs): 0 the adaptive rows (64 or 32 rows, 16 lanes),
+// 1: 32 rows x 16 lanes, 2: 64 x 16, 3: 32 rows x 32 lanes, 4: 16 rows x 32 lanes
+static int rp_nc_shape() {
+    static const int v = [] { const char * e = getenv("GGML_CUDA_RP_NC_SHAPE"); return e ? atoi(e) : 0; }();
+    return v;
+}
+
 template <ggml_type WT, bool U4ACT = false, bool U4P8 = false, bool U4Q41 = false, bool SUMW = false>
 static void ggml_cuda_mul_mat_repacked_nc_t(
         const uint8_t * w, const block_q8_1 * xq, float * dst_d,
@@ -842,9 +849,12 @@ static void ggml_cuda_mul_mat_repacked_nc_t(
     const int  nc_rows = nc_lds == 2 ? 64 : nc_lds == 1 ? 32 : rows64_ok ? 64 : rows32_ok ? 32 : 0;
     if (nc_lds > 0 && (WT != GGML_TYPE_Q8_0 || nc_lds_q8) && !U4ACT && !U4P8 && !U4Q41 && ne11 >= 2 && ne11 <= 4 && nc_shm <= 48*1024 && nc_work_ok &&
             (nc_rows == 64 ? rows64_ok || nc_lds == 2 : rows32_ok || nc_lds == 1)) {
-#define RP_NC_L(R, NWV, NC) mul_mat_vec_repacked_nc_lds<R, NWV, NC, 1, 16, WT><<<dim3((ne01 + R - 1)/R), NWV*64, nc_shm, stream>>>( \
+#define RP_NC_L(R, NWV, NC, L) mul_mat_vec_repacked_nc_lds<R, NWV, NC, 1, L, WT><<<dim3((ne01 + R - 1)/R), NWV*64, nc_shm, stream>>>( \
             w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys)
-#define RP_NC_LW(NC) if (nc_rows == 64) { RP_NC_L(64, 16, NC); } else { RP_NC_L(32, 8, NC); }
+#define RP_NC_LW(NC) switch (rp_nc_shape()) { \
+            case 1: RP_NC_L(32, 8, NC, 16); break; case 2: RP_NC_L(64, 16, NC, 16); break; \
+            case 3: RP_NC_L(32, 16, NC, 32); break; case 4: RP_NC_L(16, 8, NC, 32); break; \
+            default: if (nc_rows == 64) { RP_NC_L(64, 16, NC, 16); } else { RP_NC_L(32, 8, NC, 16); } break; }
         switch (ne11) {
             case 2:  RP_NC_LW(2); break;
             case 3:  RP_NC_LW(3); break;
@@ -1493,9 +1503,12 @@ void ggml_cuda_mul_mat_vec_repacked_fused_nc(ggml_backend_cuda_context & ctx,
     const size_t shm = (size_t) ne11 * xs * sizeof(block_q8_1);
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const bool rows64 = (ne01 + 63) / 64 >= 2 * nsm;
-#define RP_NCF(WT_, R, NWV, NC) mul_mat_vec_repacked_nc_lds_fused<R, NWV, NC, 1, 16, WT_><<<dim3((ne01 + R - 1)/R), NWV*64, shm, stream>>>( \
+#define RP_NCF(WT_, R, NWV, NC, L) mul_mat_vec_repacked_nc_lds_fused<R, NWV, NC, 1, L, WT_><<<dim3((ne01 + R - 1)/R), NWV*64, shm, stream>>>( \
         w, xq, dst_d, (uint32_t) ne00, (uint32_t) ne01, xs, ys, w_gate, fusion->glu_op)
-#define RP_NCF_R(WT_, NC) if (rows64) { RP_NCF(WT_, 64, 16, NC); } else { RP_NCF(WT_, 32, 8, NC); }
+#define RP_NCF_R(WT_, NC) switch (rp_nc_shape()) { \
+        case 1: RP_NCF(WT_, 32, 8, NC, 16); break; case 2: RP_NCF(WT_, 64, 16, NC, 16); break; \
+        case 3: RP_NCF(WT_, 32, 16, NC, 32); break; case 4: RP_NCF(WT_, 16, 8, NC, 32); break; \
+        default: if (rows64) { RP_NCF(WT_, 64, 16, NC, 16); } else { RP_NCF(WT_, 32, 8, NC, 16); } break; }
 #define RP_NCF_W(WT_) switch (ne11) { case 2: RP_NCF_R(WT_, 2); break; case 3: RP_NCF_R(WT_, 3); break; default: RP_NCF_R(WT_, 4); break; }
     if (src0->type == GGML_TYPE_Q4_0) { RP_NCF_W(GGML_TYPE_Q4_0) } else { RP_NCF_W(GGML_TYPE_Q8_0) }
 #undef RP_NCF_W
