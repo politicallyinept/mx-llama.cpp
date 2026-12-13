@@ -785,6 +785,16 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
         // not a trunk layer's, so the sibling lookups the rules below rely on would
         // miss and abort on an empty fallback, and splitting a head that folds a
         // 4-branch residual would allreduce a 10240-wide vector per drafted token.
+        // The MTP block's own LM head (nextn.shared_head_head, e.g. a Q4_0 copy of the
+        // output head added for the drafter) stands in for output.weight, so it takes the
+        // output head's split: vocabulary-parallel, or mirrored when the output is. Under
+        // the block mirror below every lane would read the whole head per drafted token.
+        static const std::regex pattern_nextn_head("blk\\.\\d*\\.nextn\\.shared_head_head\\.weight");
+        if (ud->model->hparams.n_layer_nextn > 0 && std::regex_match(tensor_name, pattern_nextn_head)) {
+            return get_tensor_config_impl(ud->model->tensor_mirror_output() ?
+                GGML_BACKEND_SPLIT_AXIS_MIRRORED : GGML_BACKEND_SPLIT_AXIS_1);
+        }
+
         if (ud->model->hparams.n_layer_nextn > 0) {
             // A block index reaches here in two spellings: weights as blk.<il>.<name>
             // and cache entries as cache_{k,v}_l<il>. Both must be mirrored for the MTP

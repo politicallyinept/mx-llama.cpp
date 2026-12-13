@@ -264,3 +264,20 @@ replies keep paying.
 Depth 3 loses on chat because of acceptance there, not rebuild overhead. Per-token p_min stays slow: about ten
 shapes rotate per KV padding step, each paying two uncaptured runs plus a capture. A round-level depth switch
 (depth 3 while recent rounds accept everything, else 2) would keep two shapes per context.
+
+### Q4_0 LM head for the MTP drafter
+The 27B Q4_0 GGUF ships no nextn.shared_head_head, so each drafted token runs the target's Q6_K output head (995 MiB,
+~80% of a draft step's weight bytes). internal/scripts/add_mtp_head.py copies a GGUF and adds
+blk.<nextn>.nextn.shared_head_head.weight requantized from output.weight (Q4_0 by default, 682 MiB); the target
+head is untouched, so target outputs cannot change. The new head is split by vocabulary like output.weight
+(llama-model.cpp rule ahead of the MTP block mirror); mirrored it would cost each lane the whole head per token.
+VRAM: +~340 MiB per card at TP2. Same-run A/B, per-shape sched + fast replay on both lanes:
+
+| | tg 2K | chat t0 | chat t0.7 | acceptance | draft call |
+|---|---|---|---|---|---|
+| depth 2, Q6_K head | 81.8 | 75.1 | 72.2 | 0.658 | 3.48 ms |
+| depth 2, Q4_0 head | **82.9** | **76.6** | **73.0** | 0.656 | 3.17 ms |
+| depth 3, Q6_K head | 90.4 | 68.3 | 67.0 | 0.552 | 5.24 ms |
+| depth 3, Q4_0 head | 88.8 | 70.9 | 66.1 | 0.551 | 4.83 ms |
+
+Acceptance is unchanged; the draft step is 0.3-0.4 ms faster. Depth 3 moves are within lane noise (lanes swapped).
