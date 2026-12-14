@@ -526,3 +526,10 @@ Levers, rough size (targets: Quartz Q8_0 ~2870-2930, llmx published 3139):
    the other): up to the full ~210 ms (+20%+), structural.
 3. GEMM efficiency: ~6 TFLOP-equivalent per card in ~350 ms is about a third of the MI50's int8 dot peak;
    kernel tuning, open-ended.
+- LLAMA_MTP_PREFILL_TAIL=<n> (new, opt-in; server passes the prompt end via common_speculative_set_prompt_end):
+  prompt chunks ending before (end - n) skip the drafter decode; their drafter cells are dropped and the last hidden
+  row is carried as pending_h. With KV-only chunks on in both arms, n=2048:
+  Flash-Next prefill 1604/1672/1576 -> 1653/1691/1721 (18.5K now equals MTP-off, 1708), acceptance 0.742 -> 0.702,
+  chat 100.0 -> 101.1. Qwen4 prefill 1922/1945/1763 -> 1854/2004/1837 (2K: no chunk skipped, lane noise),
+  acceptance 0.627 -> 0.598. Flattens the long-prompt growth of MTP's prefill cost at a draft-quality cost on long
+  prompts; outputs unaffected. Opt-in; owner decision whether to deploy.

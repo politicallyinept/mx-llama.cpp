@@ -238,6 +238,9 @@ struct common_speculative_impl {
 
     virtual bool process(const common_batch & batch) = 0;
 
+    // the server tells the drafter where the prompt being processed ends (LLAMA_MTP_PREFILL_TAIL)
+    virtual void set_prompt_end(llama_seq_id /*seq_id*/, llama_pos /*end*/) {}
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -2872,6 +2875,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // captures stay warm. 0/unset: always n_max.
     int                  depth_lo = [] { const char * e = getenv("LLAMA_MTP_DEPTH_LO"); return e ? std::max(0, atoi(e)) : 0; }();
     std::vector<int32_t> depth_cur;
+    // LLAMA_MTP_PREFILL_TAIL=<n>: build the drafter's prompt KV only for the last n tokens (chunk granularity).
+    // Earlier prompt chunks skip the drafter decode: their stale drafter cells are dropped and only the pending
+    // hidden row is carried forward. Saves the drafter's prompt pass on long prompts; the MTP block then attends
+    // only to the prompt's tail (drafts may get worse on long prompts, target outputs cannot change).
+    int                    prefill_tail = [] { const char * e = getenv("LLAMA_MTP_PREFILL_TAIL"); return e ? std::max(0, atoi(e)) : 0; }();
+    std::vector<llama_pos> prompt_end;
+
+    void set_prompt_end(llama_seq_id seq_id, llama_pos end) override {
+        if (seq_id >= 0 && seq_id < (llama_seq_id) prompt_end.size()) {
+            prompt_end[seq_id] = end;
+        }
+    }
 
     std::vector<int>                i_last;
     std::vector<std::vector<float>> chain_h;
@@ -3047,6 +3062,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         verify_h.assign(n_seq, {});
         verify_h_rows.assign(n_seq, 0);
         depth_cur.assign(n_seq, 0);
+        prompt_end.assign(n_seq, -1);
 
         disabled.assign(n_seq, false);
         // Non-finite draft probabilities mean the MTP hidden carry is invalid; fall back to target-only decode.
@@ -3445,6 +3461,40 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return ok;
     }
 
+    // LLAMA_MTP_PREFILL_TAIL: a single-sequence prompt chunk that ends before (prompt end - tail) skips the drafter
+    // decode. Its last hidden row still becomes pending_h (the next chunk's first token reads it) and the drafter
+    // cells from its first position on are dropped (stale cells of an earlier request must not be attended).
+    bool skip_prompt_chunk(const common_batch & batch_in) {
+        const llama_seq_id seq_id = batch_in.tokens[0].seq_id;
+        if (seq_id < 0 || seq_id >= (llama_seq_id) prompt_end.size() || prompt_end[seq_id] < 0) {
+            return false;
+        }
+        int32_t k_last = -1;
+        for (int32_t k = 0; k < (int32_t) batch_in.size(); ++k) {
+            const auto & t = batch_in.tokens[k];
+            if (t.seq_id != seq_id || !t.seq_ids_extra.empty() || t.output) {
+                return false; // mixed sequences or an output row: take the normal path
+            }
+            k_last = k;
+        }
+        if (batch_in.tokens[k_last].pos[0] >= prompt_end[seq_id] - prefill_tail) {
+            return false; // the chunk reaches into the tail
+        }
+        auto * ctx_tgt = this->params.ctx_tgt;
+        auto * ctx_dft = this->params.ctx_dft;
+        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, batch_in.tokens[0].pos[0], -1);
+        if (dev_rows) {
+            llama_get_embeddings_nextn_rows(ctx_tgt, k_last, 1, pending_h[seq_id].data());
+        } else {
+            std::memcpy(pending_h[seq_id].data(), llama_get_embeddings_nextn_ith(ctx_tgt, k_last), (size_t) n_embd * sizeof(float));
+        }
+        if (spec_timing) {
+            SPC_INF("%s: prompt chunk [%d, %d] skipped (tail %d of %d)\n", __func__, batch_in.tokens[0].pos[0],
+                    batch_in.tokens[k_last].pos[0], prefill_tail, prompt_end[seq_id]);
+        }
+        return true;
+    }
+
     bool process(const common_batch & batch_in) override {
         if (batch_in.size() <= 0) {
             return true;
@@ -3496,6 +3546,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         if (adaptive_disable && all_disabled()) {
+            return true;
+        }
+
+        if (prefill_tail > 0 && n_tokens > 1 && !batch_in.has_embd() && skip_prompt_chunk(batch_in)) {
             return true;
         }
 
@@ -5002,6 +5056,15 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
         common_time_meas tm(impl->t_begin_us, !impl->gen_perf);
         impl->begin(seq_id, prompt);
         impl->n_call_begin++;
+    }
+}
+
+void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos end) {
+    if (spec == nullptr) {
+        return;
+    }
+    for (auto & impl : spec->impls) {
+        impl->set_prompt_end(seq_id, end);
     }
 }
 

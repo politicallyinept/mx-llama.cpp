@@ -87,6 +87,9 @@ common_speculative_draft_params & common_speculative_get_draft_params(common_spe
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
 
 // process the batch and update the internal state of the speculative context
+// prompt end position for seq_id (LLAMA_MTP_PREFILL_TAIL); call when the slot starts processing its prompt
+void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos end);
+
 bool common_speculative_process(common_speculative * spec, const common_batch & batch);
 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
