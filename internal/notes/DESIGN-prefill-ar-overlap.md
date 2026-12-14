@@ -17,7 +17,15 @@ each layer's next op waits for the sum. Overlap targets that remainder. Owner pr
 - Token graphs (`tg_cache`, HIP graph capture of a whole split graph) can capture prefill shapes that repeat
   (2048-token chunks). Captured graphs replay the AR kernels baked in.
 
-## Step 1 (contained, est. +10%): split the producing op, reduce the first half early
+## Revision 2026-12-14 (after tracing the collectives)
+One 1771-token Qwen4 forward issues ~153 collectives: hc_mixed token-split joins 74, ffn_out ADD 39,
+linear_attn_out MUL_MAT 30, attn_output MUL_MAT 10. Step 1 can only hide an allreduce behind a large producing
+matmul: 40 of 153. Estimate revised to **+2-5%** (0.5-1 ms hidden per eligible collective, ~870 ms per 2K prompt).
+Also measured: 8-bit RCCL wires for the token-split collectives (GGML_TP_AR_QWIRE/NCCL_AR_WIRE/TS_WIRE) no change;
+LLAMA_TP_HC_TSPLIT=0 (no joins, replicated hyper-connections) equal. The bulk of the overlap ceiling sits in the
+joins and the cheap ffn_out ADD, which only Step 2 (micro-batch interleave) can hide.
+
+## Step 1 (contained, revised est. +2-5%): split the producing op, reduce the first half early
 For an AR subgraph whose last node is a MUL_MAT (or MoE combine) with >= N_MIN rows (prefill only):
 1. At rebuild (where lane cgraphs are partitioned), replace the lane's last node L (rows [0, n)) by two nodes over
    row views: L_A (rows [0, n/2)) and L_B (rows [n/2, n)), writing into the same output tensor (views of src1 rows

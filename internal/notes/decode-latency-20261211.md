@@ -560,3 +560,14 @@ Levers, rough size (targets: Quartz Q8_0 ~2870-2930, llmx published 3139):
   (decode payloads stay under the 1 MB floor). 27B Q4_0 (MTP depth 2): 606/601/570 vs 575/570/542 (+5%),
   acceptance 0.733 vs 0.722. Perplexity: Qwen4 3.7694 vs 3.7541, 27B 3.3513 vs 3.3467 (both within error).
   Applies to 2-card tensor groups (the P2P path); Flash-Next's 4-card groups go through RCCL (preset q8 wire).
+
+### Qwen4 prefill collectives (GGML_META_RUN_DEBUG, one 1771-token forward, 2 cards)
+Producing node of each collective: hc_mixed (CONT, token-split join = all-gather) 74; ffn_out (ADD) 39;
+linear_attn_out (MUL_MAT) 30; attn_output (MUL_MAT) 10. With MX_PRESET=qwen4-tp2's LLAMA_TP_HC_TSPLIT=2 the
+hyper-connections run token-split: block outputs become reduce-scatters (GGML_TP_TS_REDUCE) and the mixed stream is
+re-joined by all-gathers before attention/MoE, both on the RCCL path (ggml_backend_cuda_comm_ts_nccl): reduce-scatter
+bf16 (q8_0 with GGML_TP_AR_QWIRE=1 GGML_NCCL_AR_WIRE=q8_0), all-gather f16 (q8_0 with GGML_TP_TS_WIRE=q8_0). The
+Flash-Next q8wire preset sets those; qwen4-tp2 does not. The P2P 8-bit wire only covers the remaining allreduces.
+- Qwen4 Q4_0 prefill with the 8-bit P2P wire, two more knobs (2K/9K/18.5K, vs the same config without them):
+  + 8-bit RCCL wires (GGML_TP_AR_QWIRE=1 GGML_NCCL_AR_WIRE=q8_0 GGML_TP_TS_WIRE=q8_0): 2375/2320/2064 vs 2357/2308/2058;
+  LLAMA_TP_HC_TSPLIT=0: 2303/2287/2065 vs 2351/2319/2071. Both no change.

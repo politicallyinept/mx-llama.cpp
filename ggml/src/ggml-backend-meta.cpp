@@ -6311,8 +6311,10 @@ per_subgraph_dispatch:
             ggml_cgraph * cg0 = backend_ctx->backend_configs[lane_lo].cgraphs[i].cgraph_main;
             const char * last = (cg0->n_nodes > 0 && cg0->nodes[cg0->n_nodes-1]) ? cg0->nodes[cg0->n_nodes-1]->name : "(none)";
             const char * first = (cg0->n_nodes > 0 && cg0->nodes[0]) ? cg0->nodes[0]->name : "(none)";
-            fprintf(stderr, "[run] sg%zu stage=%zu lanes=[%zu,%zu) n_nodes=%d first=%s last=%s closure=%d\n",
-                    i, stage, lane_lo, lane_hi, cg0->n_nodes, first, last, (int) sg.closure);
+            const ggml_tensor * ln = cg0->n_nodes > 0 ? cg0->nodes[cg0->n_nodes-1] : nullptr;
+            fprintf(stderr, "[run] sg%zu stage=%zu lanes=[%zu,%zu) n_nodes=%d first=%s last=%s op=%s ne=[%lld,%lld] closure=%d\n",
+                    i, stage, lane_lo, lane_hi, cg0->n_nodes, first, last, ln ? ggml_op_name(ln->op) : "-",
+                    ln ? (long long) ln->ne[0] : 0LL, ln ? (long long) ln->ne[1] : 0LL, (int) sg.closure);
         }
         const uint64_t prof_t0 = backend_ctx->prof ? ggml_meta_prof_now() : 0;
 
