@@ -510,3 +510,19 @@ Same context (-c 20480), MTP on vs off, prefill t/s at 2K / 9K / 18.5K:
   mostly the draft head), layout copies (cpy_scalar_transpose +32, concat_non_cont +22), quantize +20, attention +23.
 - Remaining lever (owner decision): catch the drafter up on only the prompt's tail; flat cost, possible acceptance
   loss on long prompts, outputs unaffected.
+
+### Qwen4 prompt path profile (TODO item, 2026-12-14)
+Qwen4-35B-A3B Q4_0, canonical path, no MTP, rocprofv3 over 4 prompts (~1.9-2K tokens each), card 1, ~0.97 s per
+2K prompt (2130 t/s). Share of kernel time:
+- gcn_kq4_gemm 37.6% (dense + expert GEMMs, ~350 ms per 2K prompt)
+- ggml_cuda_ar_p2p_kernel 23.2% (~210 ms per 2K prompt): 2 allreduces x 40 layers x 2048 x 5120 on a bf16 wire
+  (already the P2P default above 128 KB) = ~1.7 GB over PCIe per prompt; link-bound.
+- gated_delta_net_colthread 6.1%, moe_vec_q 4.8%, mul_mat_q 2.8%, rocBLAS Cijk 2.6%, flash_attn_tile 2.5%,
+  gcn_q8x_quantize 2.1%, then many small ops (hc pre/post, bin_bcast, conv, copies) at 1-1.5% each.
+Levers, rough size (targets: Quartz Q8_0 ~2870-2930, llmx published 3139):
+1. 8-bit wire in the P2P allreduce kernel for prefill-sized payloads (the RCCL path has q8 wire; the P2P path
+   only bf16): ~-100 ms per 2K prompt (~+10%), lossy, needs a perplexity check.
+2. Overlap the allreduce with the next block's compute (split the ubatch into halves, reduce one while computing
+   the other): up to the full ~210 ms (+20%+), structural.
+3. GEMM efficiency: ~6 TFLOP-equivalent per card in ~350 ms is about a third of the MI50's int8 dot peak;
+   kernel tuning, open-ended.
