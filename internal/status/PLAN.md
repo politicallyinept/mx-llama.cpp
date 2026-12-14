@@ -15,6 +15,14 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   kernel-routing-log; keep the ledger warning, do NOT un-flag; n-max 1 is not a remedy.
   → MY-OPEN-ITEMS §96 addendum 85.
 
+## Open TODO (added 2026-12-14; context: internal/status/BEST-SETTINGS.md, internal/notes/decode-latency-20261211.md)
+- [ ] **Qwen4 base decode gap.** Our Qwen4-35B-A3B MTP chat (~111-121 t/s) is about llmx's *plain* decode (~119 on
+  2x MI50). Profile a plain Qwen4 decode step (MoE experts, router, allreduce) against llmx and close the base gap.
+- [ ] **Qwen4 + DFlash2 drafter.** Quartz reports 216-227 t/s solo on Qwen4-35B-A3B Q8_0 with a DFlash2 drafter. No
+  Qwen4 DFlash2 GGUF is on disk (owner decision: download). Then A/B against MTP with the new stack.
+- [ ] **Round fusion for the 27B (Quartz-style).** Quartz runs a whole MTP round in one persistent kernel per card
+  (round ~1.3x a plain step vs our ~1.9x); our remaining 27B Q8_0 gap to Quartz. Large project; scope first.
+
 ## Queued
 - **taskL4 Q8_0 DFlash2 chat entry live load test** on build 13380 — QUEUED (separate GPU
   agent; not run as of 2026-12-08; do not claim it ran). Determines whether the draft-load
