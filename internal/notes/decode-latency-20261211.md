@@ -585,3 +585,52 @@ not token-graph captured. 2-card groups only.
 - Prefill (8-bit wire on in both arms, 2K/9K/18.5K): 2366/2327/2070 vs 2347/2308/2051 and 2347/2309/2061 vs
   2351/2318/2069 (both lane orders): within noise. Concurrent AR and GEMM slow each other; only 40 of 155
   collectives are eligible. Left opt-in, off. The fork/join machinery is the base for Step 2.
+
+### Overlap: 27B dense check and Step 2 (row pipelining, GGML_TP_AR_OVERLAP=2) - 2026-12-14
+**27B Q4_0 (MTP depth 2, 8-bit wire), server prefill 2K/9K/18.5K:**
+- GGML_CUDA_AR_SKIP=1 (timing only): 648/648/616 vs 601/599/572 -> the allreduce ceiling on the dense model is **+7-8%**
+  (Qwen4: +28% before the 8-bit wire).
+- Step 1 (GGML_TP_AR_OVERLAP=1) did not engage in the 27B server graph ("0 of 128 AR subgraphs split"); its on/off
+  pairs were A/A (607/611/581 vs 604/600/569, 601/606/580 vs 606/604/576). In llama-perplexity's graph it splits 65 of
+  128.
+**Step 1 profile, contention** (rocprofv3, Qwen4, side-queue AR concurrent with compute): gcn_kq4_gemm 470 -> 600 us
+(+28%) when an AR runs beside it; the half-payload AR takes ~400 us. Overlap hides an AR at ~1/3 of its cost; Step 1
+netted ~0 because AR(B) was never hidden (the next subgraph joined on it).
+**Step 2 implementation** (ggml-backend-meta.cpp; design in DESIGN-prefill-ar-overlap.md):
+- Row-wise AR subgraphs (Qwen4 FFN/MoE blocks with LLAMA_TP_HC_TSPLIT=0; the 27B's FFN) run as two token halves.
+  Intermediates go to a per-lane scratch buffer (Qwen4 336 MiB, 27B 142 MiB per card) because the allocator's reuse
+  inside the MoE block made 37 of 40 in-place splits unsafe (byte-range hazard check). Nodes read outside the subgraph
+  stay in place. The next whole-split subgraph waits per half (side-stream marks) instead of joining.
+- Engagement (2K ubatch): Qwen4 76 of 80 collectives split (36 whole, 40 last-matmul, 36 lazy); 27B 128 of 128
+  (63 whole, 65 last-matmul, 63 lazy).
+- Correctness: 27B perplexity 3.3513 = the 8-bit-wire baseline exactly. Qwen4 3.7491 vs 3.7700; KLD vs the same config
+  without the split: mean 0.0234, same top 94.3% - the same as the baseline at -ub 1024 (0.0239, 94.0%), Step 1 for
+  control 0.000000 / 100%. Lazy waits change nothing (3.7491 with GGML_TP_AR_OVERLAP_NO_LAZY=1). Reading: Qwen4's
+  FFN kernels change numerics with batch size (not the row-lane MoE kernel: GGML_CUDA_MOE_VEC_MAX_AVG=31 gives the
+  same 3.7491); the split itself is exact on the dense model.
+**Step 2 prefill A/B** (server, 2K/9K/18.5K, both lane orders):
+- Qwen4 Q4_0 (no MTP, TSPLIT=0, 8-bit wire): on 2301/2259/2057 vs off 2311/2292/2059; on 2285/2243/2039 vs off
+  2322/2299/2078: **-1 to -2%**.
+- 27B Q4_0 (MTP depth 2): on 591/597/581 vs off 601/590/571; on 587/600/567 vs off 605/603/564: neutral.
+**Why (rocprofv3, Qwen4, 3 prompts + warmup, card 0, busy GPU time):**
+| config | compute | exposed AR | busy |
+|---|---|---|---|
+| off | 3331 | 262 | 3593 |
+| Step 2 | 3469 | 89 | 3558 |
+| off, GGML_CUDA_GCN_GEMM_SPLIT=1 (no split-K) | 3216 | 301 | 3518 |
+| Step 2, no split-K | 3408 | 85 | 3493 |
+| Step 2, no split-K, no lazy | 3358 | 143 | 3501 |
+| Step 2, no split-K, AR 16 blocks | 3473 | 113 | 3586 |
+| Step 2, no split-K, AR 8 blocks | 3390 | 161 | 3551 |
+| off, no split-K, AR 16 blocks | 3138 | 323 | 3461 |
+- The overlap works (exposed allreduce 262 -> 85 ms), but the compute grows by about as much: half-batch GEMMs fall
+  into split-K (gcn_q8_splitk_reduce 2 -> 83 ms), the hc_post_norm kernel at the head of each split FFN block runs
+  ~2x slower next to the in-flight allreduce (90 -> 204 ms), and 6400 more launches.
+- Fewer allreduce blocks do not reduce the interference (the GEMMs still slow, the allreduce gets longer): it sits in
+  the memory/PCIe path (the peer's writes landing in HBM), not in CU occupancy. On MI50 an allreduce overlapped with
+  compute costs about what it hides, so neither overlap step can pay on these models.
+- **Step 2 closed** (opt-in GGML_TP_AR_OVERLAP=2, off). Side findings A/B'd separately: no split-K, 16-block AR.
+- Side findings, server A/B (Qwen4 Q4_0 production config, 8-bit wire, prefill 2K/9K/18.5K): GGML_CUDA_GCN_GEMM_SPLIT=1
+  (no split-K) 2335/2286/2028 and 2345/2298/2054 vs base 2358/2314/2057 and 2342/2304/2049: neutral.
+  + GGML_CUDA_AR_P2P_LARGE_BLOCKS=16: 2270/2232/1996 and 2258/2215/1983: -3%. Both rejected; the profile-level
+  differences above (single profiled run each) were within run-to-run noise.

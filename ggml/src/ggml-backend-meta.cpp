@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <array>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -3086,7 +3087,11 @@ struct ggml_backend_meta_context {
         bool on = false;
         std::vector<ggml_cgraph *> pre, a, b; // per lane of the stage
         std::vector<ggml_tensor *> la, lb;    // per lane: the row halves of the last node
+        bool full    = false;                 // Step 2: a and b hold the whole subgraph's token halves, pre is null
+        bool lazy_in = false;                 // Step 2: wait per half for the previous subgraph's split allreduce
     };
+    std::vector<ggml_backend_buffer_t> ovl_scratch;  // Step 2: per lane, the halves' intermediates (no reuse inside)
+    bool ovl_side_pending = false;            // Step 2: side-stream allreduces not yet joined by the compute stream
     std::vector<ovl_split> ovl;
     bool                   ovl_any = false;
     ggml_context_ptr       ovl_ctx;
@@ -3701,6 +3706,11 @@ static void ggml_backend_meta_free(ggml_backend_t backend) {
     GGML_ASSERT(ggml_backend_is_meta(backend));
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
     backend_ctx->accum_shutdown();
+    for (ggml_backend_buffer_t b : backend_ctx->ovl_scratch) {
+        if (b != nullptr) {
+            ggml_backend_buffer_free(b);
+        }
+    }
     delete backend_ctx;
     delete backend;
 }
@@ -4150,6 +4160,100 @@ struct ggml_meta_chunk_trace_guard {
         }
     }
 };
+
+// ---- GGML_TP_AR_OVERLAP=2 (Step 2, row pipelining): which subgraphs can run as two token halves --------------------
+// A lane subgraph qualifies when every node computes each token row from the same token row of its inputs (norms,
+// elementwise ops, matmuls with weights, the MoE ops, views that keep the token dimension). For every tensor the token
+// dimension is its outermost non-unit dimension and has T entries; weights (anything outside a compute buffer) have no
+// token dimension. The halves run in place: half A writes rows [0, h) of each node's own buffer, half B rows [h, T).
+static int ggml_meta_rp_outer(const ggml_tensor * t) {
+    for (int d = GGML_MAX_DIMS - 1; d >= 0; d--) {
+        if (t->ne[d] > 1) {
+            return d;
+        }
+    }
+    return -1;
+}
+
+static bool ggml_meta_rp_is_const(const ggml_tensor * t) {
+    const ggml_tensor * b = t->view_src ? t->view_src : t;
+    return b->buffer == nullptr || ggml_backend_buffer_get_usage(b->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE;
+}
+
+static bool ggml_meta_rp_is_view_op(ggml_op op) {
+    return op == GGML_OP_VIEW || op == GGML_OP_RESHAPE || op == GGML_OP_PERMUTE || op == GGML_OP_TRANSPOSE || op == GGML_OP_NONE;
+}
+
+// token dimension of node n given the token dims of its sources (-1 = not a token tensor, -2 = not row-wise)
+static int ggml_meta_rp_node_td(const ggml_tensor * n, const int * src_td, int64_t T, const char ** why) {
+    const int o = ggml_meta_rp_outer(n);
+    if (o < 0 || n->ne[o] != T || n->data == nullptr) {
+        *why = "out-not-token";
+        return -2;
+    }
+    const ggml_tensor * s0 = n->src[0];
+    switch (n->op) {
+        case GGML_OP_VIEW: case GGML_OP_RESHAPE: case GGML_OP_PERMUTE: case GGML_OP_TRANSPOSE: {
+            if (s0 == nullptr || src_td[0] < 0 || s0->data == nullptr) { *why = "view-src"; return -2; }
+            const ptrdiff_t off = (const char *) n->data - (const char *) s0->data;
+            if (n->nb[o] != s0->nb[src_td[0]] || off < 0 || (size_t) off >= s0->nb[src_td[0]]) { *why = "view-layout"; return -2; }
+            return o;
+        }
+        case GGML_OP_MUL_MAT:
+            if (src_td[0] != -1 || src_td[1] != o) { *why = "mul_mat"; return -2; }
+            return o;
+        case GGML_OP_MUL_MAT_ID:
+            if (src_td[0] != -1 || o != 2 || src_td[1] != 2 || src_td[2] != 1) { *why = "mul_mat_id"; return -2; }
+            return o;
+        case GGML_OP_GET_ROWS:
+            if (src_td[0] == -1 && src_td[1] >= 0 && o == src_td[1] + 1) { return o; }
+            if (src_td[0] == 2 && src_td[1] == 1 && o == 2) { return o; }
+            *why = "get_rows";
+            return -2;
+        case GGML_OP_RMS_NORM: case GGML_OP_NORM: case GGML_OP_ARGSORT: case GGML_OP_TOP_K: case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN: case GGML_OP_SOFT_MAX:
+            if (o == 0) { *why = "reduce-over-tokens"; return -2; }
+            if (n->op == GGML_OP_SOFT_MAX && (n->src[1] != nullptr || n->src[2] != nullptr)) { *why = "soft_max-mask"; return -2; }
+            // fallthrough
+        case GGML_OP_ADD: case GGML_OP_SUB: case GGML_OP_MUL: case GGML_OP_DIV: case GGML_OP_SCALE: case GGML_OP_UNARY:
+        case GGML_OP_GLU: case GGML_OP_CONT: case GGML_OP_DUP: case GGML_OP_CLAMP: case GGML_OP_SQR: case GGML_OP_SQRT:
+        case GGML_OP_ADD_ID: case GGML_OP_DSV4_HC_PRE: case GGML_OP_DSV4_HC_POST: {
+            // the hyper-connection ops mix tensors of different rank ([n_embd, T] with [n_embd, hc, T]); every other op
+            // here lines its sources up dimension by dimension, so a token source must have the output's token dim
+            const bool hc_op = n->op == GGML_OP_DSV4_HC_PRE || n->op == GGML_OP_DSV4_HC_POST;
+            bool any = false;
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                if (n->src[k] == nullptr || src_td[k] == -1) {
+                    continue;
+                }
+                if (src_td[k] < 0 || (!hc_op && src_td[k] != o)) { *why = "src"; return -2; }
+                any = true;
+            }
+            if (!any) { *why = "no-token-src"; return -2; }
+            return o;
+        }
+        default:
+            *why = ggml_op_name(n->op);
+            return -2;
+    }
+}
+
+// byte range of rows [r0, r0+nr) along token dim td (td < 0: whole tensor)
+static std::pair<uintptr_t, uintptr_t> ggml_meta_rp_range(const ggml_tensor * t, int td, int64_t r0, int64_t nr) {
+    uintptr_t lo = (uintptr_t) t->data;
+    size_t ext = std::max(t->nb[0], ggml_type_size(t->type));
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        int64_t ne = t->ne[d];
+        if (d == td) {
+            lo += (uintptr_t) (r0*t->nb[d]);
+            ne  = nr;
+        }
+        if (ne > 0) {
+            ext += (size_t) (ne - 1)*t->nb[d];
+        }
+    }
+    return { lo, lo + ext };
+}
 
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     GGML_ASSERT(cgraph->grads == nullptr);
@@ -5321,14 +5425,20 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
         }
 
-        // GGML_TP_AR_OVERLAP: build the split (pre / A / B) of every eligible AR subgraph, see ovl_split
+        // GGML_TP_AR_OVERLAP: split eligible AR subgraphs into halves whose allreduces run on the side stream, see ovl_split.
+        // 1 = Step 1 only (the last MUL_MAT split by rows). 2 = Step 2: also whole row-wise subgraphs (FFN/MoE blocks) as two
+        // token halves, and a row-wise subgraph that follows a split one waits per half (lazy_in) instead of a full join.
         {
-            static const bool ovl_env = [] { const char * e = getenv("GGML_TP_AR_OVERLAP"); return e != nullptr && atoi(e) != 0; }();
+            static const int ovl_mode = [] { const char * e = getenv("GGML_TP_AR_OVERLAP"); return e ? atoi(e) : 0; }();
             static const int64_t ovl_min_rows = [] { const char * e = getenv("GGML_TP_AR_OVERLAP_MIN_ROWS"); return e ? (int64_t) atoll(e) : (int64_t) 512; }();
+            static const bool ovl_no_lazy = [] { const char * e = getenv("GGML_TP_AR_OVERLAP_NO_LAZY"); return e != nullptr && atoi(e) != 0; }();
+            static const bool ovl_dbg = [] { const char * e = getenv("GGML_TP_AR_OVERLAP_DEBUG"); return e != nullptr && atoi(e) != 0; }();
             backend_ctx->ovl.assign(n_subgraphs, {});
             backend_ctx->ovl_any = false;
-            if (ovl_env && !fragment && backend_ctx->side_stream != nullptr && backend_ctx->tps == 2 &&
+            if (ovl_mode > 0 && !fragment && backend_ctx->side_stream != nullptr && backend_ctx->tps == 2 &&
                     backend_ctx->n_stages == 1 && n_backends == 2) {
+                using rng = std::pair<uintptr_t, uintptr_t>;
+                const auto hit = [](const rng & a, const rng & b) { return a.first < b.second && b.first < a.second; };
                 const auto row_split_ok = [&](const ggml_tensor * L) {
                     const ggml_tensor * x = L->src[1];
                     return L->op == GGML_OP_MUL_MAT && L->type == GGML_TYPE_F32 && L->src[2] == nullptr &&
@@ -5337,12 +5447,152 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         x->ne[2] == 1 && x->ne[3] == 1 && L->nb[0] == sizeof(float) &&
                         L->nb[1] == (size_t) L->ne[0]*sizeof(float) && x->nb[0] == sizeof(float);
                 };
-                std::vector<size_t> elig;
-                size_t mem = 0;
+                // per lane analysis of a whole-subgraph split: token dim of every node and external token input
+                struct rp_lane {
+                    std::vector<int> td;
+                    std::unordered_map<const ggml_tensor *, int> tdm; // nodes and external token inputs
+                    std::vector<std::vector<rng>> ra, rb;             // reads of half A / B per node
+                    std::vector<rng> wa, wb;                          // writes of half A / B per node (empty range: view)
+                    std::vector<size_t> soff;                         // scratch offset of each intermediate (SIZE_MAX: none)
+                    size_t need = 0;                                  // scratch bytes
+                };
+                // intermediates live in a scratch buffer; for the hazard check it sits at a fake address no real buffer has
+                const uintptr_t fake = (uintptr_t) 1 << 62;
+                const auto src_td_of = [&](rp_lane & pl, const ggml_tensor * s, int64_t T, bool add) -> int {
+                    if (s == nullptr) { return -1; }
+                    const auto it = pl.tdm.find(s);
+                    if (it != pl.tdm.end()) { return it->second; }
+                    if (ggml_meta_rp_is_const(s)) { return -1; }
+                    const int o = ggml_meta_rp_outer(s);
+                    if (o < 0 || s->ne[o] != T || s->data == nullptr) { return -2; }
+                    if (add) { pl.tdm[s] = o; }
+                    return o;
+                };
+                const auto analyze_full = [&](const ggml_cgraph * cg, rp_lane & pl, int64_t h, const char ** why) -> bool {
+                    const int n = cg->n_nodes;
+                    const ggml_tensor * L = cg->nodes[n - 1];
+                    if (L->type != GGML_TYPE_F32 || ggml_meta_rp_outer(L) != 1 || L->ne[1] < ovl_min_rows ||
+                            !ggml_is_contiguous(L) || ggml_meta_rp_is_view_op(L->op)) {
+                        *why = "last-node";
+                        return false;
+                    }
+                    const int64_t T = L->ne[1];
+                    pl.td.assign(n, -2);
+                    for (int k = 0; k < n; k++) {
+                        const ggml_tensor * nd = cg->nodes[k];
+                        int std_[GGML_MAX_SRC];
+                        for (int q = 0; q < GGML_MAX_SRC; q++) {
+                            std_[q] = src_td_of(pl, nd->src[q], T, true);
+                            if (std_[q] == -2) { *why = "ext-input"; return false; }
+                        }
+                        const int td = ggml_meta_rp_node_td(nd, std_, T, why);
+                        if (td < 0) { return false; }
+                        pl.td[k] = td;
+                        pl.tdm[nd] = td;
+                    }
+                    // every non-view node but the last computes into its own scratch slot (half-sized, no reuse inside the
+                    // subgraph; both halves use the same slots one after the other on the compute stream)
+                    // Nodes read outside the subgraph (more uses than inside it, or graph outputs) stay in place.
+                    std::unordered_map<const ggml_tensor *, int> uses_in;
+                    for (int k = 0; k < n; k++) {
+                        for (int q = 0; q < GGML_MAX_SRC; q++) {
+                            if (cg->nodes[k]->src[q] != nullptr) { uses_in[cg->nodes[k]->src[q]]++; }
+                        }
+                    }
+                    // a view chain counts as a use of its root: a node is escaping if it or any view of it escapes
+                    std::unordered_set<const ggml_tensor *> escapes;
+                    for (int k = n - 1; k >= 0; k--) {
+                        const ggml_tensor * nd = cg->nodes[k];
+                        const size_t hp = ggml_hash_find(&cg->visited_hash_set, nd);
+                        const int total = ggml_bitset_get(cg->visited_hash_set.used, hp) ? cg->use_counts[hp] : 0;
+                        const auto iu = uses_in.find(nd);
+                        if (total > (iu == uses_in.end() ? 0 : iu->second) || (nd->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                                escapes.count(nd)) {
+                            escapes.insert(nd);
+                            if (ggml_meta_rp_is_view_op(nd->op) && nd->src[0] != nullptr) {
+                                escapes.insert(nd->src[0]);
+                            }
+                        }
+                    }
+                    pl.soff.assign(n, SIZE_MAX);
+                    pl.need = 0;
+                    for (int k = 0; k < n - 1; k++) {
+                        const ggml_tensor * nd = cg->nodes[k];
+                        if (ggml_meta_rp_is_view_op(nd->op) || escapes.count(nd)) { continue; }
+                        const rng r = ggml_meta_rp_range(nd, pl.td[k], 0, std::max(h, T - h));
+                        pl.soff[k] = pl.need;
+                        pl.need += GGML_PAD(r.second - r.first, 256);
+                    }
+                    // the address of every node (and view) half, scratch ones at the fake base
+                    std::unordered_map<const ggml_tensor *, std::pair<rng, rng>> addr;
+                    const auto half_rng = [&](const ggml_tensor * t, int td) -> std::pair<rng, rng> {
+                        const auto it = addr.find(t);
+                        if (it != addr.end()) { return it->second; }
+                        return { ggml_meta_rp_range(t, td, 0, h), ggml_meta_rp_range(t, td, h, T - h) };
+                    };
+                    pl.ra.assign(n, {}); pl.rb.assign(n, {}); pl.wa.assign(n, {0, 0}); pl.wb.assign(n, {0, 0});
+                    for (int k = 0; k < n; k++) {
+                        const ggml_tensor * nd = cg->nodes[k];
+                        for (int q = 0; q < GGML_MAX_SRC; q++) {
+                            const ggml_tensor * s = nd->src[q];
+                            if (s == nullptr) { continue; }
+                            const auto it = pl.tdm.find(s);
+                            if (it == pl.tdm.end()) { continue; } // weight
+                            const auto hr = half_rng(s, it->second);
+                            pl.ra[k].push_back(hr.first);
+                            pl.rb[k].push_back(hr.second);
+                        }
+                        std::pair<rng, rng> me;
+                        if (pl.soff[k] != SIZE_MAX) {
+                            const rng ra = ggml_meta_rp_range(nd, pl.td[k], 0, h);
+                            const rng rb = ggml_meta_rp_range(nd, pl.td[k], 0, T - h);
+                            // A's data in a slot is dead once phase A ends, before B overwrites it: give the B version of
+                            // every slot its own fake range so the reordering check does not see A and B sharing a slot
+                            const uintptr_t fb = fake + ((uintptr_t) 1 << 60);
+                            me = { { fake + pl.soff[k], fake + pl.soff[k] + (ra.second - ra.first) },
+                                   { fb + pl.soff[k], fb + pl.soff[k] + (rb.second - rb.first) } };
+                        } else if (ggml_meta_rp_is_view_op(nd->op) && k < n - 1 && nd->src[0] != nullptr &&
+                                   addr.count(nd->src[0])) {
+                            // a view of a scratch node: same displacement inside the source's slot
+                            const auto sr = addr[nd->src[0]];
+                            const uintptr_t d = (uintptr_t) ((const char *) nd->data - (const char *) nd->src[0]->data);
+                            const rng ra = ggml_meta_rp_range(nd, pl.td[k], 0, h);
+                            const rng rb = ggml_meta_rp_range(nd, pl.td[k], 0, T - h);
+                            me = { { sr.first.first + d, sr.first.first + d + (ra.second - ra.first) },
+                                   { sr.second.first + d, sr.second.first + d + (rb.second - rb.first) } };
+                        } else {
+                            me = { ggml_meta_rp_range(nd, pl.td[k], 0, h), ggml_meta_rp_range(nd, pl.td[k], h, T - h) };
+                        }
+                        addr[nd] = me;
+                        if (!ggml_meta_rp_is_view_op(nd->op)) {
+                            pl.wa[k] = me.first;
+                            pl.wb[k] = me.second;
+                        }
+                    }
+                    const rng ar_a = ggml_meta_rp_range(L, 1, 0, h);
+                    for (int x = 0; x < n; x++) {
+                        // AR(A) runs on the side stream while half B computes
+                        if (hit(ar_a, pl.wb[x])) { *why = "hazard-ar"; return false; }
+                        for (const rng & r : pl.rb[x]) { if (hit(ar_a, r)) { *why = "hazard-ar"; return false; } }
+                        for (int y = x + 1; y < n; y++) {
+                            // y_A now runs before x_B
+                            if (hit(pl.wa[y], pl.wb[x])) { *why = "hazard-ww"; return false; }
+                            for (const rng & r : pl.rb[x]) { if (hit(pl.wa[y], r)) { *why = "hazard-war"; return false; } }
+                            for (const rng & r : pl.ra[y]) { if (hit(r, pl.wb[x])) { *why = "hazard-raw"; return false; } }
+                        }
+                    }
+                    return true;
+                };
+
+                std::vector<int> kind(n_subgraphs, 0);                 // 0 none, 1 Step-1 suffix split, 2 whole subgraph
+                std::vector<std::array<rp_lane, 2>> plan(n_subgraphs);
+                std::map<std::string, int> why_n;
+                size_t mem = 0, n_ar = 0;
                 for (size_t i = 0; i < n_subgraphs; i++) {
                     if (backend_ctx->subgraphs[i].closure != ggml_backend_meta_context::subgraph_closure::AR) {
                         continue;
                     }
+                    n_ar++;
                     const ggml_cgraph * cg0 = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main;
                     if (cg0->n_nodes < 1) {
                         continue;
@@ -5351,42 +5601,118 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                     if (backend_ctx->gathered_consumers.count(last_meta)) {
                         continue;
                     }
+                    const int64_t h0 = cg0->nodes[cg0->n_nodes - 1]->ne[1]/2;
+                    if (ovl_mode >= 2) {
+                        bool ok = true;
+                        const char * why = "?";
+                        for (size_t j = 0; j < n_backends && ok; j++) {
+                            const ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                            ok = cg->n_nodes == cg0->n_nodes && cg->nodes[cg->n_nodes - 1]->ne[1]/2 == h0 &&
+                                 analyze_full(cg, plan[i][j], h0, &why);
+                        }
+                        if (ok) {
+                            kind[i] = 2;
+                            mem += n_backends*2*(ggml_graph_overhead_custom(cg0->n_nodes, false) +
+                                                 (size_t) (3*cg0->n_nodes + 16)*ggml_tensor_overhead());
+                            continue;
+                        }
+                        why_n[why]++;
+                        if (ovl_dbg) {
+                            fprintf(stderr, "[ar-overlap] sg%zu whole-split rejected: %s\n", i, why);
+                        }
+                    }
                     bool ok = true;
                     for (size_t j = 0; j < n_backends && ok; j++) {
                         const ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
                         ok = cg->n_nodes == cg0->n_nodes && row_split_ok(cg->nodes[cg->n_nodes - 1]);
+                        if (ok) {
+                            // AR(A) on the side stream while L_B computes: L_B reads x rows B and writes L rows B
+                            const ggml_tensor * L = cg->nodes[cg->n_nodes - 1];
+                            const int64_t h = L->ne[1]/2;
+                            const rng ar_a = ggml_meta_rp_range(L, 1, 0, h);
+                            ok = !hit(ar_a, ggml_meta_rp_range(L->src[1], 1, h, L->ne[1] - h));
+                        }
                     }
-                    if (!ok) {
+                    if (!ok && ovl_dbg) {
+                        const ggml_tensor * L = cg0->nodes[cg0->n_nodes - 1];
+                        const ggml_tensor * x = L->src[1];
+                        fprintf(stderr, "[ar-overlap] sg%zu n=%d last=%s op=%s type=%s ne=[%lld,%lld,%lld] src1=%s/%s contig=%d\n", i,
+                                cg0->n_nodes, L->name, ggml_op_name(L->op), ggml_type_name(L->type), (long long) L->ne[0],
+                                (long long) L->ne[1], (long long) L->ne[2], x ? ggml_op_name(x->op) : "-",
+                                x ? ggml_type_name(x->type) : "-", (int) ggml_is_contiguous(L));
+                    }
+                    if (ok) {
+                        kind[i] = 1;
+                        mem += n_backends*(ggml_graph_overhead_custom(std::max(1, cg0->n_nodes - 1), false) +
+                                           2*ggml_graph_overhead_custom(1, false) + 4*ggml_tensor_overhead());
+                    }
+                }
+                // lazy_in: a whole-subgraph split right after a split subgraph waits for each half of that allreduce only.
+                // Half A then runs while AR(B) of the previous subgraph is in flight; it must not touch those rows.
+                std::vector<bool> lazy(n_subgraphs, false);
+                size_t n_lazy = 0;
+                for (size_t i = 1; i < n_subgraphs && ovl_mode >= 2 && !ovl_no_lazy; i++) {
+                    if (kind[i] != 2 || kind[i - 1] == 0) {
                         continue;
                     }
-                    elig.push_back(i);
-                    mem += n_backends*(ggml_graph_overhead_custom(std::max(1, cg0->n_nodes - 1), false) +
-                                       2*ggml_graph_overhead_custom(1, false) + 4*ggml_tensor_overhead());
+                    bool ok = true;
+                    for (size_t j = 0; j < n_backends && ok; j++) {
+                        const ggml_cgraph * cp = backend_ctx->backend_configs[j].cgraphs[i - 1].cgraph_main;
+                        const ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                        const ggml_tensor * Lp = cp->nodes[cp->n_nodes - 1];
+                        const ggml_tensor * L  = cg->nodes[cg->n_nodes - 1];
+                        ok = Lp->ne[1] == L->ne[1];
+                        if (!ok) { break; }
+                        const int64_t h = Lp->ne[1]/2;
+                        const rng ar_b = ggml_meta_rp_range(Lp, 1, h, Lp->ne[1] - h);
+                        const rp_lane & pl = plan[i][j];
+                        for (int k = 0; k < cg->n_nodes && ok; k++) {
+                            ok = !hit(ar_b, pl.wa[k]);
+                            for (const rng & r : pl.ra[k]) { ok = ok && !hit(ar_b, r); }
+                        }
+                    }
+                    if (ok) {
+                        lazy[i] = true;
+                        n_lazy++;
+                    } else {
+                        why_n["lazy-hazard"]++;
+                    }
+                }
+                size_t n_full = 0, n_suf = 0;
+                for (size_t i = 0; i < n_subgraphs; i++) {
+                    n_full += kind[i] == 2;
+                    n_suf  += kind[i] == 1;
                 }
                 {
                     static int n_log = 0;
-                    size_t n_ar = 0;
-                    for (size_t i = 0; i < n_subgraphs; i++) {
-                        n_ar += backend_ctx->subgraphs[i].closure == ggml_backend_meta_context::subgraph_closure::AR;
-                    }
-                    if (n_log < 6 && n_ar > 0) {
+                    if ((n_log < 6 || ovl_dbg) && n_ar > 0) {
                         n_log++;
-                        fprintf(stderr, "[ar-overlap] graph n_nodes=%d: %zu of %zu AR subgraphs split\n", cgraph->n_nodes, elig.size(), n_ar);
+                        fprintf(stderr, "[ar-overlap] graph n_nodes=%d: %zu of %zu AR subgraphs split (whole %zu, last matmul %zu, lazy %zu)",
+                                cgraph->n_nodes, n_full + n_suf, n_ar, n_full, n_suf, n_lazy);
+                        for (const auto & w : why_n) {
+                            fprintf(stderr, " %s=%d", w.first.c_str(), w.second);
+                        }
+                        fprintf(stderr, "\n");
                     }
                 }
-                if (!elig.empty()) {
+                if (n_full + n_suf > 0) {
                     const ggml_init_params ip = { /*.mem_size =*/ mem + 4096, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
                     backend_ctx->ovl_ctx.reset(ggml_init(ip));
                     ggml_context * oc = backend_ctx->ovl_ctx.get();
-                    const auto rows = [&](const ggml_tensor * src, int64_t r0, int64_t nr) {
+                    // a view of rows [r0, r0+nr) along dim td of t, keeping t's op and strides (it computes in place)
+                    const auto rows_td = [&](const ggml_tensor * src, int td, int64_t r0, int64_t nr) {
                         ggml_tensor * t = ggml_new_tensor_1d(oc, GGML_TYPE_F32, 1);
                         *t = *src;
-                        t->ne[1]     = nr;
-                        t->nb[2]     = t->nb[1]*nr;
-                        t->nb[3]     = t->nb[2];
-                        t->data      = (char *) src->data + r0*src->nb[1];
-                        t->view_offs = (src->view_src ? src->view_offs : 0) + r0*src->nb[1];
+                        t->ne[td]    = nr;
+                        t->data      = (char *) src->data + r0*src->nb[td];
+                        t->view_offs = (src->view_src ? src->view_offs : 0) + r0*src->nb[td];
                         t->view_src  = src->view_src ? src->view_src : const_cast<ggml_tensor *>(src);
+                        return t;
+                    };
+                    const auto rows = [&](const ggml_tensor * src, int64_t r0, int64_t nr) {
+                        ggml_tensor * t = rows_td(src, 1, r0, nr);
+                        t->nb[2] = t->nb[1]*nr;
+                        t->nb[3] = t->nb[2];
                         return t;
                     };
                     const auto one = [&](ggml_tensor * t) {
@@ -5398,11 +5724,95 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         g->uid = ggml_graph_next_uid();
                         return g;
                     };
-                    for (size_t i : elig) {
+                    // scratch for the whole-split halves: one buffer per lane, as large as the largest subgraph needs
+                    {
+                        std::vector<size_t> need(n_backends, 0);
+                        for (size_t i = 0; i < n_subgraphs; i++) {
+                            if (kind[i] != 2) { continue; }
+                            for (size_t j = 0; j < n_backends; j++) { need[j] = std::max(need[j], plan[i][j].need); }
+                        }
+                        auto & sc = backend_ctx->ovl_scratch;
+                        sc.resize(n_backends, nullptr);
+                        for (size_t j = 0; j < n_backends; j++) {
+                            if (need[j] == 0 || (sc[j] != nullptr && ggml_backend_buffer_get_size(sc[j]) >= need[j])) {
+                                continue;
+                            }
+                            if (sc[j] != nullptr) {
+                                ggml_backend_synchronize(backend_ctx->backend_configs[j].backend); // the old one may be in use
+                                ggml_backend_buffer_free(sc[j]);
+                            }
+                            sc[j] = ggml_backend_alloc_buffer(backend_ctx->backend_configs[j].backend, need[j]);
+                            GGML_ASSERT(sc[j] != nullptr && "GGML_TP_AR_OVERLAP=2: scratch allocation failed");
+                            fprintf(stderr, "[ar-overlap] lane %zu scratch %.1f MiB\n", j, need[j]/1048576.0);
+                        }
+                    }
+                    const auto half_graph = [&](const ggml_cgraph * cg, const rp_lane & pl, int64_t r0, int64_t nr,
+                                                ggml_backend_buffer_t sbuf) {
+                        const int n = cg->n_nodes;
+                        char * sbase = (char *) ggml_backend_buffer_get_base(sbuf);
+                        std::unordered_map<const ggml_tensor *, ggml_tensor *> mp;
+                        ggml_cgraph * g = ggml_new_graph_custom(oc, n, false);
+                        for (int k = 0; k < n; k++) {
+                            ggml_tensor * nd = cg->nodes[k];
+                            ggml_tensor * c = rows_td(nd, pl.td[k], r0, nr);
+                            for (int q = 0; q < GGML_MAX_SRC; q++) {
+                                ggml_tensor * s = nd->src[q];
+                                if (s == nullptr) { continue; }
+                                const auto im = mp.find(s);
+                                if (im != mp.end()) { c->src[q] = im->second; continue; }
+                                const auto it = pl.tdm.find(s);
+                                if (it == pl.tdm.end()) { continue; } // weight: shared
+                                ggml_tensor * cs = rows_td(s, it->second, r0, nr);
+                                mp[s] = cs;
+                                c->src[q] = cs;
+                            }
+                            if (pl.soff[k] != SIZE_MAX) {
+                                // intermediate: its own scratch slot, same strides as the original
+                                c->data      = sbase + pl.soff[k];
+                                c->buffer    = sbuf;
+                                c->view_src  = nullptr;
+                                c->view_offs = 0;
+                            } else if (ggml_meta_rp_is_view_op(nd->op) && nd->src[0] != nullptr && c->src[0] != nd->src[0]) {
+                                // a view: the same displacement inside its (half) source
+                                ggml_tensor * s0 = c->src[0];
+                                ggml_tensor * root = s0->view_src ? s0->view_src : s0;
+                                c->data      = (char *) s0->data + ((const char *) nd->data - (const char *) nd->src[0]->data);
+                                c->view_src  = root;
+                                c->view_offs = (size_t) ((char *) c->data - (char *) root->data);
+                                c->buffer    = root->buffer;
+                            }
+                            mp[nd] = c;
+                            g->nodes[k] = c;
+                            const size_t hs = ggml_hash_find(&cg->visited_hash_set, nd);
+                            const size_t hd = ggml_hash_insert(&g->visited_hash_set, c);
+                            g->use_counts[hd] = cg->use_counts[hs];
+                        }
+                        g->n_nodes = n;
+                        g->uid = ggml_graph_next_uid();
+                        return g;
+                    };
+                    for (size_t i = 0; i < n_subgraphs; i++) {
+                        if (kind[i] == 0) {
+                            continue;
+                        }
                         auto & ov = backend_ctx->ovl[i];
+                        ov.full    = kind[i] == 2;
+                        ov.lazy_in = lazy[i];
                         for (size_t j = 0; j < n_backends; j++) {
                             ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
                             const int n = cg->n_nodes;
+                            ggml_tensor * L = cg->nodes[n - 1];
+                            const int64_t h = L->ne[1]/2;
+                            if (ov.full) {
+                                ggml_cgraph * ga = half_graph(cg, plan[i][j], 0, h, backend_ctx->ovl_scratch[j]);
+                                ggml_cgraph * gb = half_graph(cg, plan[i][j], h, L->ne[1] - h, backend_ctx->ovl_scratch[j]);
+                                ov.pre.push_back(nullptr);
+                                ov.a.push_back(ga);
+                                ov.b.push_back(gb);
+                                ov.la.push_back(ga->nodes[n - 1]);
+                                ov.lb.push_back(gb->nodes[n - 1]);
+                                continue;
+                            }
                             ggml_cgraph * pre = ggml_new_graph_custom(oc, std::max(1, n - 1), false);
                             pre->n_nodes = n - 1;
                             for (int k = 0; k < n - 1; k++) {
@@ -5412,8 +5822,6 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                                 pre->use_counts[hd] = cg->use_counts[hs];
                             }
                             pre->uid = ggml_graph_next_uid();
-                            ggml_tensor * L = cg->nodes[n - 1];
-                            const int64_t h = L->ne[1]/2;
                             ggml_tensor * la = rows(L, 0, h);
                             la->src[1] = rows(L->src[1], 0, h);
                             ggml_tensor * lb = rows(L, h, L->ne[1] - h);
@@ -6446,15 +6854,28 @@ per_subgraph_dispatch:
         const uint64_t prof_t0 = backend_ctx->prof ? ggml_meta_prof_now() : 0;
 
         // GGML_TP_AR_OVERLAP: pre + A on the compute stream, A's allreduce on the side stream while B computes, then
-        // B's allreduce on the side stream; the compute stream joins it before the next subgraph
-        if (backend_ctx->ovl_any && i < backend_ctx->ovl.size() && backend_ctx->ovl[i].on &&
-                backend_ctx->comm_ctxs[stage] != nullptr) {
+        // B's allreduce on the side stream. Step 1 joins it before the next subgraph. Step 2 (lazy_in on the next
+        // subgraph): that subgraph's half A waits only for mark 0 (AR(A) done), half B for mark 1 (AR(B) done).
+        const bool ovl_here = backend_ctx->ovl_any && i < backend_ctx->ovl.size() && backend_ctx->ovl[i].on &&
+                              backend_ctx->comm_ctxs[stage] != nullptr;
+        if (backend_ctx->ovl_side_pending && !(ovl_here && backend_ctx->ovl[i].lazy_in)) {
+            for (size_t j = 0; j < backend_ctx->backend_configs.size(); j++) {
+                backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 2);
+            }
+            backend_ctx->ovl_side_pending = false;
+        }
+        if (ovl_here) {
             auto & ov = backend_ctx->ovl[i];
+            const bool lazy = ov.lazy_in && backend_ctx->ovl_side_pending;
             for (size_t j = lane_lo; j < lane_hi; j++) {
                 ggml_backend_t bj = backend_ctx->backend_configs[j].backend;
-                if (ov.pre[j - lane_lo]->n_nodes > 0) {
-                    const ggml_status st = ggml_backend_graph_compute_async(bj, ov.pre[j - lane_lo]);
+                ggml_cgraph * pre = ov.pre[j - lane_lo];
+                if (pre != nullptr && pre->n_nodes > 0) {
+                    const ggml_status st = ggml_backend_graph_compute_async(bj, pre);
                     if (st != GGML_STATUS_SUCCESS) { return st; }
+                }
+                if (lazy) {
+                    backend_ctx->side_stream(bj, 32 + 0);
                 }
                 const ggml_status st = ggml_backend_graph_compute_async(bj, ov.a[j - lane_lo]);
                 if (st != GGML_STATUS_SUCCESS) { return st; }
@@ -6464,25 +6885,37 @@ per_subgraph_dispatch:
             }
             const bool ok_a = backend_ctx->comm_allreduce(backend_ctx->comm_ctxs[stage], ov.la.data());
             for (size_t j = lane_lo; j < lane_hi; j++) {
+                backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 16 + 0);
                 backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 0);
             }
-            for (size_t j = lane_lo; j < lane_hi; j++) {
-                const ggml_status st = ggml_backend_graph_compute_async(backend_ctx->backend_configs[j].backend, ov.b[j - lane_lo]);
-                if (st != GGML_STATUS_SUCCESS) { return st; }
-            }
             if (ok_a) {
+                for (size_t j = lane_lo; j < lane_hi; j++) {
+                    ggml_backend_t bj = backend_ctx->backend_configs[j].backend;
+                    if (lazy) {
+                        backend_ctx->side_stream(bj, 32 + 1);
+                    }
+                    const ggml_status st = ggml_backend_graph_compute_async(bj, ov.b[j - lane_lo]);
+                    if (st != GGML_STATUS_SUCCESS) { return st; }
+                }
                 for (size_t j = lane_lo; j < lane_hi; j++) {
                     backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 1);
                 }
                 const bool ok_b = backend_ctx->comm_allreduce(backend_ctx->comm_ctxs[stage], ov.lb.data());
                 for (size_t j = lane_lo; j < lane_hi; j++) {
-                    backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 2);
+                    backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 16 + 1);
+                    backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 0);
                 }
                 GGML_ASSERT(ok_b && "GGML_TP_AR_OVERLAP: the second half's allreduce was not handled");
+                backend_ctx->ovl_side_pending = true;
                 continue;
             }
-            // A was not reduced: run the subgraph again whole and reduce through the normal closure below
-            // (recomputing pre/A/B is redundant but correct)
+            // A was not reduced: join, then run the subgraph again whole and reduce through the normal closure below
+            // (recomputing is redundant but correct; half B of a lazy subgraph has not run yet, and its inputs are whole
+            // once joined)
+            for (size_t j = 0; j < backend_ctx->backend_configs.size(); j++) {
+                backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 2);
+            }
+            backend_ctx->ovl_side_pending = false;
         }
 
         // Issuing the lanes in order makes lane_hi-1 arrive at the closure below last, and
@@ -6620,6 +7053,12 @@ per_subgraph_dispatch:
             }
         }
         // closure == NONE: last subgraph, no closure action.
+    }
+    if (backend_ctx->ovl_side_pending) {
+        for (size_t j = 0; j < backend_ctx->backend_configs.size(); j++) {
+            backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 2);
+        }
+        backend_ctx->ovl_side_pending = false;
     }
     return GGML_STATUS_SUCCESS;
 }

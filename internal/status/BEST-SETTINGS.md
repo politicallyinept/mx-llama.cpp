@@ -1,6 +1,6 @@
 # Best known settings per model (4x MI50, gfx906)
 
-**Last updated:** 2026-12-14 10:55 (US Pacific)
+**Last updated:** 2026-12-14 14:35 (US Pacific)
 **Measured at code state:** `962f2f39b` on INT4-noquant for the base entries; the "prompt-tail" additions (Qwen4,
 Flash-Next) were measured at `977d0743a`; the 8-bit allreduce wire at the commit that added this line. Owner priority: **prefill at depth** (long prompts) over decode.
 **Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
@@ -100,7 +100,9 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 
 - `LLAMA_MTP_DEFERRED_PREFILL=1`: GPU memory aperture fault with the new stack. Do not use.
 - f32 allreduce wire (`GGML_CUDA_AR_BF16_THRESHOLD=0`, upstream's): -15% prefill vs the fork's bf16 wire.
-- `GGML_TP_AR_OVERLAP=1` (overlap Step 1): exact but no measurable prefill gain.
+- `GGML_TP_AR_OVERLAP=1` / `=2` (allreduce overlap Steps 1 and 2): exact (27B) but no prefill gain; Step 2 is -1-2% on
+  Qwen4 (the MI50 slows compute next to an in-flight allreduce by about what it hides).
+- `GGML_CUDA_GCN_GEMM_SPLIT=1` (no split-K) neutral; `GGML_CUDA_AR_P2P_LARGE_BLOCKS=16` -3% prefill.
 - Flash-Next-style 8-bit RCCL wires and `LLAMA_TP_HC_TSPLIT=0` on Qwen4: no change.
 
 - Per-token adaptive depth (`--spec-draft-p-min`): much slower on every model (shape churn).

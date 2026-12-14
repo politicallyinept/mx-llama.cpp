@@ -10301,18 +10301,32 @@ static void ggml_backend_cuda_token_graph_free(ggml_backend_t backend, void * ex
 // GGML_TP_AR_OVERLAP (meta backend): run a prefill allreduce on a side stream while the compute stream keeps going.
 // mode 1 = fork: the side stream waits for the compute stream's work so far and becomes the current stream;
 // mode 0 = back to the compute stream (no wait); mode 2 = join: back to the compute stream, which waits for the side.
+// Step 2 (row pipelining) marks: mode 16+k = record mark k (0..3) on the side stream; mode 32+k = the compute stream
+// waits for mark k (a partial join: only the work on the side stream up to that mark).
 static void ggml_backend_cuda_side_stream(ggml_backend_t backend, int mode) {
     ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
     static cudaEvent_t ev_fork[GGML_CUDA_MAX_DEVICES] = {};
     static cudaEvent_t ev_join[GGML_CUDA_MAX_DEVICES] = {};
+    static cudaEvent_t ev_mark[GGML_CUDA_MAX_DEVICES][4] = {};
     const int dev = ctx->device;
     ggml_cuda_set_device(dev);
     if (ev_fork[dev] == nullptr) {
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork[dev], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&ev_join[dev], cudaEventDisableTiming));
+        for (int k = 0; k < 4; k++) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev_mark[dev][k], cudaEventDisableTiming));
+        }
     }
     cudaStream_t s0 = ctx->stream(dev, 0);
     cudaStream_t s1 = ctx->stream(dev, 1);
+    if (mode >= 16 && mode < 20) {
+        CUDA_CHECK(cudaEventRecord(ev_mark[dev][mode - 16], s1));
+        return;
+    }
+    if (mode >= 32 && mode < 36) {
+        CUDA_CHECK(cudaStreamWaitEvent(s0, ev_mark[dev][mode - 32], 0));
+        return;
+    }
     if (mode == 1) {
         CUDA_CHECK(cudaEventRecord(ev_fork[dev], s0));
         CUDA_CHECK(cudaStreamWaitEvent(s1, ev_fork[dev], 0));
