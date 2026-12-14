@@ -369,6 +369,114 @@ static __global__ void ggml_cuda_ar_p2p_kernel(
     }
 }
 
+// GGML_CUDA_AR_P2P_Q8=1: the P2P push kernel on an 8-bit wire for prefill-sized F32 payloads. Blocks of 32 values
+// travel as 32 int8 + one f32 scale (36 B against 64 B of BF16). Both GPUs add q8(own) + q8(peer) through the same
+// deterministic quantization, so the two lanes keep bit-identical sums. Same flag protocol and the same
+// thread->block mapping in both phases as ggml_cuda_ar_p2p_kernel (block b reads only what the peer's block b wrote).
+// Inbox half layout: count int8 values, then the scales (f32) at a 256-byte aligned offset.
+static constexpr int GGML_CUDA_AR_Q8_QK = 32;
+
+static __device__ __forceinline__ float ggml_cuda_ar_q8_quant(const float * x, int8_t * q) {
+    float amax = 0.0f;
+#pragma unroll
+    for (int k = 0; k < GGML_CUDA_AR_Q8_QK; ++k) {
+        amax = fmaxf(amax, fabsf(x[k]));
+    }
+    const float d  = amax / 127.0f;
+    const float id = d > 0.0f ? 1.0f / d : 0.0f;
+#pragma unroll
+    for (int k = 0; k < GGML_CUDA_AR_Q8_QK; ++k) {
+        q[k] = (int8_t) __float2int_rn(x[k] * id);
+    }
+    return d;
+}
+
+static __global__ void ggml_cuda_ar_p2p_q8_kernel(
+        float        *              data,
+        char         * __restrict__ inbox_peer,
+        const char   * __restrict__ inbox_mine,
+        int                         count,
+        int          *              flag_peer,
+        const int    *              flag_mine,
+        int                         token) {
+    // a thread moves 4 blocks (128 values) per step so every peer write is a whole 16-byte store: 8 for the values,
+    // 1 for the 4 scales (single small stores over PCIe each cost a transaction)
+    constexpr int QK = GGML_CUDA_AR_Q8_QK, G = 4;
+    constexpr int ARRIVAL_INTS = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
+    const int tid = threadIdx.x, bid = blockIdx.x;
+    const int gtid = bid*blockDim.x + tid, gnt = gridDim.x*blockDim.x;
+    const int ng = count / (QK*G);
+    const size_t scale_off = ((size_t) count + 255) & ~(size_t) 255;
+    int8_t       * qv_peer = (int8_t *) inbox_peer;
+    float        * qs_peer = (float  *) (inbox_peer + scale_off);
+    const int8_t * qv_mine = (const int8_t *) inbox_mine;
+    const float  * qs_mine = (const float  *) (inbox_mine + scale_off);
+
+    for (int g = gtid; g < ng; g += gnt) {
+        float sc[G];
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            const size_t b = (size_t) g*G + j;
+            float x[QK];
+#pragma unroll
+            for (int v = 0; v < QK; v += 4) {
+                ggml_cuda_memcpy_1<16>(x + v, data + b*QK + v);
+            }
+            int8_t q[QK];
+            sc[j] = ggml_cuda_ar_q8_quant(x, q);
+#pragma unroll
+            for (int v = 0; v < QK; v += 16) {
+                ggml_cuda_memcpy_1<16>(qv_peer + b*QK + v, q + v);
+            }
+        }
+        ggml_cuda_memcpy_1<16>(qs_peer + (size_t) g*G, sc);
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        ggml_cuda_ar_signal_set(flag_peer + bid*ARRIVAL_INTS, token);
+        __threadfence_system();
+        while (ggml_cuda_ar_signal_get(flag_mine + bid*ARRIVAL_INTS) - token < 0) {
+#ifdef GGML_USE_HIP
+            __builtin_amdgcn_s_sleep(1);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(50);
+#endif
+        }
+    }
+    __syncthreads();
+    __threadfence_system();
+    for (int g = gtid; g < ng; g += gnt) {
+        float scp[G];
+        ggml_cuda_memcpy_1<16>(scp, qs_mine + (size_t) g*G);
+#pragma unroll
+        for (int j = 0; j < G; ++j) {
+            const size_t b = (size_t) g*G + j;
+            float * dst = data + b*QK;
+            float x[QK];
+#pragma unroll
+            for (int v = 0; v < QK; v += 4) {
+                ggml_cuda_memcpy_1<16>(x + v, dst + v);
+            }
+            int8_t q[QK];
+            const float d = ggml_cuda_ar_q8_quant(x, q);
+            int8_t qp[QK];
+#pragma unroll
+            for (int v = 0; v < QK; v += 16) {
+                ggml_cuda_memcpy_1<16>(qp + v, qv_mine + b*QK + v);
+            }
+#pragma unroll
+            for (int k = 0; k < QK; ++k) {
+                x[k] = (float) q[k]*d + (float) qp[k]*scp[j];
+            }
+#pragma unroll
+            for (int v = 0; v < QK; v += 4) {
+                ggml_cuda_memcpy_1<16>(dst + v, x + v);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pipeline structure
 // ---------------------------------------------------------------------------
@@ -1106,7 +1214,15 @@ bool ggml_cuda_ar_allreduce(
                     reinterpret_cast<T_wire *>(p->p2p_inbox[peer] + half_off), \
                     reinterpret_cast<const T_wire *>(p->p2p_inbox[i] + half_off), \
                     (int) piece, p->p2p_flag[peer], p->p2p_flag[i], token)
-                if (use_bf16) {
+                // GGML_CUDA_AR_P2P_Q8=1: prefill-sized F32 payloads (>= GGML_CUDA_AR_P2P_Q8_MIN bytes, default 1 MB)
+                // on the 8-bit wire; a piece that is not a whole number of 128-value groups keeps BF16
+                static const bool     q8_on  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_Q8", 0) != 0;
+                static const uint64_t q8_min = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_Q8_MIN", 1024*1024);
+                if (q8_on && use_bf16 && input_nbytes >= q8_min && piece % (4*GGML_CUDA_AR_Q8_QK) == 0) {
+                    ggml_cuda_ar_p2p_q8_kernel<<<blocks, 256, 0, stream>>>(
+                        reinterpret_cast<float *>(data), p->p2p_inbox[peer] + half_off, p->p2p_inbox[i] + half_off,
+                        (int) piece, p->p2p_flag[peer], p->p2p_flag[i], token);
+                } else if (use_bf16) {
                     LAUNCH_AR_P2P(float, nv_bfloat16);
                 } else {
                     switch (input_type) {

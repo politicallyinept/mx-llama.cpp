@@ -533,3 +533,20 @@ Levers, rough size (targets: Quartz Q8_0 ~2870-2930, llmx published 3139):
   chat 100.0 -> 101.1. Qwen4 prefill 1922/1945/1763 -> 1854/2004/1837 (2K: no chunk skipped, lane noise),
   acceptance 0.627 -> 0.598. Flattens the long-prompt growth of MTP's prefill cost at a draft-quality cost on long
   prompts; outputs unaffected. Opt-in; owner decision whether to deploy.
+
+### Prefill allreduce (Qwen4 Q4_0, canonical, no MTP, 2 cards, prefill t/s at 2K / 9K / 18.5K)
+| arm | prefill |
+|---|---|
+| bf16 P2P wire (default) | 2148-2166 / 2120-2126 / 1905-1906 |
+| GGML_CUDA_AR_SKIP=1 (timing only, wrong results): the ceiling | **2768 / 2709 / 2388 (+28%)** |
+| GGML_CUDA_AR_P2P_Q8=1 (new 8-bit P2P wire, 16-byte peer writes) | 1987 / 1969 / 1778 (-7%) |
+| 8-bit wire + GGML_CUDA_AR_P2P_LARGE_BLOCKS=256 | 2007 / 1990 / 1799 |
+| bf16 + GGML_CUDA_AR_P2P_LARGE_BLOCKS=256 | 2120 / 2098 / 1887 |
+- The allreduce costs ~22% of prefill wall time, but not as link bandwidth: halving the bytes (8-bit wire, PPL
+  3.7541 -> 3.7694) made prefill slower, and a wider launch helped neither wire. Each prefill AR moves ~21 MB
+  (bf16) in ~2.6 ms against ~1.7 ms of pure transfer at the measured 12.5 GB/s; the rest is per-call
+  serialization (the next layer waits on the sum) and card-to-card skew.
+- The lever is overlap: split a prompt ubatch into two halves per layer and reduce one half on a second stream
+  while the other computes (micro-batch pipelining in the meta backend). Ceiling +28% (2K prefill ~2770, near
+  Quartz Q8_0's 2870 and llmx's published 3139). Structural change; not started.
+- GGML_CUDA_AR_P2P_Q8 stays opt-in and off (slower); kept for a future bandwidth-bound case.
