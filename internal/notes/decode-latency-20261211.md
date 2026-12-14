@@ -409,3 +409,23 @@ Qwen4-35B-A3B Q8_0 (unsloth, MX_PRESET=qwen4-tp2, mtp-Qwen4-35B-A3B-Q8_0, two la
 | new stack, n-max 2 | **128.7 / 124.2** | **97.9 / 102.0** | **96.4** / see log | 3060/5062 |
 
 Acceptance within 2 of 5060 (not bit-identical on Q8_0: a draft-side switch engages on the Q8_0 sidecar).
+
+### Qwen4 levers: draft file and the Q4_0 kernel path
+New stack on every lane, MTP n-max 2, both lane orders where paired.
+- Q8_0 target, draft file: mtp-Qwen4-35B-A3B-Q4_0-newweights (head Q4_0 273 MiB) vs mtp-...-Q8_0 (head Q8_0 515 MiB):
+  tg 2K 132.8/132.8 vs 128.9/128.2, chat 110.2/111.3 vs 101.4/100.0, chat t0.7 103.7/103.7 vs 98.9/99.2;
+  acceptance 0.656 vs 0.605, draft call 2.02 vs 2.32 ms. The newweights drafter is better trained as well as smaller.
+- Q4_0 target (newweights draft), kernel path, same run:
+
+| path | tg 2K | chat t0 | chat t0.7 | acceptance | verify gap |
+|---|---|---|---|---|---|
+| default (GGML_CUDA_REPACK_Q4_0=1) | 84.7 | 97.4 | 101.7 | 0.609 | 20.9 ms |
+| GGML_CUDA_MOE_CANONICAL=1 | 101.7 | 105.5 | 106.8 | 0.622 | 19.8 ms |
+| GGML_CUDA_REPACK_Q4_0=0 | **137.0** | 115.5 | 120.1 | 0.646 | 18.1 ms |
+| both | 136.5 | **121.2** | **121.5** | 0.646 | 17.6 ms |
+
+- Perplexity (corpus.txt, -sm tensor, MX_PRESET=qwen4-tp2): ub 2048 x24 chunks REPACK_Q4_0=1 4.476 +-0.076 vs
+  REPACK_Q4_0=0 3.754 +-0.057; ub 4 x8 chunks 3.764 vs 3.776. The repacked prompt path (W4A4 "speed" profile: u4
+  activations in the GEMMs from 128 tokens, DOT8=3) costs real quality on this model; the narrow paths agree.
+  The canonical path is faster and more accurate here. Open: check the 27B Q4_0 prompt path the same way (its MTP
+  runs above used GGML_CUDA_REPACK_Q4_0=1).
