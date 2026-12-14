@@ -400,3 +400,12 @@ Flash-Next Q4_0 (MX_PRESET=flash-next-tp4-q8wire GGML_CUDA_REPACK_Q4_0=0, four c
 | new stack, depth switch 3/2 | 119.5 | 82.7 | 87.3 | see log | |
 
 Outputs identical again. The depth switch only pays on the 27B dense model; on both MoE models depth 2 wins.
+
+Qwen4-35B-A3B Q8_0 (unsloth, MX_PRESET=qwen4-tp2, mtp-Qwen4-35B-A3B-Q8_0, two lanes, both lane orders):
+
+| config | tg 2K | chat t0 | chat t0.7 | acceptance |
+|---|---|---|---|---|
+| preset, MTP n-max 2 | 106.1 / 97.6 | 92.8 / 93.1 | 87.2 / see log | 3061/5060 |
+| new stack, n-max 2 | **128.7 / 124.2** | **97.9 / 102.0** | **96.4** / see log | 3060/5062 |
+
+Acceptance within 2 of 5060 (not bit-identical on Q8_0: a draft-side switch engages on the Q8_0 sidecar).
