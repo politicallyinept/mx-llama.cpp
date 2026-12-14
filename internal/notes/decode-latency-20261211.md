@@ -454,3 +454,18 @@ repacked with W4A4 off pp 169 / 80.2 / 77.8 (the repacked GEMM is only fast thro
 | new stack, depth 3 | 81.0 | **59.2** | **59.1** | 3513/6240 |
 Unlike the Q4_0, the Q8_0 target's slower verify makes depth 3 pay on chat too. Best settings per model are kept in
 internal/status/BEST-SETTINGS.md.
+
+### Engine comparison, 2026-12-14 (latest Quartz a12f198, llmx bd8fc268; same client run/uni.py, cards 0-1)
+Prefill = prompt tokens / time to first streamed token; decode after the prompt; chat = median over 6 prompts, temp 0.
+
+| engine, 27B Q8_0 | prefill 2K | prefill 9K | prefill 18.5K | decode 2K | decode 9K | decode 18.5K | chat |
+|---|---|---|---|---|---|---|---|
+| ours (depth 3, new stack) | 607 | 574 | 547 | 79.3 | 77.0 | 62.5 | 57.8 |
+| Quartz a12f198 (MTP default) | **688** | **725** | **702** | **120.6** | **116.2** | **114.0** | **96.0** |
+| llmx bd8fc268 | load failed: hipErrorLaunchFailure in the tensor-group peer-sum check (see below) |
+
+**Hardware event (00:55):** after llmx's load failure on cards 0-1 (`set_device failed with hipErrorLaunchFailure`),
+cards 0 and 1 report N/A temperature/power/clocks and hold ~376 MB VRAM with no process attached; cards 2-3 read
+normally. All GPU work stopped pending an owner check (a host restart cleared the last wedged card). llmx was run
+with the production env bundle (HSA_FORCE_FINE_GRAIN_PCIE=1, custom-AR env); whether llmx's peer path conflicts with
+that bundle is unknown. Remaining comparison runs (27B Q4_0, Qwen4 Q8_0/Q4_0, Flash-Next) not yet taken.
