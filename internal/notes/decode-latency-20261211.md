@@ -469,3 +469,25 @@ cards 0 and 1 report N/A temperature/power/clocks and hold ~376 MB VRAM with no 
 normally. All GPU work stopped pending an owner check (a host restart cleared the last wedged card). llmx was run
 with the production env bundle (HSA_FORCE_FINE_GRAIN_PCIE=1, custom-AR env); whether llmx's peer path conflicts with
 that bundle is unknown. Remaining comparison runs (27B Q4_0, Qwen4 Q8_0/Q4_0, Flash-Next) not yet taken.
+
+### Engine comparison, completed 2026-12-14 (after the host restart; llmx not re-run, see memory rule)
+Same client (run/uni.py), same cards, one engine at a time, -c 20480 (or the engine's equivalent). Prefill/decode at
+prompts of 2057 / 9063 / 18537 tokens; chat = median of 6 prompts at temp 0. llmx = its own published 0.3.0 figures
+(ext/llmx/README.md, 4x MI50, **no drafter**), not re-measured here.
+
+| model | engine | prefill 2K / 9K / 18.5K | decode 2K / 9K / 18.5K | chat |
+|---|---|---|---|---|
+| 27B Q8_0 (2 cards) | ours (depth 3) | 607 / 574 / 547 | 79.3 / 77.0 / 62.5 | 57.8 |
+| | Quartz a12f198 (MTP) | **688 / 725 / 702** | **120.6 / 116.2 / 114.0** | **96.0** |
+| 27B Q4_0 (2 cards) | ours (depth 2) | 581 / 577 / 552 | 86.2 / 74.3 / 72.8 | 79.6 |
+| Qwen4-35B-A3B Q8_0 (2) | ours (newweights draft) | 1923 / 1894 / 1707 | 129.0 / 106.9 / 74.4 | 100.9 |
+| | Quartz a12f198 (MTP) | **2868 / 2736 / 2931** | **227.2 / 212.4 / 199.8** | **225.8** |
+| | llmx 0.3.0 published (plain) | 3139 @2K / 2736 @17K | 136.0 @2K / 134.9 @17K | serve 144.4 |
+| Qwen4-35B-A3B Q4_0 (2) | ours (canonical) | 1945 / 1906 / 1707 | 123.4 / 130.5 / 92.2 | 112.1 |
+| Flash-Next (4 cards) | ours Q4_0 (MTP) | 1592 / 1614 / 1482 | 112.9 / 94.9 / 86.5 | 97.4 |
+| | llmx 0.3.0 published UD-Q4_K_XL (plain) | 2208 @2K / 1771 @17K | 84.0 @2K / 83.6 @17K | - |
+
+Readings: Quartz's current release is far past its own docs (27B: 96 chat vs the 90-100 it documents; Qwen4: 226
+chat with MTP alone). Our Qwen4 decode falls with context (129 -> 74) where Quartz and llmx stay flat (sparse
+attention past ~2K keys); our prefill is 1.4-1.7x behind on Qwen4; on Flash-Next our MTP setup costs prefill
+(1592 vs 2124 plain earlier today).

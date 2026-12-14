@@ -20,6 +20,12 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   2x MI50). Profile a plain Qwen4 decode step (MoE experts, router, allreduce) against llmx and close the base gap.
 - [ ] **Qwen4 + DFlash2 drafter.** Quartz reports 216-227 t/s solo on Qwen4-35B-A3B Q8_0 with a DFlash2 drafter. No
   Qwen4 DFlash2 GGUF is on disk (owner decision: download). Then A/B against MTP with the new stack.
+- [ ] **Prefill gap (owner priority).** Latest Quartz prefill: 27B Q8_0 688-725 vs ours 547-607; Qwen4 Q8_0 2736-2931
+  vs ours 1707-1923; llmx publishes 3139 (Qwen4 Q8_0, 2K). Profile our prompt path per model.
+- [ ] **MTP's prefill cost.** Flash-Next prefill 2124 plain vs 1592 with MTP on: the drafter's prompt catch-up (or
+  its graphs) costs ~25% of prefill. Measure per model and make it overlap or skip.
+- [ ] **Qwen4 long-context decode.** Ours 129 -> 74 t/s from 2K to 18.5K prompts; Quartz 227 -> 200, llmx flat at
+  ~135 (sparse attention past ~2K keys). Check whether our verify/draft path uses the QSA index at depth.
 - [ ] **Round fusion for the 27B (Quartz-style).** Quartz runs a whole MTP round in one persistent kernel per card
   (round ~1.3x a plain step vs our ~1.9x); our remaining 27B Q8_0 gap to Quartz. Large project; scope first.
 
