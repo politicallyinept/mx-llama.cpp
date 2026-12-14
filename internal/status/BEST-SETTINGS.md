@@ -100,6 +100,8 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 
 - `LLAMA_MTP_DEFERRED_PREFILL=1`: GPU memory aperture fault with the new stack. Do not use.
 - f32 allreduce wire (`GGML_CUDA_AR_BF16_THRESHOLD=0`, upstream's): -15% prefill vs the fork's bf16 wire.
+- `GGML_TP_AR_OVERLAP=1` (overlap Step 1): exact but no measurable prefill gain.
+- Flash-Next-style 8-bit RCCL wires and `LLAMA_TP_HC_TSPLIT=0` on Qwen4: no change.
 
 - Per-token adaptive depth (`--spec-draft-p-min`): much slower on every model (shape churn).
 - 3/2 depth switch on MoE models (Qwen4, Flash-Next): slower than depth 2.

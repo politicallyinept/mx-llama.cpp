@@ -1,6 +1,8 @@
 # Design: overlapping the prefill allreduce with compute (tensor-parallel, 2-card groups)
 
-**Status:** design only, not started in code. Written 2026-12-14 (code state 81cf12dc6).
+**Status:** Step 1 implemented and closed 2026-12-14 (GGML_TP_AR_OVERLAP=1: exact, engaged on 40/155
+collectives, hardware overlap confirmed, net prefill gain within noise; details in decode-latency-20261211.md).
+Step 2 not started. Written 2026-12-14 (code state 81cf12dc6).
 **Why:** on Qwen4-35B-A3B Q4_0 (2 cards), skipping the allreduce (`GGML_CUDA_AR_SKIP=1`, timing only) lifts prefill
 +28% (2166/2126/1905 -> 2768/2709/2388 t/s at 2K/9K/18.5K). The allreduce is about a fifth of prefill wall time.
 The coalesced 8-bit wire (`GGML_CUDA_AR_P2P_Q8=1`) recovers +8-9% by moving fewer bytes; the rest is serialization:

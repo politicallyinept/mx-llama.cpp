@@ -10298,6 +10298,34 @@ static void ggml_backend_cuda_token_graph_free(ggml_backend_t backend, void * ex
     }
 }
 
+// GGML_TP_AR_OVERLAP (meta backend): run a prefill allreduce on a side stream while the compute stream keeps going.
+// mode 1 = fork: the side stream waits for the compute stream's work so far and becomes the current stream;
+// mode 0 = back to the compute stream (no wait); mode 2 = join: back to the compute stream, which waits for the side.
+static void ggml_backend_cuda_side_stream(ggml_backend_t backend, int mode) {
+    ggml_backend_cuda_context * ctx = (ggml_backend_cuda_context *) backend->context;
+    static cudaEvent_t ev_fork[GGML_CUDA_MAX_DEVICES] = {};
+    static cudaEvent_t ev_join[GGML_CUDA_MAX_DEVICES] = {};
+    const int dev = ctx->device;
+    ggml_cuda_set_device(dev);
+    if (ev_fork[dev] == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_fork[dev], cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_join[dev], cudaEventDisableTiming));
+    }
+    cudaStream_t s0 = ctx->stream(dev, 0);
+    cudaStream_t s1 = ctx->stream(dev, 1);
+    if (mode == 1) {
+        CUDA_CHECK(cudaEventRecord(ev_fork[dev], s0));
+        CUDA_CHECK(cudaStreamWaitEvent(s1, ev_fork[dev], 0));
+        ctx->curr_stream_no = 1;
+    } else if (mode == 2) {
+        CUDA_CHECK(cudaEventRecord(ev_join[dev], s1));
+        ctx->curr_stream_no = 0;
+        CUDA_CHECK(cudaStreamWaitEvent(s0, ev_join[dev], 0));
+    } else {
+        ctx->curr_stream_no = 0;
+    }
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -10337,6 +10365,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_token_graph_free") == 0) {
         return (void *)ggml_backend_cuda_token_graph_free;
+    }
+    if (strcmp(name, "ggml_backend_side_stream") == 0) {
+        return (void *)ggml_backend_cuda_side_stream;
     }
     if (strcmp(name, "ggml_backend_comm_set_pipeline_stages") == 0) {
         return (void *) ggml_backend_cuda_comm_set_pipeline_stages;

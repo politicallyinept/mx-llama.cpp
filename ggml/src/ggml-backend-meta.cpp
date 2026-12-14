@@ -3077,6 +3077,19 @@ struct ggml_backend_meta_context {
     void * (*tg_capture_end)(ggml_backend_t)        = nullptr;
     void (*tg_graph_launch)(ggml_backend_t, void *) = nullptr;
     void (*tg_graph_free)(ggml_backend_t, void *)   = nullptr;
+
+    // GGML_TP_AR_OVERLAP=1 (2-card groups, prefill): an AR subgraph whose last node is a large row-major MUL_MAT runs
+    // as pre (all but the last node) + the MUL_MAT's first row half A + second half B; A's allreduce runs on the CUDA
+    // side stream while B computes, then B's allreduce on the same side stream, and the next subgraph waits for it.
+    void (*side_stream)(ggml_backend_t, int) = nullptr;
+    struct ovl_split {
+        bool on = false;
+        std::vector<ggml_cgraph *> pre, a, b; // per lane of the stage
+        std::vector<ggml_tensor *> la, lb;    // per lane: the row halves of the last node
+    };
+    std::vector<ovl_split> ovl;
+    bool                   ovl_any = false;
+    ggml_context_ptr       ovl_ctx;
     // One recorded graph set per cgraph shape - a server alternates shapes,
     // and a single-slot cache would reset its warmup on every switch. Only
     // single-stage graphs whose closures are all AllReduce are captured, so
@@ -3496,6 +3509,8 @@ struct ggml_backend_meta_context {
                     ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_graph_cache_disable");
                 graph_cache_enable = (void (*)(ggml_backend_t))
                     ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_graph_cache_enable");
+                side_stream = (void (*)(ggml_backend_t, int))
+                    ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_side_stream");
                 break;
             }
         }
@@ -5305,6 +5320,116 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                 cgraph_ij->uid = ggml_graph_next_uid();
             }
         }
+
+        // GGML_TP_AR_OVERLAP: build the split (pre / A / B) of every eligible AR subgraph, see ovl_split
+        {
+            static const bool ovl_env = [] { const char * e = getenv("GGML_TP_AR_OVERLAP"); return e != nullptr && atoi(e) != 0; }();
+            static const int64_t ovl_min_rows = [] { const char * e = getenv("GGML_TP_AR_OVERLAP_MIN_ROWS"); return e ? (int64_t) atoll(e) : (int64_t) 512; }();
+            backend_ctx->ovl.assign(n_subgraphs, {});
+            backend_ctx->ovl_any = false;
+            if (ovl_env && !fragment && backend_ctx->side_stream != nullptr && backend_ctx->tps == 2 &&
+                    backend_ctx->n_stages == 1 && n_backends == 2) {
+                const auto row_split_ok = [&](const ggml_tensor * L) {
+                    const ggml_tensor * x = L->src[1];
+                    return L->op == GGML_OP_MUL_MAT && L->type == GGML_TYPE_F32 && L->src[2] == nullptr &&
+                        x != nullptr && x->type == GGML_TYPE_F32 && L->data != nullptr && x->data != nullptr &&
+                        L->ne[1] >= ovl_min_rows && L->ne[2] == 1 && L->ne[3] == 1 && x->ne[1] == L->ne[1] &&
+                        x->ne[2] == 1 && x->ne[3] == 1 && L->nb[0] == sizeof(float) &&
+                        L->nb[1] == (size_t) L->ne[0]*sizeof(float) && x->nb[0] == sizeof(float);
+                };
+                std::vector<size_t> elig;
+                size_t mem = 0;
+                for (size_t i = 0; i < n_subgraphs; i++) {
+                    if (backend_ctx->subgraphs[i].closure != ggml_backend_meta_context::subgraph_closure::AR) {
+                        continue;
+                    }
+                    const ggml_cgraph * cg0 = backend_ctx->backend_configs[0].cgraphs[i].cgraph_main;
+                    if (cg0->n_nodes < 1) {
+                        continue;
+                    }
+                    const ggml_tensor * last_meta = cgraph->nodes[backend_ctx->backend_configs[0].cgraphs[i].offset + cg0->n_nodes - 1];
+                    if (backend_ctx->gathered_consumers.count(last_meta)) {
+                        continue;
+                    }
+                    bool ok = true;
+                    for (size_t j = 0; j < n_backends && ok; j++) {
+                        const ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                        ok = cg->n_nodes == cg0->n_nodes && row_split_ok(cg->nodes[cg->n_nodes - 1]);
+                    }
+                    if (!ok) {
+                        continue;
+                    }
+                    elig.push_back(i);
+                    mem += n_backends*(ggml_graph_overhead_custom(std::max(1, cg0->n_nodes - 1), false) +
+                                       2*ggml_graph_overhead_custom(1, false) + 4*ggml_tensor_overhead());
+                }
+                {
+                    static int n_log = 0;
+                    size_t n_ar = 0;
+                    for (size_t i = 0; i < n_subgraphs; i++) {
+                        n_ar += backend_ctx->subgraphs[i].closure == ggml_backend_meta_context::subgraph_closure::AR;
+                    }
+                    if (n_log < 6 && n_ar > 0) {
+                        n_log++;
+                        fprintf(stderr, "[ar-overlap] graph n_nodes=%d: %zu of %zu AR subgraphs split\n", cgraph->n_nodes, elig.size(), n_ar);
+                    }
+                }
+                if (!elig.empty()) {
+                    const ggml_init_params ip = { /*.mem_size =*/ mem + 4096, /*.mem_buffer =*/ nullptr, /*.no_alloc =*/ true };
+                    backend_ctx->ovl_ctx.reset(ggml_init(ip));
+                    ggml_context * oc = backend_ctx->ovl_ctx.get();
+                    const auto rows = [&](const ggml_tensor * src, int64_t r0, int64_t nr) {
+                        ggml_tensor * t = ggml_new_tensor_1d(oc, GGML_TYPE_F32, 1);
+                        *t = *src;
+                        t->ne[1]     = nr;
+                        t->nb[2]     = t->nb[1]*nr;
+                        t->nb[3]     = t->nb[2];
+                        t->data      = (char *) src->data + r0*src->nb[1];
+                        t->view_offs = (src->view_src ? src->view_offs : 0) + r0*src->nb[1];
+                        t->view_src  = src->view_src ? src->view_src : const_cast<ggml_tensor *>(src);
+                        return t;
+                    };
+                    const auto one = [&](ggml_tensor * t) {
+                        ggml_cgraph * g = ggml_new_graph_custom(oc, 1, false);
+                        g->nodes[0] = t;
+                        g->n_nodes  = 1;
+                        const size_t pos = ggml_hash_insert(&g->visited_hash_set, t);
+                        g->use_counts[pos] = 0;
+                        g->uid = ggml_graph_next_uid();
+                        return g;
+                    };
+                    for (size_t i : elig) {
+                        auto & ov = backend_ctx->ovl[i];
+                        for (size_t j = 0; j < n_backends; j++) {
+                            ggml_cgraph * cg = backend_ctx->backend_configs[j].cgraphs[i].cgraph_main;
+                            const int n = cg->n_nodes;
+                            ggml_cgraph * pre = ggml_new_graph_custom(oc, std::max(1, n - 1), false);
+                            pre->n_nodes = n - 1;
+                            for (int k = 0; k < n - 1; k++) {
+                                pre->nodes[k] = cg->nodes[k];
+                                const size_t hs = ggml_hash_find(&cg->visited_hash_set, cg->nodes[k]);
+                                const size_t hd = ggml_hash_insert(&pre->visited_hash_set, cg->nodes[k]);
+                                pre->use_counts[hd] = cg->use_counts[hs];
+                            }
+                            pre->uid = ggml_graph_next_uid();
+                            ggml_tensor * L = cg->nodes[n - 1];
+                            const int64_t h = L->ne[1]/2;
+                            ggml_tensor * la = rows(L, 0, h);
+                            la->src[1] = rows(L->src[1], 0, h);
+                            ggml_tensor * lb = rows(L, h, L->ne[1] - h);
+                            lb->src[1] = rows(L->src[1], h, L->ne[1] - h);
+                            ov.pre.push_back(pre);
+                            ov.a.push_back(one(la));
+                            ov.b.push_back(one(lb));
+                            ov.la.push_back(la);
+                            ov.lb.push_back(lb);
+                        }
+                        ov.on = true;
+                    }
+                    backend_ctx->ovl_any = true;
+                }
+            }
+        }
     }
     if (needs_rebuild && !fp_skip) {
         if (backend_ctx->skip_rebuild) {
@@ -6084,7 +6209,9 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         // stop growing. A run ends at a TRANSFER closure, which stays on the host.
         // An AllReduce that falls back to NCCL on the size gate still cannot be
         // captured, and that only shows up at prepare time below.
-        if (!tge->failed && tge->warm > backend_ctx->tg_warm_needed) {
+        // a graph that uses the overlapped AR split (GGML_TP_AR_OVERLAP) is never captured: capture would bake the
+        // serial order, and prefill launch overhead is small next to its compute
+        if (!tge->failed && tge->warm > backend_ctx->tg_warm_needed && !backend_ctx->ovl_any) {
             // Debug bisect knob: capture only the first GGML_META_TG_LIMIT
             // subgraphs and dispatch the rest per-subgraph. Localizes which
             // subgraph range replays incorrectly. Default: capture everything.
@@ -6317,6 +6444,46 @@ per_subgraph_dispatch:
                     ln ? (long long) ln->ne[0] : 0LL, ln ? (long long) ln->ne[1] : 0LL, (int) sg.closure);
         }
         const uint64_t prof_t0 = backend_ctx->prof ? ggml_meta_prof_now() : 0;
+
+        // GGML_TP_AR_OVERLAP: pre + A on the compute stream, A's allreduce on the side stream while B computes, then
+        // B's allreduce on the side stream; the compute stream joins it before the next subgraph
+        if (backend_ctx->ovl_any && i < backend_ctx->ovl.size() && backend_ctx->ovl[i].on &&
+                backend_ctx->comm_ctxs[stage] != nullptr) {
+            auto & ov = backend_ctx->ovl[i];
+            for (size_t j = lane_lo; j < lane_hi; j++) {
+                ggml_backend_t bj = backend_ctx->backend_configs[j].backend;
+                if (ov.pre[j - lane_lo]->n_nodes > 0) {
+                    const ggml_status st = ggml_backend_graph_compute_async(bj, ov.pre[j - lane_lo]);
+                    if (st != GGML_STATUS_SUCCESS) { return st; }
+                }
+                const ggml_status st = ggml_backend_graph_compute_async(bj, ov.a[j - lane_lo]);
+                if (st != GGML_STATUS_SUCCESS) { return st; }
+            }
+            for (size_t j = lane_lo; j < lane_hi; j++) {
+                backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 1);
+            }
+            const bool ok_a = backend_ctx->comm_allreduce(backend_ctx->comm_ctxs[stage], ov.la.data());
+            for (size_t j = lane_lo; j < lane_hi; j++) {
+                backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 0);
+            }
+            for (size_t j = lane_lo; j < lane_hi; j++) {
+                const ggml_status st = ggml_backend_graph_compute_async(backend_ctx->backend_configs[j].backend, ov.b[j - lane_lo]);
+                if (st != GGML_STATUS_SUCCESS) { return st; }
+            }
+            if (ok_a) {
+                for (size_t j = lane_lo; j < lane_hi; j++) {
+                    backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 1);
+                }
+                const bool ok_b = backend_ctx->comm_allreduce(backend_ctx->comm_ctxs[stage], ov.lb.data());
+                for (size_t j = lane_lo; j < lane_hi; j++) {
+                    backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 2);
+                }
+                GGML_ASSERT(ok_b && "GGML_TP_AR_OVERLAP: the second half's allreduce was not handled");
+                continue;
+            }
+            // A was not reduced: run the subgraph again whole and reduce through the normal closure below
+            // (recomputing pre/A/B is redundant but correct)
+        }
 
         // Issuing the lanes in order makes lane_hi-1 arrive at the closure below last, and
         // the AllReduce bills that wait as its own runtime. Hand the trailing lanes to the

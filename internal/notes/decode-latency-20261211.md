@@ -571,3 +571,17 @@ Flash-Next q8wire preset sets those; qwen4-tp2 does not. The P2P 8-bit wire only
 - Qwen4 Q4_0 prefill with the 8-bit P2P wire, two more knobs (2K/9K/18.5K, vs the same config without them):
   + 8-bit RCCL wires (GGML_TP_AR_QWIRE=1 GGML_NCCL_AR_WIRE=q8_0 GGML_TP_TS_WIRE=q8_0): 2375/2320/2064 vs 2357/2308/2058;
   LLAMA_TP_HC_TSPLIT=0: 2303/2287/2065 vs 2351/2319/2071. Both no change.
+
+### Overlap Step 1 implemented: GGML_TP_AR_OVERLAP=1 (closed, no measurable gain)
+Meta backend (ggml-backend-meta.cpp, ovl_split): an AR subgraph whose last node is a large row-major F32 MUL_MAT
+(>= GGML_TP_AR_OVERLAP_MIN_ROWS rows, default 512) runs as pre + row half A + row half B; A's allreduce runs on the
+CUDA side stream (ggml_backend_cuda_side_stream fork/join, new proc "ggml_backend_side_stream") while B computes,
+then B's allreduce on the side stream, and the compute stream joins before the next subgraph. Graphs using it are
+not token-graph captured. 2-card groups only.
+- Exact: Qwen4 Q4_0 perplexity 3.7694 with and without it (8-bit wire on; row halves keep whole 32-value blocks).
+- Engaged: 40 of 155 AR subgraphs split per 1771-token prefill forward (linear_attn_out, attn_output).
+- Hardware overlap confirmed by rocprofv3: 160 of 934 AR kernels ran concurrently with compute kernels (side queue),
+  66.7 ms over 4 prompts (~17 ms per 2K prompt).
+- Prefill (8-bit wire on in both arms, 2K/9K/18.5K): 2366/2327/2070 vs 2347/2308/2051 and 2347/2309/2061 vs
+  2351/2318/2069 (both lane orders): within noise. Concurrent AR and GEMM slow each other; only 40 of 155
+  collectives are eligible. Left opt-in, off. The fork/join machinery is the base for Step 2.
