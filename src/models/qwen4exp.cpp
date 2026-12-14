@@ -678,6 +678,8 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_logits = cur;
 }
 
+static void qwen4exp_kpool_keep_inputs(ggml_cgraph * gf, llama_model_qwen4exp::llm_graph_input_kpool * inp);
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -753,6 +755,37 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
     ggml_tensor * cur    = attn_mix.cur;
+
+    // KV-only catch-up (cparams.mtp_prefill_kv_only, set around the drafter's multi-token prompt/catch-up
+    // chunks): such a chunk requests no outputs and only has to fill this block's KV cache, since drafting
+    // reads the trunk hidden. Store K/V exactly as build_layer_attn would and skip attention, the MoE FFN
+    // and the head. A QSA block also stores its index keys (store half of build_qsa_sel).
+    if (cparams.mtp_prefill_kv_only && n_outputs == 0) {
+        // QSA block: store its index keys too (the store half of build_qsa_sel), skip the selection
+        if (inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0) {
+            build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, il, /*store_only =*/ true);
+        }
+        const int64_t n_embd_head = hparams.n_embd_head_v();
+        ggml_tensor * Kc = build_lora_mm(layer.wk, cur);
+        Kc = ggml_reshape_3d(ctx0, Kc, n_embd_head, n_head_kv, n_tokens);
+        Kc = build_norm(Kc, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);
+        ggml_tensor * Vc = build_lora_mm(layer.wv, cur);
+        Vc = ggml_reshape_3d(ctx0, Vc, n_embd_head, n_head_kv, n_tokens);
+        Kc = build_rope(Kc, inp_pos, il);
+        build_attn_store_kv(inp_hyb->get_attn(), Kc, Vc, il);
+        // keep the inputs of the skipped attention / QSA selection in the graph: set_input writes
+        // them every ubatch and an input the graph does not hold has no buffer (GGML_ASSERT(buffer))
+        for (ggml_tensor * t : { inp_hyb->get_attn()->self_attn_mask.raw, inp_hyb->get_attn()->self_attn_mask.rows, inp_out_ids }) {
+            if (t != nullptr) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+        qwen4exp_kpool_keep_inputs(gf, inp_kpool);
+        res->t_h_nextn = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+        return;
+    }
+
     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
 
@@ -875,6 +908,18 @@ public:
     uint32_t n_kv  = 0;
 };
 
+// KV-only MTP catch-up: the QSA selection inputs stay in the graph (set_input writes them every ubatch)
+static void qwen4exp_kpool_keep_inputs(ggml_cgraph * gf, llama_model_qwen4exp::llm_graph_input_kpool * inp) {
+    if (inp == nullptr) {
+        return;
+    }
+    for (ggml_tensor * t : { inp->pool_cells, inp->pool_idxs, inp->pool_mask, inp->tail_idxs }) {
+        if (t != nullptr) {
+            ggml_build_forward_expand(gf, t);
+        }
+    }
+}
+
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
     const auto * mctx_idx = mctx_hyb->get_idx();
     GGML_ASSERT(mctx_idx != nullptr);
@@ -925,7 +970,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         llm_graph_input_kpool *                 inp_kpool,
         ggml_tensor *                           cur,
         ggml_tensor *                           inp_pos,
-        int                                     il) {
+        int                                     il,
+        bool                                    store_only) {
     const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
 
     const int64_t idx_dim = hparams.indexer_head_size;
@@ -968,6 +1014,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
     // the older pools come from the rows earlier ubatches wrote
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+    if (store_only) {
+        // KV-only MTP catch-up: the index keys are stored, the selection is not needed
+        return nullptr;
+    }
     // GGML_QSA_IDX_FLOOR >= 1 (default off): below top_k + kpool cells the indexer keeps every
     // cell, so on decode its scoring is dead work and the dense mask is the same attention.
     // The key write and pooling above must still run, or pools completed below the floor would

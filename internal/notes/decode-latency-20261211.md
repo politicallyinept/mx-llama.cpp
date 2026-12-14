@@ -491,3 +491,22 @@ Readings: Quartz's current release is far past its own docs (27B: 96 chat vs the
 chat with MTP alone). Our Qwen4 decode falls with context (129 -> 74) where Quartz and llmx stay flat (sparse
 attention past ~2K keys); our prefill is 1.4-1.7x behind on Qwen4; on Flash-Next our MTP setup costs prefill
 (1592 vs 2124 plain earlier today).
+
+### MTP's cost to prefill (TODO item, 2026-12-14)
+Same context (-c 20480), MTP on vs off, prefill t/s at 2K / 9K / 18.5K:
+| model | MTP off | MTP on | cost |
+|---|---|---|---|
+| 27B Q4_0 | 587 / 581 / 544 | 580 / 562 / 545 | 0-3% (drafter replay 36 ms of a 3.57 s prompt) |
+| Qwen4 Q4_0 | 2132 / 2127 / 1832 | 1890 / 1877 / 1511 | 11-18% |
+| Flash-Next Q4_0 | 1889 / 1921 / 1708 | 1590 / 1600 / 1478 | 13-17% |
+- LLAMA_MTP_DEFERRED_PREFILL=1 (the existing one-pass replay): HSA memory aperture violation on the 27B with the
+  new stack; not usable. Did not move 2K prefill before faulting (562 vs 574).
+- LLAMA_MTP_KV_ONLY_CHUNKS=1 (new, opt-in): multi-token drafter chunks store only the MTP block's K/V (and, for a
+  QSA block, its index keys via build_qsa_sel(store_only)) and skip attention/FFN/head; skipped graph inputs are
+  kept allocated (mask, k-pool selection inputs, out_ids). Acceptance unchanged (Qwen4 1724/2639 vs 1724/2640,
+  Flash 1817/2448 vs 1820/2447). Prefill: Qwen4 +1-2%, Flash-Next +1% / +4.5% / +6.6%, Flash chat 95.5 -> 100.0.
+- rocprofv3, Qwen4 Q4_0, 4 prompts: MTP adds ~300 ms GPU per card (~75 ms per 2K prompt) + ~40 ms host per prompt:
+  drafter prompt GEMMs (gcn_kq4_gemm +164 ms), the first speculative round inside time-to-first-token (mmvq +258 ms,
+  mostly the draft head), layout copies (cpy_scalar_transpose +32, concat_non_cont +22), quantize +20, attention +23.
+- Remaining lever (owner decision): catch the drafter up on only the prompt's tail; flat cost, possible acceptance
+  loss on long prompts, outputs unaffected.

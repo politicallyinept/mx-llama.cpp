@@ -601,7 +601,7 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     // armed, build + store ONLY K/V (identical to the full path) and skip Q/attention/gate/wo/FFN/
     // output - removing the O(n^2) attention and the FFN that dominate the replay cost.
     // A fused QKV weight has no separate K and V projections to run alone, so it takes the full path.
-    if (cparams.mtp_prefill_kv_only && layer.wqkv == nullptr) {
+    if (cparams.mtp_prefill_kv_only && layer.wqkv == nullptr && n_outputs == 0) {
         ggml_tensor * Kc = build_lora_mm(layer.wk, cur);
         Kc = ggml_reshape_3d(ctx0, Kc, n_embd_head, n_head_kv, n_tokens);
         Kc = build_norm(Kc, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il);

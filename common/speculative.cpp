@@ -3499,6 +3499,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return true;
         }
 
+        // LLAMA_MTP_KV_ONLY_CHUNKS=1: a multi-token chunk here (a prompt chunk, or a catch-up) only has to fill
+        // the drafter's KV cache, so let the MTP graph store K/V and skip attention, FFN and head (the models
+        // take that branch only when the chunk requests no outputs). Before, only the deferred path used it.
+        static const bool kv_only_chunks = [] { const char * e = getenv("LLAMA_MTP_KV_ONLY_CHUNKS"); return e != nullptr && atoi(e) != 0; }();
+        llama_context * kv_ctx = this->params.ctx_dft;
+        const bool kv_only_now = kv_only_chunks && kv_ctx != nullptr && n_tokens > 1;
+        struct kv_only_scope {
+            llama_context * c; bool on;
+            kv_only_scope(llama_context * c, bool on) : c(c), on(on) { if (on) { llama_set_mtp_prefill_kv_only(c, true); } }
+            ~kv_only_scope() { if (on) { llama_set_mtp_prefill_kv_only(c, false); } }
+        } kv_scope(kv_ctx, kv_only_now);
+
         if (!spec_timing || n_tokens <= 1) {
             return process_decode(batch_in, nullptr);
         }
