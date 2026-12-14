@@ -20,6 +20,8 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   2x MI50). Profile a plain Qwen4 decode step (MoE experts, router, allreduce) against llmx and close the base gap.
 - [ ] **Qwen4 + DFlash2 drafter.** Quartz reports 216-227 t/s solo on Qwen4-35B-A3B Q8_0 with a DFlash2 drafter. No
   Qwen4 DFlash2 GGUF is on disk (owner decision: download). Then A/B against MTP with the new stack.
+- [ ] **Prefill allreduce overlap (next up).** Design: internal/notes/DESIGN-prefill-ar-overlap.md. Ceiling +28%
+  prefill on Qwen4 (allreduce skipped); the 8-bit P2P wire already took +8-9%.
 - [ ] **Prefill gap (owner priority).** Latest Quartz prefill: 27B Q8_0 688-725 vs ours 547-607; Qwen4 Q8_0 2736-2931
   vs ours 1707-1923; llmx publishes 3139 (Qwen4 Q8_0, 2K). Profile our prompt path per model.
 - [ ] **MTP's prefill cost.** Flash-Next prefill 2124 plain vs 1592 with MTP on: the drafter's prompt catch-up (or
