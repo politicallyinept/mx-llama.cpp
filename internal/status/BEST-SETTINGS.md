@@ -1,8 +1,8 @@
 # Best known settings per model (4x MI50, gfx906)
 
-**Last updated:** 2026-12-14 10:40 (US Pacific)
+**Last updated:** 2026-12-14 10:55 (US Pacific)
 **Measured at code state:** `962f2f39b` on INT4-noquant for the base entries; the "prompt-tail" additions (Qwen4,
-Flash-Next) were measured at `977d0743a`. Owner priority: **prefill at depth** (long prompts) over decode.
+Flash-Next) were measured at `977d0743a`; the 8-bit allreduce wire at the commit that added this line. Owner priority: **prefill at depth** (long prompts) over decode.
 **Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
 
 Quick reference for anyone launching these models. Every setting below sits **on top of the production env bundle**
@@ -35,6 +35,11 @@ GGML_META_TG_CACHE=32        # token-graph cache entries
 ```
 
 All four are opt-in (default off) and output-neutral: temp-0 acceptance counts were identical with and without them.
+
+**Two-card models also add `GGML_CUDA_AR_P2P_Q8=1`** (8-bit prefill allreduce wire on the P2P path; decode
+unaffected): prefill Qwen4 Q4_0 +8-9% (2K/9K/18.5K 2163/2121/1902 -> 2364/2320/2064), 27B Q4_0 +5%
+(575/570/542 -> 606/601/570). Perplexity within error (Qwen4 3.7541 -> 3.7694, 27B 3.3467 -> 3.3513).
+Not used by Flash-Next (4-card groups take the RCCL path, which its preset already runs on a q8 wire).
 
 ## Per model
 
@@ -94,7 +99,7 @@ All four are opt-in (default off) and output-neutral: temp-0 acceptance counts w
 ## Measured and rejected (do not re-test without a new reason)
 
 - `LLAMA_MTP_DEFERRED_PREFILL=1`: GPU memory aperture fault with the new stack. Do not use.
-- 8-bit P2P allreduce wire (`GGML_CUDA_AR_P2P_Q8=1`): -7% prefill (the allreduce is serialization-bound).
+- f32 allreduce wire (`GGML_CUDA_AR_BF16_THRESHOLD=0`, upstream's): -15% prefill vs the fork's bf16 wire.
 
 - Per-token adaptive depth (`--spec-draft-p-min`): much slower on every model (shape churn).
 - 3/2 depth switch on MoE models (Qwen4, Flash-Next): slower than depth 2.

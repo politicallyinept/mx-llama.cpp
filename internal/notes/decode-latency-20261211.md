@@ -550,3 +550,13 @@ Levers, rough size (targets: Quartz Q8_0 ~2870-2930, llmx published 3139):
   while the other computes (micro-batch pipelining in the meta backend). Ceiling +28% (2K prefill ~2770, near
   Quartz Q8_0's 2870 and llmx's published 3139). Structural change; not started.
 - GGML_CUDA_AR_P2P_Q8 stays opt-in and off (slower); kept for a future bandwidth-bound case.
+- f32 P2P wire (GGML_CUDA_AR_BF16_THRESHOLD=0, i.e. upstream's wire): 1817/1778/1627 and 1789/1762/1609 vs bf16
+  2148/2109/1894 and 2162/2119/1902 (both lane orders): -15%. The fork's bf16 wire is a real win, so bytes on the
+  link DO matter; the first 8-bit kernels lost because of uncoalesced access (each thread owned 128 consecutive
+  values, so neighbouring threads' reads and PCIe writes were 512 B apart). Rewritten coalesced (thread = 4 floats,
+  8 threads per 32-value block, shuffle amax, 4-byte packed writes); results below.
+- **Coalesced 8-bit P2P wire (GGML_CUDA_AR_P2P_Q8=1): a win.** Qwen4 Q4_0 prefill 2K/9K/18.5K, both lane orders:
+  2364/2320/2064 and 2346/2303/2053 vs bf16 2163/2121/1902 and 2163/2135/1919 (+8-9%); decode and chat unchanged
+  (decode payloads stay under the 1 MB floor). 27B Q4_0 (MTP depth 2): 606/601/570 vs 575/570/542 (+5%),
+  acceptance 0.733 vs 0.722. Perplexity: Qwen4 3.7694 vs 3.7541, 27B 3.3513 vs 3.3467 (both within error).
+  Applies to 2-card tensor groups (the P2P path); Flash-Next's 4-card groups go through RCCL (preset q8 wire).
