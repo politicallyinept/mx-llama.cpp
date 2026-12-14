@@ -1,7 +1,8 @@
 # Best known settings per model (4x MI50, gfx906)
 
-**Last updated:** 2026-12-14 00:30 (US Pacific)
-**Measured at code state:** `962f2f39b` on INT4-noquant (every later commit up to this file's is notes-only).
+**Last updated:** 2026-12-14 10:40 (US Pacific)
+**Measured at code state:** `962f2f39b` on INT4-noquant for the base entries; the "prompt-tail" additions (Qwen4,
+Flash-Next) were measured at `977d0743a`. Owner priority: **prefill at depth** (long prompts) over decode.
 **Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
 
 Quick reference for anyone launching these models. Every setting below sits **on top of the production env bundle**
@@ -15,6 +16,14 @@ unless noted.
 - **Acceptance:** MTP draft acceptance over all requests of a run (accepted / drafted).
 - Two lanes of two cards each ran A/B pairs in parallel, both lane orders; Flash-Next uses all four cards and ran
   alone. Lane-to-lane spread is about +-2%.
+
+## Reference targets (latest Quartz a12f198 measured here 2026-12-14; llmx = its own published 0.3.0 numbers)
+| model | Quartz prefill 2K / 9K / 18.5K, decode 2K, chat | llmx published (no drafter) |
+|---|---|---|
+| 27B Q8_0, 2 cards | 688 / 725 / 702, 120.6, chat 96.0 | - |
+| Qwen4-35B-A3B Q8_0, 2 cards | 2868 / 2736 / 2931, 227.2, chat 225.8 | prefill 3139 @2K, decode 136 |
+| Flash-Next, 4 cards | not supported | UD-Q4_K_XL prefill 2208 @2K, decode 84 |
+Our gaps and their causes are tracked as open TODOs in internal/status/PLAN.md.
 
 ## Settings shared by every MTP config below ("new stack")
 
@@ -56,6 +65,8 @@ All four are opt-in (default off) and output-neutral: temp-0 acceptance counts w
 - Env: `MX_PRESET=qwen4-tp2` + new stack + **`GGML_CUDA_REPACK_Q4_0=0 GGML_CUDA_MOE_CANONICAL=1`**
   (pass REPACK_Q4_0=0 explicitly: the production bundle sets 1 and a preset cannot override it)
 - Result: **2K 136.5, chat 121.2, chat t0.7 121.5**, acceptance 3151/4878.
+- **Prompt-tail addition (owner choice: prefill at depth):** add `LLAMA_MTP_KV_ONLY_CHUNKS=1 LLAMA_MTP_PREFILL_TAIL=2048`
+  (at -c 20480: prefill 2K/9K/18.5K 1922/1945/1763 -> 1854/2004/1837; acceptance 0.627 -> 0.598; 2K unaffected).
 - Why canonical: the repacked path is slower here (2K 84.7) **and** its W4A4 prompt path hurts quality
   (perplexity 4.476 vs 3.754 canonical).
 
@@ -66,6 +77,7 @@ All four are opt-in (default off) and output-neutral: temp-0 acceptance counts w
 - Args: as Qwen4 Q4_0
 - Env: `MX_PRESET=qwen4-tp2` + new stack
 - Result: **2K 132.8, chat 110.8, chat t0.7 103.7**, acceptance 3174/4836.
+- Prompt tail: same addition as Qwen4 Q4_0 applies (same MTP graph); not separately measured on Q8_0.
 
 ### Qwen3.8-Flash-Next Q4_0 (4 cards) - depth 2
 
@@ -75,8 +87,14 @@ All four are opt-in (default off) and output-neutral: temp-0 acceptance counts w
   measured). The preset carries `LLAMA_PLE_SHARD=1`: the PLE table is staged through host RAM once at load (lowest
   free RAM ~11 GB during load), so a host-RAM guard above that needs relaxing for this load.
 - Result: **2K 126.4, chat 102.4, chat t0.7 96.6**, acceptance 3098/4661. Plain decode: 84.3 / 92.4.
+- **Prompt-tail addition (owner choice: prefill at depth):** add `LLAMA_MTP_KV_ONLY_CHUNKS=1 LLAMA_MTP_PREFILL_TAIL=2048`
+  (at -c 20480: prefill 2K/9K/18.5K 1590/1600/1478 MTP default -> 1653/1691/1721, i.e. 18.5K equal to MTP off
+  (1708); acceptance 0.742 -> 0.702; chat 95.5 -> 101.1).
 
 ## Measured and rejected (do not re-test without a new reason)
+
+- `LLAMA_MTP_DEFERRED_PREFILL=1`: GPU memory aperture fault with the new stack. Do not use.
+- 8-bit P2P allreduce wire (`GGML_CUDA_AR_P2P_Q8=1`): -7% prefill (the allreduce is serialization-bound).
 
 - Per-token adaptive depth (`--spec-draft-p-min`): much slower on every model (shape churn).
 - 3/2 depth switch on MoE models (Qwen4, Flash-Next): slower than depth 2.
