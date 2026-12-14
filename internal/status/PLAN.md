@@ -25,7 +25,9 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   it hides (memory/PCIe interference): Qwen4 -1-2%, 27B neutral. 27B allreduce ceiling is only +7-8% anyway.
   Details: internal/notes/DESIGN-prefill-ar-overlap.md, decode-latency-20261211.md. Do not reopen without a way to
   move the allreduce off the compute path (e.g. SDMA engines) or new hardware.
-- [ ] **Prefill gap (owner priority).** Latest Quartz prefill: 27B Q8_0 688-725 vs ours 547-607; Qwen4 Q8_0 2736-2931
+- [ ] **Prefill gap (owner priority).** 2026-12-14: Qwen4 Q8_0 compute is on par with Quartz; the gap is the
+  cross-card sums (internal/notes/prefill-compute-20261214.md). Pull-mode allreduce attempt wedged GPUs 0-1 - see that
+  log before touching it. Latest Quartz prefill: 27B Q8_0 688-725 vs ours 547-607; Qwen4 Q8_0 2736-2931
   vs ours 1707-1923; llmx publishes 3139 (Qwen4 Q8_0, 2K). Profile our prompt path per model.
 - [ ] **MTP's prefill cost.** Flash-Next prefill 2124 plain vs 1592 with MTP on: the drafter's prompt catch-up (or
   its graphs) costs ~25% of prefill. Measure per model and make it overlap or skip.
