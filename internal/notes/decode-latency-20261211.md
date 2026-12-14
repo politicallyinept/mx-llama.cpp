@@ -374,3 +374,29 @@ LLAMA_SCHED_PER_SHAPE=2 GGML_META_SRC_REFRESH=1:
 Depth 2 + target sched is output-identical to the previous best (same acceptance counts) and the best all-round
 config; the 3/2 switch is +16% on long contexts but -5% on chat. DFlash's chat deficit is not target rebuilds
 (unchanged by the fix); next suspect is the drafter's own per-round cost on short prompts.
+
+### The same stack on Qwen4-35B-A3B and Flash-Next
+"New stack" = LLAMA_SCHED_PER_SHAPE=2 GGML_META_SRC_REFRESH=1 GGML_META_TG_FAST=1 GGML_META_TG_CACHE=32
+LLAMA_MTP_SPLIT=1 (+ LLAMA_MTP_REPACK=1 on Qwen4), on top of each model's preset; MTP sidecars as before.
+
+Qwen4-35B-A3B Q4_0 (MX_PRESET=qwen4-tp2, mtp-Qwen4-35B-A3B-Q4_0-newweights, two lanes, both lane orders):
+
+| config | tg 2K | chat t0 | chat t0.7 | acceptance | mean len |
+|---|---|---|---|---|---|
+| preset, MTP n-max 2 | 73.3 / 72.8 | 92.2 / 88.2 | 93.1 / 91.4 | 3072/5046 | 2.14 |
+| new stack, n-max 2 | **83.5** | **96.3** | **101.1** | 3072/5046 | 2.14 |
+| new stack, depth switch 3/2 | 81.1 | 92.3 | 94.9 | 3219/5714 | 2.24 |
+
+Outputs identical (same acceptance counts). The sidecar's block (blk.40 of 41, MoE) showed no sign of the repack or
+split engaging (bit-identical drafts); the gain is the target-side scheduling. Its output head is already Q4_0.
+
+Flash-Next Q4_0 (MX_PRESET=flash-next-tp4-q8wire GGML_CUDA_REPACK_Q4_0=0, four cards, sequential):
+
+| config | tg 2K | chat t0 | chat t0.7 | acceptance | mean len |
+|---|---|---|---|---|---|
+| plain | 84.3 | 92.4 | 92.5 | - | - |
+| preset, MTP n-max 2 (mtp-...-Q8_0) | 107.9 | 94.4 | 84.0 | 3098/4661 | 2.37 |
+| new stack, n-max 2 | **126.4** | **102.4** | **96.6** | 3098/4661 | 2.37 |
+| new stack, depth switch 3/2 | 119.5 | 82.7 | 87.3 | see log | |
+
+Outputs identical again. The depth switch only pays on the 27B dense model; on both MoE models depth 2 wins.
