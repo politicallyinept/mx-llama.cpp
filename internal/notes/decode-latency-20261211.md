@@ -429,3 +429,18 @@ New stack on every lane, MTP n-max 2, both lane orders where paired.
   activations in the GEMMs from 128 tokens, DOT8=3) costs real quality on this model; the narrow paths agree.
   The canonical path is faster and more accurate here. Open: check the 27B Q4_0 prompt path the same way (its MTP
   runs above used GGML_CUDA_REPACK_Q4_0=1).
+
+### Prompt-path quality: W4A4 int4 activations (GGML_CUDA_W4A4_PROFILE, default "speed")
+Perplexity, corpus.txt, 24 chunks at ub 2048, -sm tensor:
+
+| model | REPACK_Q4_0=1 (W4A4 prompt GEMMs) | REPACK_Q4_0=0 (canonical) | REPACK_Q4_0=1 + W4A4_PROFILE=off |
+|---|---|---|---|
+| Qwen4-35B-A3B Q4_0 | 4.476 +-0.076 | 3.754 +-0.057 | 3.770 +-0.058 |
+| Qwen3.8-27B Q4_0 | 3.347 +-0.044 | 3.316 +-0.044 | 3.315 +-0.044 |
+
+The loss is the u4 activations in the prompt GEMMs, not the repacked weights. Speed on the 27B best config
+(depth 2, target sched): repacked+W4A4 pp 598 / tg 2K 93.2 / chat 78.2; canonical pp 597 / 73.3 / 59.0;
+repacked with W4A4 off pp 169 / 80.2 / 77.8 (the repacked GEMM is only fast through the u4 path).
+- Qwen4 Q4_0: run canonical (GGML_CUDA_REPACK_Q4_0=0, + GGML_CUDA_MOE_CANONICAL=1): faster and correct.
+- 27B Q4_0: repacked decode is worth 27-33%; the W4A4 prompt path costs ~0.9% perplexity for no prefill gain over
+  canonical. Getting both needs a fast q8_1-activation GEMM on repacked Q4_0 weights (today 169 t/s pp).
