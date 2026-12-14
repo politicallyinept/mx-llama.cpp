@@ -56,3 +56,21 @@ allocations (qwen4_prefill.h exchange_combine) without trouble, so the allocatio
 pair: allocate like Quartz does, read the peer, then like our inbox) and the owner's go-ahead. Code left in place,
 default off, with a warning comment.
 **Status of the analysis (still valid):** Qwen4 prefill gap to Quartz is the collectives, not the compute (table above).
+
+### 2026-12-14 16:05 - correction: Quartz never READS the peer; its GEMM epilogue WRITES the partial to the peer
+quartz/arch/qwen4/qwen4_prefill.h gemm_part(): the row-parallel GEMM (p4_gemm, qwen4_gemm.h) gets C2 = the peer's
+PEER[xbuf] buffer and its epilogue stores each bf16 partial tile twice: to the local PART[xbuf] and to the peer's
+PEER[xbuf] (remote write, line ~125 `if (C2) *(pf_u32x4 *)(C2 + off) = v;`). Then exchange_combine: event record on
+both cards, each stream waits on the peer's event (cross-device hipStreamWaitEvent), and k4_combine(_mixnorm) adds
+the local PART and the local PEER (both local reads). Buffers: plain device allocations (alloc<>), peer access enabled.
+So: (a) the transfer is fused into the GEMM and overlaps its compute; no separate pass, no spinning; (b) only remote
+WRITES cross the bus, as in our working push path. This makes the pull path's remote READS of the uncached inbox the
+prime suspect for the wedge; cross-device event waits are used by Quartz on the same cards.
+**Design for the next attempt (needs the owner's OK after the restart):**
+1. Safe first step: "push + event" - keep the push kernel's remote writes (quantize own partial into the peer's inbox),
+   replace the flag spin with event sync (record after the push kernel, peer stream waits, then a local sum kernel).
+   Removes the spinning kernel; only constructs Quartz already uses on these cards. Test on one pair alone, with a
+   tiny standalone program first.
+2. Bigger win (Quartz's): fuse the peer write into the producing GEMM's epilogue (gcn_kq4_gemm / mmq paths for the
+   attention-out, linear-attn-out, ffn_out producers): the transfer overlaps the GEMM. Needs the meta backend to give
+   the producing op a peer destination pointer; with LLAMA_TP_HC_TSPLIT=0 every collective is such a sum (80/forward).
