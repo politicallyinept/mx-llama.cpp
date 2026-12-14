@@ -13,7 +13,7 @@ No content was deleted; ledger bodies were not edited.
 | `internal/ledgers/` | 63 `task*-LEDGER.md` campaign ledgers (moved from repo root) | **append-only historical records — never edit existing content; append addenda only** |
 | `internal/bench/` | `BENCH.md` — measurement history (~94 numbered sections) | append-only, same rule as ledgers |
 | `internal/reviews/` | external review cycle: `REVIEW-LEDGER.md`, `hardware-events.md`, `taskR8`/`R9`/`R10`/`R11` reviews | historical records |
-| `internal/status/` | `current_state.md` (index), `PLAN.md` (forward plan) | current-state docs — updated in place |
+| `internal/status/` | `current_state.md` (index), `PLAN.md` (forward plan), `BEST-SETTINGS.md` (best launch settings per model) | current-state docs — updated in place |
 | `internal/notes/` | design notes, findings, plans; `FIXLOG.md`, `PROF-PLAN-dflash-step.md`, `RESOLUTION-B7.md`, `RESULTS-*.md`, `RUN-CARD-*.md`, `FEATURES.md` | mixed — check headers for SUPERSEDED flags |
 | `internal/data/` | evidence/result data: E4/E5/E6 CSV+TXT, `w4a4-gauntlet-v2.txt`, task telemetry CSV/TSV/log files | raw data — do not edit |
 | `internal/scripts/` | 17 non-upstream task-harness scripts (`task*-drive.sh`, `task*-agg.py`, etc., from repo root) | historical tooling for past campaigns |

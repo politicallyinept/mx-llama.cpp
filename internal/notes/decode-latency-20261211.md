@@ -444,3 +444,13 @@ repacked with W4A4 off pp 169 / 80.2 / 77.8 (the repacked GEMM is only fast thro
 - Qwen4 Q4_0: run canonical (GGML_CUDA_REPACK_Q4_0=0, + GGML_CUDA_MOE_CANONICAL=1): faster and correct.
 - 27B Q4_0: repacked decode is worth 27-33%; the W4A4 prompt path costs ~0.9% perplexity for no prefill gain over
   canonical. Getting both needs a fast q8_1-activation GEMM on repacked Q4_0 weights (today 169 t/s pp).
+
+### 27B Q8_0 with the new stack (repacked Q8_0 env, Q8_0 file's own MTP head)
+| config | tg 2K | chat t0 | chat t0.7 | acceptance |
+|---|---|---|---|---|
+| previous best (depth 2, no new stack) | 59.9 | 51.3 | 50.7 | 3210/4769 |
+| new stack, depth 2 | 66.3 | 52.9 | 54.3 | 3210/4769 |
+| new stack, depth switch 3/2 | 82.2 | 54.7 | 56.0 | 3408/5409 |
+| new stack, depth 3 | 81.0 | **59.2** | **59.1** | 3513/6240 |
+Unlike the Q4_0, the Q8_0 target's slower verify makes depth 3 pay on chat too. Best settings per model are kept in
+internal/status/BEST-SETTINGS.md.

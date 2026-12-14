@@ -1,0 +1,85 @@
+# Best known settings per model (4x MI50, gfx906)
+
+**Last updated:** 2026-12-14 00:30 (US Pacific)
+**Measured at code state:** `962f2f39b` on INT4-noquant (every later commit up to this file's is notes-only).
+**Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
+
+Quick reference for anyone launching these models. Every setting below sits **on top of the production env bundle**
+(the one the approved launcher sources). Model files are named by file name; they live in the bench model directory
+unless noted.
+
+## How the numbers were measured
+
+- **2K t/s:** decode tokens/s of a reply after a 2048-token prompt (harness `fnx.py ... 2k`).
+- **Chat t0 / t0.7:** median decode tokens/s over the chat prompt set (`chat.py`), greedy / temperature 0.7.
+- **Acceptance:** MTP draft acceptance over all requests of a run (accepted / drafted).
+- Two lanes of two cards each ran A/B pairs in parallel, both lane orders; Flash-Next uses all four cards and ran
+  alone. Lane-to-lane spread is about +-2%.
+
+## Settings shared by every MTP config below ("new stack")
+
+```
+LLAMA_SCHED_PER_SHAPE=2      # a scheduler per decode shape, target included
+GGML_META_SRC_REFRESH=1      # REQUIRED with LLAMA_SCHED_PER_SHAPE=2 under -sm tensor (else get_rows abort)
+GGML_META_TG_FAST=1          # replay a captured token graph without re-splitting
+GGML_META_TG_CACHE=32        # token-graph cache entries
+```
+
+All four are opt-in (default off) and output-neutral: temp-0 acceptance counts were identical with and without them.
+
+## Per model
+
+### Qwen3.8-27B Q4_0 (2 cards) - depth 2
+
+- Model: `Qwen3.8-27B-Q4_0-mtphead-q4_0.gguf` = `Qwen3.8-27B-Q4_0.gguf` plus a Q4_0 draft head, made with
+  `python3 internal/scripts/add_mtp_head.py Qwen3.8-27B-Q4_0.gguf Qwen3.8-27B-Q4_0-mtphead-q4_0.gguf`
+- Args: `-ngl 999 -sm tensor -fa on --fit off -c 8192 -b 4096 -ub 4096 --parallel 1 --jinja -t 12 --spec-type draft-mtp --spec-draft-n-max 2`
+- Env: new stack + `LLAMA_MTP_REPACK=1 LLAMA_MTP_SPLIT=1 GGML_META_FUSION_DEPS=1` (`GGML_CUDA_REPACK_Q4_0=1` stays as
+  in the production bundle: repacked decode is worth 27-33% on this dense model)
+- Result: **2K 91.7, chat 77.9, chat t0.7 76.0**, acceptance 3132/4772. Plain decode without MTP: ~50.
+- Long-context variant: add `LLAMA_MTP_DEPTH_LO=2` and use `--spec-draft-n-max 3`: **2K 100.5**, chat 74.5.
+- Known trade-off: the W4A4 prompt path (default "speed" profile) costs ~0.9% perplexity here (3.347 vs 3.316); the
+  alternatives cost far more speed (canonical Q4_0: chat 59; W4A4 off: prefill 598 -> 169 t/s).
+
+### Qwen3.8-27B Q8_0 (2 cards) - depth 3
+
+- Model: `Qwen3.8-27B-Q8_0.gguf` (built-in MTP head)
+- Args: as the Q4_0 entry, with `--spec-draft-n-max 3`
+- Env: new stack + `GGML_CUDA_REPACK_Q8_0=1 GGML_CUDA_REPACK_Q8_0_STOCK_ACC=0 GGML_CUDA_RP_NC_LDS_Q8=1 LLAMA_MTP_REPACK=1 LLAMA_MTP_SPLIT=1 GGML_META_FUSION_DEPS=1`
+- Result: **2K 81.0, chat 59.2, chat t0.7 59.1**, acceptance 3513/6240.
+- Depth 2 gives 66.3 / 52.9 / 54.3; the 3/2 switch gives 82.2 / 54.7 / 56.0.
+
+### Qwen4-35B-A3B Q4_0 (2 cards) - depth 2
+
+- Model: `Qwen4-35B-A3B-Q4_0.gguf` (bartowski); draft: `mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf`
+- Args: `-ngl 999 -sm tensor -fa on --fit off -c 8192 -b 2048 -ub 2048 -ctk q4_0 -ctv q4_0 --parallel 1 --jinja -t 6 --lazy-mode on --model-draft mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf --spec-type draft-mtp --spec-draft-n-max 2`
+- Env: `MX_PRESET=qwen4-tp2` + new stack + **`GGML_CUDA_REPACK_Q4_0=0 GGML_CUDA_MOE_CANONICAL=1`**
+  (pass REPACK_Q4_0=0 explicitly: the production bundle sets 1 and a preset cannot override it)
+- Result: **2K 136.5, chat 121.2, chat t0.7 121.5**, acceptance 3151/4878.
+- Why canonical: the repacked path is slower here (2K 84.7) **and** its W4A4 prompt path hurts quality
+  (perplexity 4.476 vs 3.754 canonical).
+
+### Qwen4-35B-A3B Q8_0 (2 cards) - depth 2
+
+- Model: `Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf` (unsloth); draft: **`mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf`**
+  (better trained and smaller than the Q8_0 draft file: acceptance 0.656 vs 0.605)
+- Args: as Qwen4 Q4_0
+- Env: `MX_PRESET=qwen4-tp2` + new stack
+- Result: **2K 132.8, chat 110.8, chat t0.7 103.7**, acceptance 3174/4836.
+
+### Qwen3.8-Flash-Next Q4_0 (4 cards) - depth 2
+
+- Model: `Qwen3.8-Flash-Next-Q4_0-00001-of-00003.gguf` (bartowski); draft: `mtp-Qwen3.8-Flash-Next-Q8_0.gguf`
+- Args: `-ngl 999 -fa on --fit off --lazy-mode on -b 8192 -ub 2048 -c 8192 --parallel 1 --jinja -t 12 -sm tensor --model-draft mtp-Qwen3.8-Flash-Next-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2`
+- Env: `MX_PRESET=flash-next-tp4-q8wire` + new stack + **`GGML_CUDA_REPACK_Q4_0=0`** (+ `LLAMA_MTP_SPLIT=1`, no effect
+  measured). The preset carries `LLAMA_PLE_SHARD=1`: the PLE table is staged through host RAM once at load (lowest
+  free RAM ~11 GB during load), so a host-RAM guard above that needs relaxing for this load.
+- Result: **2K 126.4, chat 102.4, chat t0.7 96.6**, acceptance 3098/4661. Plain decode: 84.3 / 92.4.
+
+## Measured and rejected (do not re-test without a new reason)
+
+- Per-token adaptive depth (`--spec-draft-p-min`): much slower on every model (shape churn).
+- 3/2 depth switch on MoE models (Qwen4, Flash-Next): slower than depth 2.
+- W4A4 int4 activations for the drafter (`GGML_CUDA_W4A4_DRAFT=1`) and u4 mat-vec geometry sweeps: no gain.
+- DFlash2 drafter on 27B Q4_0: 2K 87.1 but chat 43.7 (drafter cost on short prompts; not target rebuilds).
+- `LLAMA_SCHED_PER_SHAPE=2` **without** `GGML_META_SRC_REFRESH=1`: aborts within a few requests.

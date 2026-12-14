@@ -5,6 +5,9 @@
 section routes you to the authoritative file (DOC MAP, §4). Supersedes the
 2026-09-26/29 snapshots that previously lived here (preserved in git history).
 
+> **Best launch settings per model:** see `internal/status/BEST-SETTINGS.md` (kept current; dated, with the
+> measurement commit).
+
 ## 1. Code state
 - Branch tip `114d7c1d83` ("merge: deferred MTP prefill dev_rows accum repair + real
   opt-in gate"), pushed to both remotes (gh + gitea, branch `INT4-noquant`). Tip stack:
