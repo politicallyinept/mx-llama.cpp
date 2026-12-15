@@ -3053,6 +3053,8 @@ struct ggml_backend_meta_context {
     // ranks have to be issued from inside the capture, one lane at a time.
     int  (*comm_ar_prepare)(void *, struct ggml_tensor **) = nullptr;
     void (*comm_ar_launch_rank)(void *, int)               = nullptr;
+    // fused-epilogue wire (GGML_CUDA_AR_P2P_FUSED): arm a lane's producing op before dispatch
+    bool (*comm_ar_fuse_arm)(void *, ggml_backend_t, void *, int64_t) = nullptr;
 
     // Whole-token graph capture. One recorded graph per lane, replayed each
     // token, so the per-boundary host round trips (and the submission spread
@@ -3502,6 +3504,8 @@ struct ggml_backend_meta_context {
                     ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_comm_allreduce_prepare");
                 comm_ar_launch_rank = (void (*)(void *, int))
                     ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_comm_allreduce_launch_rank");
+                comm_ar_fuse_arm = (bool (*)(void *, ggml_backend_t, void *, int64_t))
+                    ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_comm_ar_fuse_arm");
                 tg_capture_begin = (bool (*)(ggml_backend_t))
                     ggml_backend_reg_get_proc_address(simple_reg, "ggml_backend_token_capture_begin");
                 tg_capture_end = (void * (*)(ggml_backend_t))
@@ -6916,6 +6920,46 @@ per_subgraph_dispatch:
                 backend_ctx->side_stream(backend_ctx->backend_configs[j].backend, 2);
             }
             backend_ctx->ovl_side_pending = false;
+        }
+
+        // GGML_CUDA_AR_P2P_FUSED (step 2 of the prefill-AR campaign): arm the producing lanes
+        // BEFORE dispatch so the producer's epilogue can write its bf16 partial straight into the
+        // peer's ring buffer (the transfer then overlaps the producer's compute, and the AllReduce
+        // closure below runs only the event-ordered local combine). Best-effort: any refusal
+        // leaves the normal AllReduce path in charge — the producer's dst holds its F32 result.
+        if (sg.closure == ggml_backend_meta_context::subgraph_closure::AR && backend_ctx->tps == 2 &&
+            !ovl_here && backend_ctx->comm_ar_fuse_arm != nullptr && backend_ctx->comm_ctxs[stage] != nullptr) {
+            bool fuse_armed_here = false;
+            { // pre-dispatch copy of the gathered-consumer check used by the AR closure below
+                const auto & bc_lo = backend_ctx->backend_configs[lane_lo];
+                const ggml_cgraph * cg_lo = bc_lo.cgraphs[i].cgraph_main;
+                bool gathered = false;
+                if (cg_lo->n_nodes > 0) {
+                    const ggml_tensor * last_meta = cgraph->nodes[bc_lo.cgraphs[i].offset + cg_lo->n_nodes - 1];
+                    gathered = backend_ctx->gathered_consumers.find(last_meta) != backend_ctx->gathered_consumers.end();
+                }
+                if (!gathered) {
+                    fuse_armed_here = true;
+                    for (size_t j = lane_lo; j < lane_hi; ++j) {
+                        auto & bcj = backend_ctx->backend_configs[j];
+                        ggml_cgraph * cg = bcj.cgraphs[i].cgraph_main;
+                        ggml_tensor * t = (cg != nullptr && cg->n_nodes > 0) ? cg->nodes[cg->n_nodes - 1] : nullptr;
+                        const bool ok_arm = t != nullptr && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
+                            backend_ctx->comm_ar_fuse_arm(backend_ctx->comm_ctxs[stage], bcj.backend,
+                                                           t->data, ggml_nelements(t));
+                        if (!ok_arm) {
+                            fuse_armed_here = false;
+                            break;
+                        }
+                    }
+                    if (!fuse_armed_here) { // disarm every lane (harmless where never armed)
+                        for (size_t j = lane_lo; j < lane_hi; ++j) {
+                            backend_ctx->comm_ar_fuse_arm(backend_ctx->comm_ctxs[stage],
+                                backend_ctx->backend_configs[j].backend, nullptr, 0);
+                        }
+                    }
+                }
+            }
         }
 
         // Issuing the lanes in order makes lane_hi-1 arrive at the closure below last, and

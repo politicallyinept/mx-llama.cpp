@@ -27,3 +27,15 @@ bool ggml_cuda_ar_allreduce(
     ggml_backend_t        * backends,
     ggml_tensor           ** tensors);
 
+// Fused-epilogue wire (GGML_CUDA_AR_P2P_FUSED): arm the next AllReduce on `lane` for a producer
+// whose output tensor data is `dst` with `ne` elements. Enqueues the ring-reuse wait on `stream`,
+// and returns the lane's own bf16 partial slot and its inbox slot (written remotely by the peer's
+// producer) via part/inbox. The producer's epilogue double-stores its bf16 partial there; the next
+// ggml_cuda_ar_allreduce for this tensor runs only the event-ordered local combine.
+bool ggml_cuda_ar_fuse_arm(
+    ggml_cuda_ar_pipeline * pipeline, int lane, cudaStream_t stream,
+    void * dst, int64_t ne, void ** part, void ** inbox);
+
+// Clear any armed fused-epilogue state without combining.
+void ggml_cuda_ar_fuse_disarm(ggml_cuda_ar_pipeline * pipeline);
+

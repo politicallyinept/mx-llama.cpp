@@ -1490,6 +1490,17 @@ struct ggml_backend_cuda_context {
     // (e.g. spec-decode verify) instead of batch width.
     uint32_t cgraph_flags = 0;
 
+    // GGML_CUDA_AR_P2P_FUSED (step 2 of the prefill-AR campaign): set by the meta backend's arm
+    // call before this lane's subgraph runs, when the lane's producing op (MUL_MAT served by
+    // gcn_kq4_gemm, or ADD) feeds an allreduce closure. The op's epilogue then double-writes its
+    // bf16 partial into ar_fuse_part (own ring slot) and ar_fuse_peer (the peer's inbox slot).
+    // Cleared by the arm call itself, by the pipeline after the collective, and on refusal.
+    void *   ar_fuse_dst = nullptr;
+    void *   ar_fuse_part = nullptr;
+    void *   ar_fuse_peer = nullptr;
+    int64_t  ar_fuse_ne = 0;
+    bool     ar_fuse_engaged = false;
+
     // Dedicated stream + events for the meta-backend stage-transfer copies. Using a side
     // stream avoids serializing the cross-stage memcpy behind compute on the main stream,
     // so the next ubatch's stage-A compute can start on the source GPU while the prior

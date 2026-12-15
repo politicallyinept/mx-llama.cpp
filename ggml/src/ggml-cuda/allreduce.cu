@@ -554,6 +554,46 @@ static __global__ void ggml_cuda_ar_pev_q8_sum(
     }
 }
 
+
+// bf16 bit helpers for the fused-epilogue wire: identical RN-even conversion on every GPU
+// (the two cards convert the same f32 to the same bits, so card-order addition of the
+// bf16 partials is bit-identical across the pair).
+static __device__ __forceinline__ unsigned short ggml_f32_to_bf16_bits(float x) {
+#if defined(GGML_USE_HIP)
+    const __hip_bfloat16 h = __float2bfloat16(x);
+#else
+    const __nv_bfloat16  h = __float2bfloat16(x);
+#endif
+    unsigned short b;
+    memcpy(&b, &h, sizeof b);
+    return b;
+}
+
+static __device__ __forceinline__ float ggml_bf16_bits_to_f32(unsigned short b) {
+#if defined(GGML_USE_HIP)
+    __hip_bfloat16 h;
+#else
+    __nv_bfloat16 h;
+#endif
+    memcpy(&h, &b, sizeof h);
+    return __bfloat162float(h);
+}
+
+// fused-epilogue combine (GGML_CUDA_AR_P2P_FUSED): out[k] = f32(own bf16 partial) + f32(peer bf16
+// partial). Both partials are read LOCALLY (own ring slot + own inbox slot); the single __fadd_rn
+// add of the same two operands is commutative, so both GPUs hold bit-identical results. No remote
+// reads, no spinning kernel: the transfer already happened inside the producer's epilogue.
+static __global__ void ggml_cuda_ar_fused_combine(
+        float              * __restrict__ data,
+        const unsigned short * __restrict__ part,
+        const unsigned short * __restrict__ inbox,
+        int64_t                          ne) {
+    const int64_t gnt = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; k < ne; k += gnt) {
+        data[k] = __fadd_rn(ggml_bf16_bits_to_f32(part[k]), ggml_bf16_bits_to_f32(inbox[k]));
+    }
+}
+
 // WARNING (2026-12-14): the first run of this path hung at the first prefill collective and left both GPUs of the pair
 // wedged (sensors gone, VRAM held; host restart). Suspect: peer READS of the hipDeviceMallocUncached inbox (the push
 // path only writes to the peer) or the cross-device event waits. Do not enable before that is understood in an
@@ -733,6 +773,25 @@ struct ggml_cuda_ar_pipeline {
     // and "done reading my own half" (the peer's push waits on the latter two collectives later)
     cudaEvent_t              pev_q[GGML_CUDA_MAX_DEVICES][2]  = {};
     cudaEvent_t              pev_rd[GGML_CUDA_MAX_DEVICES][2] = {};
+    // fused-epilogue wire (GGML_CUDA_AR_P2P_FUSED, step 2 of the prefill-AR campaign): per GPU, 2-slot
+    // parity rings of bf16 partials. fuse_part[i][h] holds GPU i's own partial (written LOCALLY by the
+    // producing GEMM/ADD epilogue), fuse_inbox[i][h] holds the PEER's partial (written REMOTELY by the
+    // peer's producer, overlapped with its compute). Plain cached device allocations: only remote
+    // WRITES cross the bus (Quartz-proven on these cards; the identical construct passed the isolated
+    // two-GPU harness on 2026-12-15, plain-alloc mode), and the cross-device event handoff provides
+    // visibility. The combine reads both buffers LOCALLY and issues one pure __fadd_rn add of the same
+    // two operands on both GPUs, so the pair keeps bit-identical sums.
+    char *                   fuse_part[GGML_CUDA_MAX_DEVICES][2]  = {};
+    char *                   fuse_inbox[GGML_CUDA_MAX_DEVICES][2] = {};
+    cudaEvent_t              fuse_ev[GGML_CUDA_MAX_DEVICES][2]   = {}; // producer done writing part+peer
+    cudaEvent_t              fuse_rd[GGML_CUDA_MAX_DEVICES][2]   = {}; // combine done reading own part+inbox
+    size_t                   fuse_cap    = 0;     // bytes per ring slot (bf16 capacity = fuse_cap/2 elems)
+    int                      fuse_h      = 0;     // parity of the next fused collective
+    int64_t                  fuse_ne     = 0;     // element count of the armed collective
+    void *                   fuse_dst[2] = {nullptr, nullptr}; // armed producer dst per lane
+    bool                     fuse_armed  = false;
+    bool                     fuse_on     = false; // env GGML_CUDA_AR_P2P_FUSED (set at init)
+    int                      fuse_mode   = 0;     // 1 = copy engine, 2 = direct remote epilogue stores
 
     // Copy-engine: per-device "I finished reading my peer's host_large"
     // event.  Indexed by RECORDER device.  Recorded same-device on streams[i]
@@ -992,6 +1051,29 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         }
         p->p2p = ok;
         fprintf(stderr, "arinit] p2p=%d phys=%d,%d\n", (int) ok, phys[0], phys[1]);
+        // fused-epilogue wire: allocate the bf16 partial rings up front (sized by env, default
+        // 128 MB per slot -> 64M bf16 elements; larger ARs simply stay on the normal path)
+        p->fuse_on = ok && ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED", 0) != 0;
+        if (p->fuse_on) {
+            const size_t fuse_bytes = (size_t) ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED_BYTES", 128*1024*1024);
+            bool fok = true;
+            for (int i = 0; i < 2; ++i) {
+                ggml_cuda_set_device(p->devices[i]);
+                for (int h = 0; h < 2; ++h) {
+                    fok = fok && cudaMalloc(&p->fuse_part[i][h], fuse_bytes) == cudaSuccess &&
+                                cudaMalloc(&p->fuse_inbox[i][h], fuse_bytes) == cudaSuccess &&
+                                cudaEventCreateWithFlags(&p->fuse_ev[i][h], cudaEventDisableTiming) == cudaSuccess &&
+                                cudaEventCreateWithFlags(&p->fuse_rd[i][h], cudaEventDisableTiming) == cudaSuccess;
+                }
+            }
+            if (fok) {
+                p->fuse_cap = fuse_bytes;
+            } else {
+                (void) cudaGetLastError();
+                p->fuse_on = false;
+                GGML_LOG_WARN("%s: fused-epilogue wire unavailable (allocation failed)\n", __func__);
+            }
+        }
         // the P2P path is link-bandwidth bound for large tensors, so the BF16 wire pays there (2+2 pp3200 1899 -> 1973;
         // KLD vs layer mode 0.0244 -> 0.0269, within the 0.025 that a ubatch-size change alone gives); small tensors
         // (decode) stay F32
@@ -1060,6 +1142,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             if (p->pull_rd[i][h]) { CUDA_CHECK(cudaEventDestroy(p->pull_rd[i][h])); }
             if (p->pev_q[i][h])  { CUDA_CHECK(cudaEventDestroy(p->pev_q[i][h])); }
             if (p->pev_rd[i][h]) { CUDA_CHECK(cudaEventDestroy(p->pev_rd[i][h])); }
+            if (p->fuse_ev[i][h])  { CUDA_CHECK(cudaEventDestroy(p->fuse_ev[i][h])); }
+            if (p->fuse_rd[i][h])  { CUDA_CHECK(cudaEventDestroy(p->fuse_rd[i][h])); }
+            if (p->fuse_part[i][h])  { CUDA_CHECK(cudaFree(p->fuse_part[i][h])); }
+            if (p->fuse_inbox[i][h]) { CUDA_CHECK(cudaFree(p->fuse_inbox[i][h])); }
         }
     }
     p->arrival.free();
@@ -1250,6 +1336,55 @@ static bool ggml_cuda_ar_allreduce_copy_outer(
     return ok;
 }
 
+
+// GGML_CUDA_AR_P2P_FUSED: arm the next AllReduce for the fused-epilogue wire. Called by the CUDA
+// comm backend's proc (the meta backend invokes it before the lane subgraph dispatches) with the
+// producer's dst. Enqueues the ring-reuse wait — the peer's combine from two collectives ago must
+// be done reading the half this lane's producer is about to write remotely — and hands out the
+// two bf16 ring slots for the producer's epilogue. Best-effort: refusal leaves the normal
+// AllReduce path fully in charge (the producer's dst holds its F32 result either way).
+bool ggml_cuda_ar_fuse_arm(ggml_cuda_ar_pipeline * p, int lane, cudaStream_t stream, void * dst, int64_t ne,
+                           void ** part, void ** inbox) {
+    if (!p->fuse_on || p->fuse_armed || ne <= 0 || lane < 0 || lane > 1) {
+        return false;
+    }
+    static const uint64_t fuse_min = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED_MIN", 131072);
+    if ((size_t) ne * 2 > p->fuse_cap || ne < (int64_t) fuse_min) {
+        return false;
+    }
+    static const uint64_t fuse_mode = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED", 0);
+    if (fuse_mode != 1 && fuse_mode != 2) {
+        return false;
+    }
+    p->fuse_mode = (int) fuse_mode;
+    const int h = p->fuse_h;
+    ggml_cuda_set_device(p->devices[lane]);
+    CUDA_CHECK(cudaStreamWaitEvent(stream, p->fuse_rd[1 - lane][h], 0));
+    *part  = p->fuse_part[lane][h];
+    // FUSED=2 (direct): the producer REMOTE-writes into the PEER inbox slot (the buffer the
+    // peer combine reads locally). FUSED=1 (copy engine): the producer writes only its LOCAL
+    // part; the AR closure D2D-copies the peer part over the PCIe DMA path and then combines.
+    *inbox = p->fuse_mode == 2 ? p->fuse_inbox[1 - lane][h] : nullptr;
+    p->fuse_dst[lane] = dst;
+    p->fuse_ne = ne;
+    if (p->fuse_dst[0] != nullptr && p->fuse_dst[1] != nullptr) {
+        p->fuse_armed = true;
+        static bool armed_logged = false;
+        if (!armed_logged) {
+            fprintf(stderr, "ar-fuse] armed ne=%lld h=%d\n", (long long) ne, h);
+            armed_logged = true;
+        }
+    }
+    return true;
+}
+
+// Clear the armed state without combining (producer never engaged, shape mismatch, disarm proc).
+void ggml_cuda_ar_fuse_disarm(ggml_cuda_ar_pipeline * p) {
+    p->fuse_armed = false;
+    p->fuse_dst[0] = p->fuse_dst[1] = nullptr;
+    p->fuse_ne = 0;
+}
+
 bool ggml_cuda_ar_allreduce(
         ggml_cuda_ar_pipeline * p,
         ggml_backend_t        * backends,
@@ -1338,6 +1473,70 @@ bool ggml_cuda_ar_allreduce(
 
     bool ok = true;
     if (p->p2p) {
+        // fused-epilogue wire (GGML_CUDA_AR_P2P_FUSED): the producer already wrote its bf16 partial
+        // into the own ring slot and the peer's inbox (remotely, overlapped with its compute). Here
+        // we only order and combine: record producer-done on each lane stream, wait for the peer's
+        // producer, sum locally (no remote reads), record read-done for the ring reuse two
+        // collectives later. Falls through to the normal path when armed-but-not-engaged.
+        if (p->fuse_armed) {
+            bool fused = tensors[0]->data == p->fuse_dst[0] && tensors[1]->data == p->fuse_dst[1];
+            for (int i = 0; fused && i < n; ++i) {
+                fused = static_cast<ggml_backend_cuda_context *>(backends[i]->context)->ar_fuse_engaged;
+            }
+            if (fused) {
+                const int h = p->fuse_h;
+                const ggml_cuda_ar_slot_info fs = ggml_cuda_ar_acquire_slot(p);
+                static bool fused_logged = false;
+                if (!fused_logged) {
+                    fprintf(stderr, "ar-fuse] combined ne=%lld h=%d\n", (long long) p->fuse_ne, h);
+                    fused_logged = true;
+                }
+                for (int i = 0; i < n; ++i) {
+                    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                    ggml_cuda_set_device(p->devices[i]);
+                    CUDA_CHECK(cudaEventRecord(p->fuse_ev[i][h], cuda_ctx->stream()));
+                }
+                const int cblocks = (int) std::min<int64_t>((p->fuse_ne + 255) / 256, 4096);
+                for (int i = 0; i < n; ++i) {
+                    auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                    ggml_cuda_set_device(p->devices[i]);
+                    cudaStream_t stream = cuda_ctx->stream();
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, p->fuse_ev[1 - i][h], 0));
+                    if (p->fuse_mode == 1) {
+                        // copy engine: pull the peer bf16 partial over the PCIe DMA path
+                        // (D2D with peer access; reads the peer CACHED allocation, not the
+                        // uncached inbox — the construct qz_xcopy uses on the same cards)
+                        CUDA_CHECK(cudaMemcpyAsync(p->fuse_inbox[i][h], p->fuse_part[1 - i][h],
+                                                   (size_t) p->fuse_ne * 2, cudaMemcpyDeviceToDevice, stream));
+                    }
+                    ggml_cuda_ar_fused_combine<<<cblocks, 256, 0, stream>>>(
+                        static_cast<float *>(tensors[i]->data),
+                        (const unsigned short *) p->fuse_part[i][h],
+                        (const unsigned short *) p->fuse_inbox[i][h], p->fuse_ne);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(p->fuse_rd[i][h], stream));
+                    CUDA_CHECK(cudaEventRecord(p->ev_pool[i][fs.slot].ker, stream));
+                    cuda_ctx->ar_fuse_dst = nullptr;   // clear the producer-side epilogue state
+                    cuda_ctx->ar_fuse_part = nullptr;
+                    cuda_ctx->ar_fuse_peer = nullptr;
+                    cuda_ctx->ar_fuse_engaged = false;
+                }
+                p->fuse_h ^= 1;
+                p->fuse_armed = false;
+                p->fuse_dst[0] = p->fuse_dst[1] = nullptr;
+                return true;
+            }
+            // armed but the producer never engaged the epilogue (unpatched kernel served the op):
+            // the producer's dst holds its F32 result, the normal path is correct — just clear state.
+            for (int i = 0; i < n; ++i) {
+                auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                cuda_ctx->ar_fuse_dst = nullptr;
+                cuda_ctx->ar_fuse_part = nullptr;
+                cuda_ctx->ar_fuse_peer = nullptr;
+                cuda_ctx->ar_fuse_engaged = false;
+            }
+            ggml_cuda_ar_fuse_disarm(p);
+        }
         // P2P push path for every size, on the compute stream
         static const uint64_t p2p_small = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_SMALL_BLOCKS", 16);
         static const uint64_t p2p_large = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_LARGE_BLOCKS", 64);

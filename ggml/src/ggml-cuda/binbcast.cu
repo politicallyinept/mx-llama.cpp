@@ -3,6 +3,32 @@
 #include <cstdint>
 #include <utility>
 
+
+// bf16 bit helpers for the fused-epilogue wire: identical RN-even conversion on every GPU
+// (the two cards convert the same f32 to the same bits, so card-order addition of the
+// bf16 partials is bit-identical across the pair).
+static __device__ __forceinline__ unsigned short ggml_f32_to_bf16_bits(float x) {
+#if defined(GGML_USE_HIP)
+    const __hip_bfloat16 h = __float2bfloat16(x);
+#else
+    const __nv_bfloat16  h = __float2bfloat16(x);
+#endif
+    unsigned short b;
+    memcpy(&b, &h, sizeof b);
+    return b;
+}
+
+static __device__ __forceinline__ float ggml_bf16_bits_to_f32(unsigned short b) {
+#if defined(GGML_USE_HIP)
+    __hip_bfloat16 h;
+#else
+    __nv_bfloat16 h;
+#endif
+    memcpy(&h, &b, sizeof h);
+    return __bfloat162float(h);
+}
+
+
 template<typename T, size_t>
 using type_for_index = T;
 
@@ -451,7 +477,38 @@ void ggml_cuda_op_repeat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_repeat, 0>>(dst, dst->src[0], dst, nullptr, dst->src[0]->data, dst->data, ctx.stream());
 }
 
+// fused-epilogue wire (GGML_CUDA_AR_P2P_FUSED): the ffn_out ADD is the producing op of its
+// AllReduce closure. When armed, compute the add AND double-write the bf16 partial into the own
+// ring slot and the peer's inbox (remote write), so the transfer overlaps this kernel's compute.
+static __global__ void k_add_f32_ar_fuse(
+        const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ dst,
+        unsigned short * __restrict__ part, unsigned short * __restrict__ peer, const int64_t ne) {
+    const int64_t gnt = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t k = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; k < ne; k += gnt) {
+        const float v = __fadd_rn(a[k], b[k]);
+        dst[k] = v;
+        const unsigned short fv = ggml_f32_to_bf16_bits(v);
+        part[k] = fv;
+        if (peer != nullptr) {
+            peer[k] = fv;
+        }
+    }
+}
+
 void ggml_cuda_op_add(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (ctx.ar_fuse_dst == dst->data && ctx.ar_fuse_part != nullptr &&
+        dst->type == GGML_TYPE_F32 && dst->src[0]->type == GGML_TYPE_F32 && dst->src[1]->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(dst) && ggml_is_contiguous(dst->src[0]) && ggml_is_contiguous(dst->src[1]) &&
+        ggml_nelements(dst->src[0]) == ggml_nelements(dst) && ggml_nelements(dst->src[1]) == ggml_nelements(dst)) {
+        const int64_t ne = ggml_nelements(dst);
+        const int blocks = (int) std::min<int64_t>((ne + 255) / 256, 4096);
+        k_add_f32_ar_fuse<<<blocks, 256, 0, ctx.stream()>>>(
+            (const float *) dst->src[0]->data, (const float *) dst->src[1]->data, (float *) dst->data,
+            (unsigned short *) ctx.ar_fuse_part, (unsigned short *) ctx.ar_fuse_peer, ne);
+        CUDA_CHECK(cudaGetLastError());
+        ctx.ar_fuse_engaged = true;
+        return;
+    }
     ggml_cuda_op_bin_bcast<bin_bcast_cuda<op_add>>(dst->src[0], dst->src[1], dst, dst->src[0]->data, dst->src[1]->data, dst->data, ctx.stream());
 }
 

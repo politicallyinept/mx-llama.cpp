@@ -10340,6 +10340,47 @@ static void ggml_backend_cuda_side_stream(ggml_backend_t backend, int mode) {
     }
 }
 
+// GGML_CUDA_AR_P2P_FUSED: meta-backend proc that arms one lane's producing op for the
+// fused-epilogue wire before the lane subgraph dispatches. dst == nullptr disarms (and
+// synchronizes the pipeline state); a false return leaves the normal AllReduce in charge.
+static bool ggml_backend_cuda_comm_ar_fuse_arm(void * comm_ctx_v, ggml_backend_t backend, void * dst, int64_t ne) {
+    auto * comm_ctx = (ggml_backend_cuda_comm_context *) comm_ctx_v;
+    auto * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    cuda_ctx->ar_fuse_dst     = nullptr;
+    cuda_ctx->ar_fuse_part    = nullptr;
+    cuda_ctx->ar_fuse_peer    = nullptr;
+    cuda_ctx->ar_fuse_ne      = 0;
+    cuda_ctx->ar_fuse_engaged = false;
+    if (dst == nullptr) {
+        if (comm_ctx != nullptr && comm_ctx->ar_pipeline != nullptr) {
+            ggml_cuda_ar_fuse_disarm(comm_ctx->ar_pipeline);
+        }
+        return true;
+    }
+    if (comm_ctx == nullptr || comm_ctx->ar_pipeline == nullptr) {
+        return false;
+    }
+    int lane = -1;
+    for (size_t i = 0; i < comm_ctx->backends.size(); ++i) {
+        if (comm_ctx->backends[i] == backend) {
+            lane = (int) i;
+            break;
+        }
+    }
+    if (lane != 0 && lane != 1) {
+        return false;
+    }
+    void * part = nullptr, * inbox = nullptr;
+    if (!ggml_cuda_ar_fuse_arm(comm_ctx->ar_pipeline, lane, cuda_ctx->stream(), dst, ne, &part, &inbox)) {
+        return false;
+    }
+    cuda_ctx->ar_fuse_dst  = dst;
+    cuda_ctx->ar_fuse_part = part;
+    cuda_ctx->ar_fuse_peer = inbox;
+    cuda_ctx->ar_fuse_ne   = ne;
+    return true;
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
@@ -10361,6 +10402,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_comm_allreduce_launch_rank") == 0) {
         return (void *)ggml_backend_cuda_comm_allreduce_launch_rank;
+    }
+    if (strcmp(name, "ggml_backend_comm_ar_fuse_arm") == 0) {
+        return (void *)ggml_backend_cuda_comm_ar_fuse_arm;
     }
     if (strcmp(name, "ggml_backend_graph_cache_disable") == 0) {
         return (void *) ggml_backend_cuda_graph_cache_disable;

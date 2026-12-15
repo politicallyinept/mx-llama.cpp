@@ -111,3 +111,69 @@ Do not enable PUSHEV by default (neutral, extra launches); keep it as the valida
 next attempt. The prefill gap to Quartz still lives in the transfer structure: fusing the peer write into the
 producing GEMM's epilogue (overlap transfer with compute) and cutting the collective count per forward remain
 the levers; see the 2026-12-14 design note (step 2).
+
+### 2026-12-15 (later) - step 2 (GEMM-epilogue fusion, GGML_CUDA_AR_P2P_FUSED): implemented; exactness PASS, two perf findings, ONE WEDGE (stop-the-line; host restart needed)
+
+Design (from the 2026-12-14 note): the producer op of each P2P AR closure writes a bf16 partial into a 2-slot
+parity ring (own fuse_part slot, locally) and into the peer's fuse_inbox slot (remote write), the transfer
+overlapping the producer's compute; the AR closure then only records producer-done events, waits for the peer,
+and runs a local combine: out[k] = __fadd_rn(f32(own bf16), f32(peer bf16)) - the same two operands on both
+GPUs (fadd commutes), so the pair stays bit-identical. No flag spin, no skew billing, no remote reads.
+
+Implementation (env GGML_CUDA_AR_P2P_FUSED, default off; 7 files):
+- allreduce.cu: fuse rings/events in the pipeline (plain cached cudaMalloc, 2 x fuse_cap bytes per GPU per
+  kind, default cap 128 MB/slot, GGML_CUDA_AR_P2P_FUSED_BYTES), ggml_cuda_ar_fused_combine kernel,
+  ggml_cuda_ar_fuse_arm/disarm exports (arm enqueues the ring-reuse wait on fuse_rd[peer][h]), fused dispatch
+  branch ahead of the pull/pev branches (records fuse_ev after the lanes are enqueued, waits peer, combines,
+  records fuse_rd + slot ker events, flips parity). Armed-but-not-engaged falls back to the normal path
+  (the producer's dst always holds its F32 result, so the fallback is exact).
+- common.cuh: per-context ar_fuse_* fields (dst/part/peer/ne/engaged), set by the arm proc, cleared by the
+  pipeline after the collective and on every refusal path.
+- gcn-q8-gemm.cu: gcn_kq4_gemm gains fuse_part/fuse_peer args (dense epilogue, per-element bf16 double-store
+  at the same flat index as dst); launch site hands the ctx fields when dst == ar_fuse_dst, nsplit == 1;
+  the MoE/split-K paths decline (fallback).
+- binbcast.cu: k_add_f32_ar_fuse for the ffn_out ADD producer (contiguous F32+F32 gate).
+- ggml-cuda.cu: proc ggml_backend_comm_ar_fuse_arm (lane lookup via comm_ctx->backends).
+- ggml-backend-meta.cpp: proc lookup + the arm block at per_subgraph_dispatch (closure==AR, tps==2, not
+  gathered, not ovl); refusal disarms all lanes. Token-graph capture is safe by construction: comm_ar_prepare
+  refuses ne >= 32768, so prefill shapes never capture (they run per-subgraph dispatch, where the arm lives);
+  decode keeps its captured graphs and is below the fuse_min gate anyway.
+- bf16 conversions: __float2bfloat16 (RN-even) via bit helpers, identical on both cards.
+
+**Bug found and fixed by the ppl gate (the gate worked exactly as designed):** the first arm handed the producer
+its OWN inbox slot, so every write stayed local and each GPU summed its own partial with itself (PPL 13.03).
+Fixed to fuse_inbox[1 - lane][h]; the fixed exactness leg then read PPL 3.7616 vs the BF16-wire reference
+3.7518 and the q8 wire 3.7700 (TSPLIT=0), i.e. inside the bf16-partial band. Exactness: PASS.
+
+**Perf findings (uni.py, TSPLIT=0, pair ROCm2,3, ABA x2):**
+- Baseline q8 push (reference): 2304/2306 t/s at 2K, 2280/2281 at 9K, 2045/2059 at 18.5K prefill.
+- FUSED=2 (direct per-element remote bf16 stores in the epilogue): 1930-1934 at 2K = **-16%**: uncoalesced
+  2-byte peer writes strangle the GEMM instead of hiding behind its compute. The transport/combine machinery
+  itself is cheap: with the remote stores accidentally all-local (the arm bug), the same arms measured
+  2356/2356 at 2K (+2.2% = the spin/skew removal the design predicted).
+- FUSED=1 (copy-engine variant: producer writes the LOCAL bf16 part only; the closure D2D-copies the peer's
+  part into the own inbox via cudaMemcpyAsync after a cross-device event wait): **HUNG at the first fused
+  collective** (ppl leg, 18 min at one combine; TERM left GPU2 wedged - see below). This is the exact
+  construct the meta backend already warns about: with GPU_MAX_HW_QUEUES=8 (production env), cross-device
+  stream waits on ordinary HIP events are not reliable for the dedicated memcpy path. Do not re-run FUSED=1
+  in this form; if retried, invert the copy direction (push from the producer's own stream: local read +
+  remote DMA write, as the competitor engine's qz_xcopy does on the source stream) with a post-copy event -
+  the producer-side wait then never feeds a memcpy.
+
+**INCIDENT (stop-the-line):** the FUSED=1 ppl leg hung; aborting it (TERM mid-collective with an in-flight
+peer copy) left card 2 wedged: rocm-smi shows Temp/Power/clocks N/A, Perf unknown, ~13 GB orphaned VRAM on
+card 2, and HIP enumeration is dead box-wide ("no ROCm-capable device is detected" from --list-devices under
+the wrapper env). Textbook SMC wedge; no in-guest recovery exists. All GPU work stopped; STOP file removed;
+no processes remain (only the llama-swap daemon, idle). OWNER DECISION NEEDED: host restart (a guest reboot
+does not clear it). Fleet loads will fail until then.
+
+**State / next steps (after the host restart):**
+- Step 2 is committed as WIP (opt-in, default off; FUSED=1 hangs - do not enable; FUSED=2 is exact but slower
+  than the q8 push as written). Nothing is enabled in any production/fleet config.
+- The remaining lever for the prefill gap: vectorize the remote epilogue stores (stage the bf16 tile in
+  shared memory, emit coalesced 128-bit stores to the peer - the competitor engine's epilogue does an
+  LDS transpose so each thread owns 8 consecutive outputs per 16-byte store, and drops its group size for
+  peer-writing GEMMs to hide remote-store latency with more concurrent workgroups). The +2.2% all-local
+  measurement bounds the machinery overhead; a coalesced remote store is the missing piece.
+- Re-verify engagement markers (ar-fuse] armed/combined) after any restart; the ppl gate caught the arm bug
+  in one leg - keep it first in any future sequence.

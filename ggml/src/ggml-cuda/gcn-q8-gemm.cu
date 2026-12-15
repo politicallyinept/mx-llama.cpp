@@ -1396,6 +1396,31 @@ static __device__ __forceinline__ int g4_swz(const int r, const int d) {
     return 2*((d >> 1) ^ ((r >> 2) & 3)) + (d & 1);
 }
 
+
+// bf16 bit helpers for the fused-epilogue wire: identical RN-even conversion on every GPU
+// (the two cards convert the same f32 to the same bits, so card-order addition of the
+// bf16 partials is bit-identical across the pair).
+static __device__ __forceinline__ unsigned short ggml_f32_to_bf16_bits(float x) {
+#if defined(GGML_USE_HIP)
+    const __hip_bfloat16 h = __float2bfloat16(x);
+#else
+    const __nv_bfloat16  h = __float2bfloat16(x);
+#endif
+    unsigned short b;
+    memcpy(&b, &h, sizeof b);
+    return b;
+}
+
+static __device__ __forceinline__ float ggml_bf16_bits_to_f32(unsigned short b) {
+#if defined(GGML_USE_HIP)
+    __hip_bfloat16 h;
+#else
+    __nv_bfloat16 h;
+#endif
+    memcpy(&h, &b, sizeof h);
+    return __bfloat162float(h);
+}
+
 // MOE: MUL_MAT_ID grouped by expert (prefill: tens of tokens per expert). blockIdx.x = row tile, blockIdx.y = tile of
 // moe_tiles (expert, first token of the expert's sorted slots); the tile's activation rows are moe_src[slot] of the
 // quantized src1 (rows in natural order), its outputs go to dst row moe_dst[slot]; glu_epi: dst = SwiGLU-clamp(dst, result)
@@ -1412,7 +1437,8 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         const int2 * __restrict__ moe_tiles = nullptr, const int32_t * __restrict__ moe_n_tiles = nullptr,
         const int32_t * __restrict__ moe_bounds = nullptr, const int32_t * __restrict__ moe_src = nullptr,
         const int32_t * __restrict__ moe_dst = nullptr, const int64_t sw_expert = 0, const int glu_epi = 0,
-        const float glu_limit = INFINITY, const int k_valid = 0) {
+        const float glu_limit = INFINITY, const int k_valid = 0,
+        unsigned short * __restrict__ fuse_part = nullptr, unsigned short * __restrict__ fuse_peer = nullptr) {
     int moe_p0 = 0, moe_ncols = 0;
     if constexpr (MOE) {
         if ((int) blockIdx.y >= *moe_n_tiles) {
@@ -1517,6 +1543,9 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
     // padded K steps over the whole (padded) row: MoE only (a k_valid given, no split-K); dense q4_0 keeps its K slice
     const int nstep   = PADK && (T == GGML_TYPE_Q5_1 || k_valid > 0) ? K/128 : 2*nsb;
     dst += zs*split_stride;
+    // fused-epilogue wire: the bf16 partial rings mirror the (batch-offset) dst layout; nsplit==1
+    // is enforced at the launch site, so the split-K offset is zero here.
+    if (fuse_part != nullptr) { fuse_part += zb*sd_batch; if (fuse_peer != nullptr) { fuse_peer += zb*sd_batch; } }
     const char   * wbase = w   + (int64_t) row0*stride_row_w + (int64_t) sb_beg*gkq<T>::bytes;
     const int8_t * ybase = yq  + (int64_t) col0*K + (int64_t) sb_beg*QK_K;
     const float2 * fbase = ydf + (int64_t) col0*(K/32) + (int64_t) sb_beg*(QK_K/32);
@@ -2096,7 +2125,18 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         for (int i = 0; i < 4; ++i) {
             const int row = row0 + rg + 16*i;
             if (row < M) {
-                dst[(int64_t) col*s1_dst + row] = acc[i][j];
+                const int64_t k = (int64_t) col*s1_dst + row;
+                dst[k] = acc[i][j];
+                // fused-epilogue wire: bf16 partial, written locally AND to the peer's inbox
+                // (remote write). Both GPUs later sum the same two bf16 values (__fadd_rn),
+                // so the pair stays bit-identical; the transfer overlaps this GEMM's compute.
+                if (fuse_part != nullptr) {
+                    const unsigned short fv = ggml_f32_to_bf16_bits(acc[i][j]);
+                    fuse_part[k] = fv;
+                    if (fuse_peer != nullptr) {
+                        fuse_peer[k] = fv;
+                    }
+                }
             }
         }
     }
@@ -2228,9 +2268,19 @@ bool ggml_cuda_gcn_kq_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * 
         split_stride = M*N;
     }
     const char * w = (const char *) src0->data;
+    // fused-epilogue wire: this op's dst is the armed AR tensor -> hand the bf16 ring slots to the
+    // kernel; the epilogue writes the partial locally and into the peer. Declined for split-K (the
+    // epilogue store then lives in gcn_q8_splitk_reduce) — the AR falls back to the normal path.
+    unsigned short * fuse_part = nullptr, * fuse_peer = nullptr;
+    if (nsplit == 1 && ctx.ar_fuse_dst == dst->data && ctx.ar_fuse_part != nullptr) {
+        fuse_part = (unsigned short *) ctx.ar_fuse_part;
+        fuse_peer = (unsigned short *) ctx.ar_fuse_peer;
+        ctx.ar_fuse_engaged = true;
+    }
     if (v4) {
 #define GKQ4_LAUNCH(TT) gcn_kq4_gemm<TT><<<grid, GQ_NT, 0, stream>>>(w, yq.get(), yf.get(), out, (int) M, (int) N, (int) K, \
-            src0->nb[1], s1, sb_per_split, split_stride, nsplit, src0->nb[2], dst->nb[2]/sizeof(float))
+            src0->nb[1], s1, sb_per_split, split_stride, nsplit, src0->nb[2], dst->nb[2]/sizeof(float), \
+            nullptr, nullptr, nullptr, nullptr, nullptr, (int64_t) 0, 0, INFINITY, 0, fuse_part, fuse_peer)
         switch (src0->type) {
             case GGML_TYPE_Q4_K:   GKQ4_LAUNCH(GGML_TYPE_Q4_K);   break;
             case GGML_TYPE_Q5_K:   GKQ4_LAUNCH(GGML_TYPE_Q5_K);   break;
