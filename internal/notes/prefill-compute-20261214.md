@@ -74,3 +74,40 @@ prime suspect for the wedge; cross-device event waits are used by Quartz on the 
 2. Bigger win (Quartz's): fuse the peer write into the producing GEMM's epilogue (gcn_kq4_gemm / mmq paths for the
    attention-out, linear-attn-out, ffn_out producers): the transfer overlaps the GEMM. Needs the meta backend to give
    the producing op a peer destination pointer; with LLAMA_TP_HC_TSPLIT=0 every collective is such a sum (80/forward).
+
+### 2026-12-15 - push+event wire (GGML_CUDA_AR_P2P_PUSHEV=1): safe, exact, perf-neutral; step 1 closed
+The 2026-12-14 "safe first step" is implemented and measured. Design: keep the push kernel's remote WRITES into the
+peer's inbox (the only P2P construct production already uses), drop the in-kernel flag spin, and order the phases with
+cross-device hipEventRecord/hipStreamWaitEvent: per collective and inbox half, push (remote writes only) -> event ->
+sum kernel re-quantizes the local partial (deterministic, identical code to phase 1) and adds the peer's values read
+LOCALLY. No remote reads anywhere (the PULL wedge suspect is never exercised). Two kernels per GPU per collective
+instead of one; halves alternate with token parity with "peer done reading" back-pressure, mirroring the PULL branch.
+
+**Isolated validation first** (standalone two-GPU harness, one pair, same ROCm runtime as production):
+- event-only control (cross-device event waits, no remote access): 300 collectives, 0 mismatches.
+- uncached inbox (hipExtMallocWithFlags, like the AR pipeline) + remote writes + local reads, alternating halves:
+  600 collectives at 1/4/16 MB payloads, bit-exact vs a CPU reference modulo q8-sum FMA contraction (1-2 ulp;
+  the reference models separate rounding), 0 transport mismatches. Wedge signatures checked between phases: clean.
+- raw-HIP lesson: kernel-level peer access needs hipDeviceEnablePeerAccess (what vendors/hip.h maps
+  cudaDeviceEnablePeerAccess to); the ctx-based enable API silently does not grant it to kernels.
+
+**Exactness** (llama-perplexity, same corpus and flags as the 2026-12-14 legs, both TSPLIT modes):
+- push ts2 3.7694, pev ts2 3.7694; push ts0 3.7700, pev ts0 3.7700 - identical to every printed digit, i.e. the
+  path is bit-identical to the flag-spin q8 wire (same deterministic quantization, same phase-2 statement).
+- Engagement now observable via one-time stderr markers in allreduce.cu: "arinit] p2p=1", "ar-pushev] engaged"
+  (pev arm) vs "ar-q8push] engaged" (baseline arm) - confirmed in per-run logs. (GGML_LOG_INFO from this TU does
+  not reach server/ppl logs; the stderr markers do.)
+
+**Prefill/decode A/B** (server, uni.py at 2K/9K/18.5K prompts + chat median, single pair, ABA x2):
+- prefill t/s push 2344/2352 vs pev 2345/2346 (2K); 2309/2303 vs 2298/2299 (9K); 2053/2057 vs 2057/2056 (18.5K)
+- decode t/s and chat medians: all within +/-0.5% (noise). Zero ROCm errors / asserts in all arms; no wedges;
+  cards healthy after every phase.
+
+**Verdict:** the event-sync mechanism is production-safe and numerically exact, but step 1 alone moves nothing:
+the spin and the event wait bill the same cross-card skew, so the wall time per collective is unchanged (the
+second launch per GPU is hidden behind the wait). This closes the open question from the PULL post-mortem:
+cross-device event waits between the two cards are NOT the wedge mechanism; remote reads remain the prime suspect.
+Do not enable PUSHEV by default (neutral, extra launches); keep it as the validated building block for the
+next attempt. The prefill gap to Quartz still lives in the transfer structure: fusing the peer write into the
+producing GEMM's epilogue (overlap transfer with compute) and cutting the collective count per forward remain
+the levers; see the 2026-12-14 design note (step 2).

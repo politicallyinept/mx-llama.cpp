@@ -469,6 +469,91 @@ static __global__ void ggml_cuda_ar_p2p_q8_kernel(
     }
 }
 
+// GGML_CUDA_AR_P2P_PUSHEV=1 (with GGML_CUDA_AR_P2P_Q8=1): the 8-bit wire with the in-kernel flag spin replaced by
+// cross-device event sync. Phase 1 (push) quantizes the local partial and REMOTE-WRITES it into the peer's inbox half:
+// no remote reads, no spinning kernel — only constructs the production push path already exercises. Phase 2 (sum),
+// after hipStreamWaitEvent on the peer's push event, re-quantizes the local partial (deterministic, identical to
+// phase 1) and adds the peer's values read LOCALLY from the own inbox. Same coalesced layout, the same thread->block
+// mapping and the same phase-2 statement as ggml_cuda_ar_p2p_q8_kernel, so both GPUs keep bit-identical sums.
+// The ordering mechanism (cross-device hipEventRecord/hipStreamWaitEvent, alternating halves with peer read-done
+// back-pressure) was validated in an isolated two-GPU harness before integration; see the campaign log entry for
+// 2026-12-15 in internal/notes/prefill-compute-20261214.md.
+static __global__ void ggml_cuda_ar_pev_q8_push(
+        const float * __restrict__ data,
+        char         * __restrict__ inbox_peer,
+        int                         count) {
+    constexpr int TPB = GGML_CUDA_AR_Q8_QK / 4;
+    const int gtid = blockIdx.x*blockDim.x + threadIdx.x, gnt = gridDim.x*blockDim.x;
+    const int nv = count / 4;
+    const size_t scale_off = ((size_t) count + 255) & ~(size_t) 255;
+    int   * qv_peer = (int   *) inbox_peer;
+    float * qs_peer = (float *) (inbox_peer + scale_off);
+    auto quant4 = [](const float * x, float & d) -> int {
+        float m = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+        for (int o = 1; o < TPB; o <<= 1) {
+            m = fmaxf(m, __shfl_xor(m, o, TPB));
+        }
+        d = m / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        int w = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w |= ((int) (uint8_t) (int8_t) __float2int_rn(x[k] * id)) << (8*k);
+        }
+        return w;
+    };
+    for (int v = gtid; v < nv; v += gnt) {
+        float x[4];
+        ggml_cuda_memcpy_1<16>(x, data + (size_t) v*4);
+        float d;
+        qv_peer[v] = quant4(x, d);
+        if (v % TPB == 0) {
+            qs_peer[v / TPB] = d;
+        }
+    }
+}
+
+static __global__ void ggml_cuda_ar_pev_q8_sum(
+        float        * __restrict__ data,
+        const char   * __restrict__ inbox_mine,
+        int                         count) {
+    constexpr int TPB = GGML_CUDA_AR_Q8_QK / 4;
+    const int gtid = blockIdx.x*blockDim.x + threadIdx.x, gnt = gridDim.x*blockDim.x;
+    const int nv = count / 4;
+    const size_t scale_off = ((size_t) count + 255) & ~(size_t) 255;
+    const int   * qv_mine = (const int   *) inbox_mine;
+    const float * qs_mine = (const float *) (inbox_mine + scale_off);
+    auto quant4 = [](const float * x, float & d) -> int {
+        float m = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+        for (int o = 1; o < TPB; o <<= 1) {
+            m = fmaxf(m, __shfl_xor(m, o, TPB));
+        }
+        d = m / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        int w = 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            w |= ((int) (uint8_t) (int8_t) __float2int_rn(x[k] * id)) << (8*k);
+        }
+        return w;
+    };
+    for (int v = gtid; v < nv; v += gnt) {
+        float x[4];
+        ggml_cuda_memcpy_1<16>(x, data + (size_t) v*4);
+        float d;
+        const int w  = quant4(x, d);
+        const int wp = qv_mine[v];
+        const float dp = qs_mine[v / TPB];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            x[k] = (float) (int8_t) (w >> (8*k)) * d + (float) (int8_t) (wp >> (8*k)) * dp;
+        }
+        ggml_cuda_memcpy_1<16>(data + (size_t) v*4, x);
+    }
+}
+
 // WARNING (2026-12-14): the first run of this path hung at the first prefill collective and left both GPUs of the pair
 // wedged (sensors gone, VRAM held; host restart). Suspect: peer READS of the hipDeviceMallocUncached inbox (the push
 // path only writes to the peer) or the cross-device event waits. Do not enable before that is understood in an
@@ -644,6 +729,10 @@ struct ggml_cuda_ar_pipeline {
     // pull mode (GGML_CUDA_AR_P2P_PULL): per GPU and inbox half, "quantized" and "done reading the peer's half"
     cudaEvent_t              pull_q[GGML_CUDA_MAX_DEVICES][2]  = {};
     cudaEvent_t              pull_rd[GGML_CUDA_MAX_DEVICES][2] = {};
+    // push+event mode (GGML_CUDA_AR_P2P_PUSHEV): per GPU and inbox half, "pushed into the peer's half"
+    // and "done reading my own half" (the peer's push waits on the latter two collectives later)
+    cudaEvent_t              pev_q[GGML_CUDA_MAX_DEVICES][2]  = {};
+    cudaEvent_t              pev_rd[GGML_CUDA_MAX_DEVICES][2] = {};
 
     // Copy-engine: per-device "I finished reading my peer's host_large"
     // event.  Indexed by RECORDER device.  Recorded same-device on streams[i]
@@ -902,6 +991,7 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                  cudaMemset(p->p2p_flag[i], 0, flag_bytes) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
         }
         p->p2p = ok;
+        fprintf(stderr, "arinit] p2p=%d phys=%d,%d\n", (int) ok, phys[0], phys[1]);
         // the P2P path is link-bandwidth bound for large tensors, so the BF16 wire pays there (2+2 pp3200 1899 -> 1973;
         // KLD vs layer mode 0.0244 -> 0.0269, within the 0.025 that a ubatch-size change alone gives); small tensors
         // (decode) stay F32
@@ -968,6 +1058,8 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
         for (int h = 0; h < 2; ++h) {
             if (p->pull_q[i][h])  { CUDA_CHECK(cudaEventDestroy(p->pull_q[i][h])); }
             if (p->pull_rd[i][h]) { CUDA_CHECK(cudaEventDestroy(p->pull_rd[i][h])); }
+            if (p->pev_q[i][h])  { CUDA_CHECK(cudaEventDestroy(p->pev_q[i][h])); }
+            if (p->pev_rd[i][h]) { CUDA_CHECK(cudaEventDestroy(p->pev_rd[i][h])); }
         }
     }
     p->arrival.free();
@@ -1299,6 +1391,52 @@ bool ggml_cuda_ar_allreduce(
                 }
                 continue;
             }
+            static const bool pev_on = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_PUSHEV", 0) != 0;
+            if (pev_on && pq8_on && use_bf16 && input_nbytes >= pq8_min && piece % GGML_CUDA_AR_Q8_QK == 0) {
+                const int h = token & 1;
+                const int nv = (int) (piece / 4);
+                const int pblocks = std::max(1, std::min(4096, (nv + 255) / 256));
+                static bool pev_logged = false;
+                if (!pev_logged) {
+                    fprintf(stderr, "ar-pushev] engaged piece=%lld ne=%lld\n", (long long) piece, (long long) ne);
+                    GGML_LOG_INFO("%s: P2P push+event 8-bit wire engaged (AR_P2P_PUSHEV)\n", __func__);
+                    pev_logged = true;
+                }
+                for (int i = 0; i < n; ++i) {
+                    ggml_cuda_set_device(p->devices[i]);
+                    if (!p->pev_q[i][0]) {
+                        for (int k = 0; k < 2; ++k) {
+                            CUDA_CHECK(cudaEventCreateWithFlags(&p->pev_q[i][k],  cudaEventDisableTiming));
+                            CUDA_CHECK(cudaEventCreateWithFlags(&p->pev_rd[i][k], cudaEventDisableTiming));
+                        }
+                    }
+                }
+                // phase A: push the quantized partial into the peer's inbox half (remote writes only),
+                // once the peer finished reading that half two collectives ago
+                for (int i = 0; i < n; ++i) {
+                    const int peer = 1 - i;
+                    ggml_cuda_set_device(p->devices[i]);
+                    cudaStream_t stream = static_cast<ggml_backend_cuda_context *>(backends[i]->context)->stream();
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, p->pev_rd[peer][h], 0));
+                    ggml_cuda_ar_pev_q8_push<<<pblocks, 256, 0, stream>>>(
+                        static_cast<const float *>(tensors[i]->data) + start, p->p2p_inbox[peer] + half_off, (int) piece);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(p->pev_q[i][h], stream));
+                }
+                // phase B: sum locally (local reads only) once the peer's push into the own half is complete
+                for (int i = 0; i < n; ++i) {
+                    const int peer = 1 - i;
+                    ggml_cuda_set_device(p->devices[i]);
+                    cudaStream_t stream = static_cast<ggml_backend_cuda_context *>(backends[i]->context)->stream();
+                    CUDA_CHECK(cudaStreamWaitEvent(stream, p->pev_q[peer][h], 0));
+                    ggml_cuda_ar_pev_q8_sum<<<pblocks, 256, 0, stream>>>(
+                        static_cast<float *>(tensors[i]->data) + start, p->p2p_inbox[i] + half_off, (int) piece);
+                    CUDA_CHECK(cudaGetLastError());
+                    CUDA_CHECK(cudaEventRecord(p->pev_rd[i][h], stream));
+                    CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].ker, stream));
+                }
+                continue;
+            }
             for (int i = 0; i < n; ++i) {
                 const int peer = 1 - i;
                 ggml_cuda_set_device(p->devices[i]);
@@ -1319,6 +1457,8 @@ bool ggml_cuda_ar_allreduce(
                 static const bool     q8_on  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_Q8", 0) != 0;
                 static const uint64_t q8_min = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_Q8_MIN", 1024*1024);
                 if (q8_on && use_bf16 && input_nbytes >= q8_min && piece % GGML_CUDA_AR_Q8_QK == 0) {
+                    static bool q8_logged = false;
+                    if (!q8_logged) { fprintf(stderr, "ar-q8push] engaged piece=%lld\n", (long long) piece); q8_logged = true; }
                     ggml_cuda_ar_p2p_q8_kernel<<<blocks, 256, 0, stream>>>(
                         reinterpret_cast<float *>(data), p->p2p_inbox[peer] + half_off, p->p2p_inbox[i] + half_off,
                         (int) piece, p->p2p_flag[peer], p->p2p_flag[i], token);
