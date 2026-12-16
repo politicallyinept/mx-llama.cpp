@@ -205,3 +205,50 @@ groups scalar from the tile; MOE path untouched (returns before the epilogue).
   the combine waits on THAT (cross-device event waits on the compute stream
   are PUSHEV-proven safe; the combine reading peer CACHED memory is
   push-wire-proven safe). FUSED=1 as committed stays forbidden (W1).
+
+## 2026-12-15 (main-fork agent): host-crash taxonomy - copy-engine D2D is the host-killer
+
+Test_dma v1 AND v2 hard-crashed the PROXMOX HOST (owner dashboard: host drop +
+reboot, containers down). Reclassifying the four incidents by mechanism:
+- SM-path remote access (PULL wedges aside): push wire, PUSHEV, test_pev, RCCL
+  peer copies (SM kernels) - all safe, hundreds of cycles.
+- FUSED=1: memcpy D2D queued behind a cross-device event wait - the wait
+  deadlocked the queue before the DMA executed; TERM teardown wedged a card.
+  Host survived.
+- test_dma v1/v2: the D2D memcpy EXECUTED (no preceding cross-device wait, by
+  design) - Proxmox host hard crash, twice, including v2 with the full
+  abortable-spin protocol. The protocol protects against hangs and bad
+  teardown; it cannot protect against the DMA itself.
+WORKING HYPOTHESIS: copy-engine P2P DMA under this LXC/vfio passthrough faults
+at the host level (IOMMU/DMAR) - an executing copy-engine transfer between the
+two passed-through GPUs is a host-killer; SM-path remote access is safe.
+Owner is pulling the Proxmox host kernel log for the crash signature
+(DMAR/AMD-Vi/MCE/amdgpu). Static gate added: bin/check_crossgpu_safety.sh
+(K1 wait-feeding-memcpy, K2 peer D2D copy-engine = BLOCK, K3 unbounded spins,
+K4 teardown discipline). No further GPU runs of the memcpy construct until the
+host-level cause is identified.
+
+## 2026-12-15 (main-fork agent): FINAL VERDICT - the crash was a Machine Check, MCE-fatal class
+
+Owner pulled the PVE host boot log. The kernel's boot-time MCE scanner reported,
+from the DYING boot (TIME 1797393971, one second before the next boot's RTC):
+  mce: CPU 21: Machine Check: 0 Bank 5: bea0000001000108
+  mce: ADDR ffffffc0853a6e MISC d012000100000000 SYND 4d000000 IPID 500b000000000
+  PROCESSOR 2:a20f10 (F19h Genoa-class) microcode a20102d (current).
+Interpretation: an uncorrected Machine Check Exception - fatal at the CPU/fabric
+level, uncatchable by any software. ADDR is ~4.5PB (non-DRAM): consistent with a
+Data-Fabric/IO-link MCA encoding, i.e. the copy-engine D2D DMA between the two
+passthrough GPUs drove a transaction the fabric rejected fatally. No DMAR/
+AMD-Vi errors in the log - this is NOT an IOMMU misconfiguration.
+CONSEQUENCE: the copy-engine D2D fused wire is DEAD on this platform. Every
+execution risks a fatal host MCE; no harness, gate, or abortable-spin protocol
+changes that (the v2 protocol ran and the host still crashed - the protected
+mechanisms were not the killer; the DMA was). The fused-epilogue campaign
+closes: q8 push wire (GGML_CUDA_AR_P2P_Q8=1, +8-9% prefill, adopted,
+wedge-free) is the prefill result. The vectorized aq-overlay epilogue stays in
+the tree as a completed component for a future platform (bare metal / newer
+AGESA) - FUSED=3 stays default-off and is recorded host-fatal here.
+IF a future MCE needs exact decode: install rasdaemon on the PVE host.
+Correlation caveat: n=2 crashes, both immediately after executing D2D pushes;
+no MCEs across all prior boots/campaigns. Mechanism plausible, formally
+unproven causation.

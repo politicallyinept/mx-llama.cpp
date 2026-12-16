@@ -579,6 +579,36 @@ static __device__ __forceinline__ float ggml_bf16_bits_to_f32(unsigned short b) 
     return __bfloat162float(h);
 }
 
+// FUSED=3 helpers: reader-done flag set (one thread, after the combine on the compute stream)
+// and the copy-stream spin (remote in-kernel read of the peer's counter, volatile + backoff —
+// the same pattern the q8 push wire's flag spins use, proven safe on these cards).
+static __global__ void ggml_cuda_ar_fuse_flag_set(int * __restrict__ flag, unsigned int v) {
+    if (threadIdx.x == 0) {
+        *flag = (int) v;
+        __threadfence_system();
+    }
+}
+
+static __global__ void ggml_cuda_ar_fuse_flag_wait(const int * __restrict__ flag, unsigned int v) {
+    if (threadIdx.x == 0) {
+        while (true) {
+            const int cur = *((volatile int *) flag);
+            if ((unsigned int) cur >= v) {
+                break;
+            }
+#ifdef GGML_USE_HIP
+            // equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
+            __builtin_amdgcn_s_sleep(4);
+#elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+            __nanosleep(100);
+#else
+            NO_DEVICE_CODE;
+#endif // GGML_USE_HIP
+        }
+    }
+    __syncthreads();
+}
+
 // fused-epilogue combine (GGML_CUDA_AR_P2P_FUSED): out[k] = f32(own bf16 partial) + f32(peer bf16
 // partial). Both partials are read LOCALLY (own ring slot + own inbox slot); the single __fadd_rn
 // add of the same two operands is commutative, so both GPUs hold bit-identical results. No remote
@@ -792,6 +822,16 @@ struct ggml_cuda_ar_pipeline {
     bool                     fuse_armed  = false;
     bool                     fuse_on     = false; // env GGML_CUDA_AR_P2P_FUSED (set at init)
     int                      fuse_mode   = 0;     // 1 = copy engine, 2 = direct remote epilogue stores
+    // FUSED=3 (dma push): the producer writes only its LOCAL part slot; a dedicated copy stream
+    // per GPU pushes it into the peer's inbox (DMA engine remote write — no SM remote ops), and
+    // the combine waits on a post-copy event before a KERNEL (the PUSHEV-proven ordering; the
+    // W1-hazard construct, a cross-device event wait feeding a memcpy, never occurs). Inbox
+    // reuse (overwrite two collectives later) is gated by a kernel spin on the peer's reader-done
+    // counter — the same in-kernel remote-flag pattern the q8 push wire uses — NOT by an event.
+    cudaStream_t             fuse_xstream[GGML_CUDA_MAX_DEVICES]  = {};
+    cudaEvent_t              fuse_prod[GGML_CUDA_MAX_DEVICES][2]  = {}; // producer done writing own part slot
+    int                    * fuse_rdone[GGML_CUDA_MAX_DEVICES][2] = {}; // combine i done reading inbox[i][h]
+    uint64_t                 fuse_nh[2] = {};   // completed fused combines per parity (lockstep)
 
     // Copy-engine: per-device "I finished reading my peer's host_large"
     // event.  Indexed by RECORDER device.  Recorded same-device on streams[i]
@@ -1067,6 +1107,27 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
                 }
             }
             if (fok) {
+                // FUSED=3 resources: copy streams, producer events, reader-done counters
+                for (int i = 0; i < 2 && fok; ++i) {
+                    ggml_cuda_set_device(p->devices[i]);
+                    fok = fok && cudaStreamCreateWithFlags(&p->fuse_xstream[i], cudaStreamNonBlocking) == cudaSuccess;
+                    for (int h = 0; h < 2 && fok; ++h) {
+                        fok = fok && cudaEventCreateWithFlags(&p->fuse_prod[i][h], cudaEventDisableTiming) == cudaSuccess &&
+                                    cudaMalloc(&p->fuse_rdone[i][h], sizeof(int)) == cudaSuccess;
+                    }
+                }
+                for (int i = 0; i < 2 && fok; ++i) {
+                    for (int h = 0; h < 2 && fok; ++h) {
+                        fok = fok && cudaMemset(p->fuse_rdone[i][h], 0, sizeof(int)) == cudaSuccess;
+                    }
+                }
+                if (fok) {
+                    (void) cudaDeviceSynchronize();
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            if (fok) {
                 p->fuse_cap = fuse_bytes;
             } else {
                 (void) cudaGetLastError();
@@ -1146,7 +1207,10 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
             if (p->fuse_rd[i][h])  { CUDA_CHECK(cudaEventDestroy(p->fuse_rd[i][h])); }
             if (p->fuse_part[i][h])  { CUDA_CHECK(cudaFree(p->fuse_part[i][h])); }
             if (p->fuse_inbox[i][h]) { CUDA_CHECK(cudaFree(p->fuse_inbox[i][h])); }
+            if (p->fuse_rdone[i][h]) { CUDA_CHECK(cudaFree(p->fuse_rdone[i][h])); }
+            if (p->fuse_prod[i][h])  { CUDA_CHECK(cudaEventDestroy(p->fuse_prod[i][h])); }
         }
+        if (p->fuse_xstream[i]) { CUDA_CHECK(cudaStreamDestroy(p->fuse_xstream[i])); }
     }
     p->arrival.free();
     p->wide_arrival.free();
@@ -1353,7 +1417,7 @@ bool ggml_cuda_ar_fuse_arm(ggml_cuda_ar_pipeline * p, int lane, cudaStream_t str
         return false;
     }
     static const uint64_t fuse_mode = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED", 0);
-    if (fuse_mode != 1 && fuse_mode != 2) {
+    if (fuse_mode != 1 && fuse_mode != 2 && fuse_mode != 3) {
         return false;
     }
     p->fuse_mode = (int) fuse_mode;
@@ -1364,6 +1428,8 @@ bool ggml_cuda_ar_fuse_arm(ggml_cuda_ar_pipeline * p, int lane, cudaStream_t str
     // FUSED=2 (direct): the producer REMOTE-writes into the PEER inbox slot (the buffer the
     // peer combine reads locally). FUSED=1 (copy engine): the producer writes only its LOCAL
     // part; the AR closure D2D-copies the peer part over the PCIe DMA path and then combines.
+    // mode 2 (direct): the producer REMOTE-writes the peer inbox slot. modes 1/3 (copy engine,
+    // dma push): the producer writes only its LOCAL part; mode 3 pushes it with a DMA engine.
     *inbox = p->fuse_mode == 2 ? p->fuse_inbox[1 - lane][h] : nullptr;
     p->fuse_dst[lane] = dst;
     p->fuse_ne = ne;
@@ -1486,6 +1552,59 @@ bool ggml_cuda_ar_allreduce(
             if (fused) {
                 const int h = p->fuse_h;
                 const ggml_cuda_ar_slot_info fs = ggml_cuda_ar_acquire_slot(p);
+                if (p->fuse_mode == 3) {
+                    // producer-done events first (same-device, on the compute stream): the copy
+                    // stream's wait below then orders the push after the producer's epilogue.
+                    for (int i = 0; i < n; ++i) {
+                        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                        ggml_cuda_set_device(p->devices[i]);
+                        CUDA_CHECK(cudaEventRecord(p->fuse_prod[i][h], cuda_ctx->stream()));
+                    }
+                    // dma push: (a) enqueue the copy-stream ops (same-device producer wait, kernel
+                    // spin on the peer's reader counter, D2D push, post-copy event), then (b) the
+                    // combine gates on the peer's post-copy event before a KERNEL. No cross-device
+                    // event wait ever feeds a memcpy (W1).
+                    const uint64_t nh_expect = p->fuse_nh[h]; // peer combines completed at this parity
+                    for (int i = 0; i < n; ++i) {
+                        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                        ggml_cuda_set_device(p->devices[i]);
+                        cudaStream_t xs = p->fuse_xstream[i];
+                        CUDA_CHECK(cudaStreamWaitEvent(xs, p->fuse_prod[i][h], 0));
+                        ggml_cuda_ar_fuse_flag_wait<<<1, 32, 0, xs>>>(
+                            p->fuse_rdone[1 - i][h], (unsigned int) nh_expect);
+                        CUDA_CHECK(cudaGetLastError());
+                        CUDA_CHECK(cudaMemcpyAsync(p->fuse_inbox[1 - i][h], p->fuse_part[i][h],
+                                                   (size_t) p->fuse_ne * 2, cudaMemcpyDeviceToDevice, xs));
+                        CUDA_CHECK(cudaEventRecord(p->fuse_ev[i][h], xs));
+                    }
+                    const uint64_t nh_new = nh_expect + 1;
+                    const int cblocks3 = (int) std::min<int64_t>((p->fuse_ne + 255) / 256, 4096);
+                    for (int i = 0; i < n; ++i) {
+                        auto * cuda_ctx = static_cast<ggml_backend_cuda_context *>(backends[i]->context);
+                        ggml_cuda_set_device(p->devices[i]);
+                        cudaStream_t stream = cuda_ctx->stream();
+                        CUDA_CHECK(cudaStreamWaitEvent(stream, p->fuse_ev[1 - i][h], 0));
+                        ggml_cuda_ar_fused_combine<<<cblocks3, 256, 0, stream>>>(
+                            static_cast<float *>(tensors[i]->data),
+                            (const unsigned short *) p->fuse_part[i][h],
+                            (const unsigned short *) p->fuse_inbox[i][h], p->fuse_ne);
+                        CUDA_CHECK(cudaGetLastError());
+                        ggml_cuda_ar_fuse_flag_set<<<1, 32, 0, stream>>>(
+                            p->fuse_rdone[i][h], (unsigned int) nh_new);
+                        CUDA_CHECK(cudaGetLastError());
+                        CUDA_CHECK(cudaEventRecord(p->fuse_rd[i][h], stream));
+                        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][fs.slot].ker, stream));
+                        cuda_ctx->ar_fuse_dst = nullptr;
+                        cuda_ctx->ar_fuse_part = nullptr;
+                        cuda_ctx->ar_fuse_peer = nullptr;
+                        cuda_ctx->ar_fuse_engaged = false;
+                    }
+                    p->fuse_nh[h] = nh_new;
+                    p->fuse_h ^= 1;
+                    p->fuse_armed = false;
+                    p->fuse_dst[0] = p->fuse_dst[1] = nullptr;
+                    return true;
+                }
                 static bool fused_logged = false;
                 if (!fused_logged) {
                     fprintf(stderr, "ar-fuse] combined ne=%lld h=%d\n", (long long) p->fuse_ne, h);
