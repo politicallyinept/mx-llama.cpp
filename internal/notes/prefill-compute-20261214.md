@@ -252,3 +252,32 @@ IF a future MCE needs exact decode: install rasdaemon on the PVE host.
 Correlation caveat: n=2 crashes, both immediately after executing D2D pushes;
 no MCEs across all prior boots/campaigns. Mechanism plausible, formally
 unproven causation.
+
+## 2026-12-16 (main-fork agent): FORENSICS COMPLETE - both host crashes confirmed Bank 5 MCE, kill chain mapped
+
+Owner ran the archived-journal sweep on the PVE host. Results per unclean boot:
+- ~0006619a (Dec 01 14:38): an OLD SMC wedge (TLB flush failed PASID 32771, kiq
+  fence timeout, SMU message failures) - NO MCE. Confirms the soft-class
+  signature and the grep methodology. Not today's event.
+- ~000662b7523 (ends Dec 15 18:47:37): CRASH #1 (test_dma v1). Instant death
+  mid-routine-daemon lines, no kernel messages; next-boot MCE scanner logged
+  CPU 7 Bank 5 bea0000001000108 ADDR ffffffc0800a6e. Same bank + IDENTICAL
+  MCA status word as crash #2 (different CPU/ADDR). CONFIRMED twice.
+- ~000662b865abd62b (ends Dec 15 20:05:30): CRASH #2 (test_dma v2) TAIL
+  RECOVERED - the kill chain is now explicit:
+  1. D2D push construct -> amdgpu 0000:1a:00.0 CP unrecoverable
+     ("unsuccessful queues preemption", KFD "DQM create queue type 1 failed
+     ret -5")
+  2. kernel AUTO-initiates GPU reset (BACO) - nobody chooses this; it is the
+     standard recovery for failed queue preemption
+  3. resetting the fabric-inconsistent card raises the fatal Bank 5 MCE
+     (CPU 21 bea0000001000108, confirmed at the 20:06:19 boot) -> instant
+     Proxmox host death.
+  Also absent: a ~ file for the 16:11 reboot -> the 11:30 FUSED=1 wedge never
+  took the host down (clean reboot; soft class).
+CONSEQUENCE: the escalation is AUTOMATIC - failed queue preemption forces the
+kernel's BACO reset, and that reset of a D2D-corrupted card is what kills the
+host. There is no careful-test variant: any run that lands the card in this
+state self-escalates to host death through the kernel's own recovery path.
+The copy-engine D2D fused wire is permanently closed on this platform.
+rasdaemon on the PVE host recommended for any future MCE decode.
