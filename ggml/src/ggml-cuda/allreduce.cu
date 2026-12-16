@@ -1093,7 +1093,15 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
         fprintf(stderr, "arinit] p2p=%d phys=%d,%d\n", (int) ok, phys[0], phys[1]);
         // fused-epilogue wire: allocate the bf16 partial rings up front (sized by env, default
         // 128 MB per slot -> 64M bf16 elements; larger ARs simply stay on the normal path)
-        p->fuse_on = ok && ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED", 0) != 0;
+        // Only FUSED=2 (SM-kernel remote writes) may run. FUSED=1 (D2D copy queued behind a cross-device event wait)
+        // hung and wedged a card; FUSED=3 (copy-engine D2D push) crashed the HOST twice with a fatal machine check
+        // (internal/notes/prefill-compute-20261214.md, 2026-12-15/16). Both are refused here, not just default-off.
+        const uint64_t fuse_env = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED", 0);
+        if (fuse_env != 0 && fuse_env != 2) {
+            fprintf(stderr, "arinit] GGML_CUDA_AR_P2P_FUSED=%d REFUSED (only 2 is allowed: 1 wedges a GPU, 3 crashes the "
+                            "host on this platform); using the normal allreduce\n", (int) fuse_env);
+        }
+        p->fuse_on = ok && fuse_env == 2;
         if (p->fuse_on) {
             const size_t fuse_bytes = (size_t) ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED_BYTES", 128*1024*1024);
             bool fok = true;
@@ -1417,7 +1425,7 @@ bool ggml_cuda_ar_fuse_arm(ggml_cuda_ar_pipeline * p, int lane, cudaStream_t str
         return false;
     }
     static const uint64_t fuse_mode = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_FUSED", 0);
-    if (fuse_mode != 1 && fuse_mode != 2 && fuse_mode != 3) {
+    if (fuse_mode != 2) { // 1 and 3 are refused at init (fuse_on stays false); belt and braces
         return false;
     }
     p->fuse_mode = (int) fuse_mode;
@@ -1667,7 +1675,14 @@ bool ggml_cuda_ar_allreduce(
             const int blocks = (int) std::min<uint64_t>(GGML_CUDA_AR_WIDE_MAX_BLOCKS, piece*type_size <= 128*1024 ? p2p_small : p2p_large);
             const auto [slot, token] = ggml_cuda_ar_acquire_slot(p);
             const size_t half_off = (size_t) (token & 1) * half_bytes;
-            static const bool pull_on  = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_PULL", 0) != 0;
+            // GGML_CUDA_AR_P2P_PULL is REFUSED: its first run (peer reads of the uncached inbox) hung and wedged both
+            // GPUs of the pair (2026-12-14). The code below stays for reference only and never runs.
+            static const bool pull_on = [] {
+                if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_PULL", 0) != 0) {
+                    fprintf(stderr, "arinit] GGML_CUDA_AR_P2P_PULL REFUSED (wedged a GPU pair); using the push wire\n");
+                }
+                return false;
+            }();
             static const bool pq8_on   = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_Q8", 0) != 0;
             static const uint64_t pq8_min = ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_Q8_MIN", 1024*1024);
             if (pull_on && pq8_on && use_bf16 && input_nbytes >= pq8_min && piece % GGML_CUDA_AR_Q8_QK == 0) {

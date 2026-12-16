@@ -206,78 +206,41 @@ groups scalar from the tile; MOE path untouched (returns before the epilogue).
   are PUSHEV-proven safe; the combine reading peer CACHED memory is
   push-wire-proven safe). FUSED=1 as committed stays forbidden (W1).
 
-## 2026-12-15 (main-fork agent): host-crash taxonomy - copy-engine D2D is the host-killer
+## 2026-12-15/16 (main-fork agent): copy-engine D2D between the GPUs crashes the host (scrubbed summary)
 
-Test_dma v1 AND v2 hard-crashed the PROXMOX HOST (owner dashboard: host drop +
-reboot, containers down). Reclassifying the four incidents by mechanism:
-- SM-path remote access (PULL wedges aside): push wire, PUSHEV, test_pev, RCCL
-  peer copies (SM kernels) - all safe, hundreds of cycles.
-- FUSED=1: memcpy D2D queued behind a cross-device event wait - the wait
-  deadlocked the queue before the DMA executed; TERM teardown wedged a card.
-  Host survived.
-- test_dma v1/v2: the D2D memcpy EXECUTED (no preceding cross-device wait, by
-  design) - Proxmox host hard crash, twice, including v2 with the full
-  abortable-spin protocol. The protocol protects against hangs and bad
-  teardown; it cannot protect against the DMA itself.
-WORKING HYPOTHESIS: copy-engine P2P DMA under this LXC/vfio passthrough faults
-at the host level (IOMMU/DMAR) - an executing copy-engine transfer between the
-two passed-through GPUs is a host-killer; SM-path remote access is safe.
-Owner is pulling the Proxmox host kernel log for the crash signature
-(DMAR/AMD-Vi/MCE/amdgpu). Static gate added: bin/check_crossgpu_safety.sh
-(K1 wait-feeding-memcpy, K2 peer D2D copy-engine = BLOCK, K3 unbounded spins,
-K4 teardown discipline). No further GPU runs of the memcpy construct until the
-host-level cause is identified.
+(Condensed 2026-12-16 to keep host details out of the repo; the original entries with the raw machine-check
+records stay in the workspace handoffs.)
+Test_dma v1 AND v2 (standalone copy-engine D2D push between the two GPUs) hard-crashed the whole hypervisor host,
+twice. Incidents by mechanism:
+- SM-path remote access (PULL wedges aside): push wire, PUSHEV, test_pev, RCCL peer copies (SM kernels) - all
+  safe, hundreds of cycles.
+- FUSED=1: memcpy D2D queued behind a cross-device event wait - the wait deadlocked the queue before the DMA
+  executed; TERM teardown wedged a card. Host survived (soft class, no machine check).
+- test_dma v1/v2: the D2D memcpy EXECUTED - host crash both times, including v2 with the full abortable-spin
+  protocol. The protocol protects against hangs and bad teardown, not against the DMA itself.
+**Signature:** both crashes were an uncorrected, fatal machine check (same MCA bank, identical status word, on
+different CPUs), logged by the next boot's MCE scanner; no IOMMU errors. The host journal of crash #2 shows the
+chain: D2D push -> the GPU's command processor unrecoverable (queue preemption failure) -> the kernel
+automatically resets the GPU (BACO) -> resetting the inconsistent card raises the fatal machine check -> host
+death. The earlier soft wedges (e.g. FUSED=1, 2026-12-15 11:30) left no machine check.
+**Consequence:** the escalation runs through the kernel's own recovery path, so no careful-test variant exists.
+Copy-engine D2D between the GPUs is permanently closed on this platform: FUSED=1 and FUSED=3 are refused in
+allreduce.cu (2026-12-16), not just default-off. Static gate: the workspace's bin/check_crossgpu_safety.sh
+(K1 wait-feeding-memcpy, K2 peer D2D copy-engine = BLOCK, K3 unbounded spins, K4 teardown discipline).
+The prefill result stays the q8 push wire (GGML_CUDA_AR_P2P_Q8=1, +8-9%). The vectorized aq-overlay epilogue
+(FUSED=2, exact, -15%) stays in the tree. Correlation caveat: n=2, both immediately after executing D2D pushes;
+no machine checks across all prior boots/campaigns.
 
-## 2026-12-15 (main-fork agent): FINAL VERDICT - the crash was a Machine Check, MCE-fatal class
-
-Owner pulled the PVE host boot log. The kernel's boot-time MCE scanner reported,
-from the DYING boot (TIME 1797393971, one second before the next boot's RTC):
-  mce: CPU 21: Machine Check: 0 Bank 5: bea0000001000108
-  mce: ADDR ffffffc0853a6e MISC d012000100000000 SYND 4d000000 IPID 500b000000000
-  PROCESSOR 2:a20f10 (F19h Genoa-class) microcode a20102d (current).
-Interpretation: an uncorrected Machine Check Exception - fatal at the CPU/fabric
-level, uncatchable by any software. ADDR is ~4.5PB (non-DRAM): consistent with a
-Data-Fabric/IO-link MCA encoding, i.e. the copy-engine D2D DMA between the two
-passthrough GPUs drove a transaction the fabric rejected fatally. No DMAR/
-AMD-Vi errors in the log - this is NOT an IOMMU misconfiguration.
-CONSEQUENCE: the copy-engine D2D fused wire is DEAD on this platform. Every
-execution risks a fatal host MCE; no harness, gate, or abortable-spin protocol
-changes that (the v2 protocol ran and the host still crashed - the protected
-mechanisms were not the killer; the DMA was). The fused-epilogue campaign
-closes: q8 push wire (GGML_CUDA_AR_P2P_Q8=1, +8-9% prefill, adopted,
-wedge-free) is the prefill result. The vectorized aq-overlay epilogue stays in
-the tree as a completed component for a future platform (bare metal / newer
-AGESA) - FUSED=3 stays default-off and is recorded host-fatal here.
-IF a future MCE needs exact decode: install rasdaemon on the PVE host.
-Correlation caveat: n=2 crashes, both immediately after executing D2D pushes;
-no MCEs across all prior boots/campaigns. Mechanism plausible, formally
-unproven causation.
-
-## 2026-12-16 (main-fork agent): FORENSICS COMPLETE - both host crashes confirmed Bank 5 MCE, kill chain mapped
-
-Owner ran the archived-journal sweep on the PVE host. Results per unclean boot:
-- ~0006619a (Dec 01 14:38): an OLD SMC wedge (TLB flush failed PASID 32771, kiq
-  fence timeout, SMU message failures) - NO MCE. Confirms the soft-class
-  signature and the grep methodology. Not today's event.
-- ~000662b7523 (ends Dec 15 18:47:37): CRASH #1 (test_dma v1). Instant death
-  mid-routine-daemon lines, no kernel messages; next-boot MCE scanner logged
-  CPU 7 Bank 5 bea0000001000108 ADDR ffffffc0800a6e. Same bank + IDENTICAL
-  MCA status word as crash #2 (different CPU/ADDR). CONFIRMED twice.
-- ~000662b865abd62b (ends Dec 15 20:05:30): CRASH #2 (test_dma v2) TAIL
-  RECOVERED - the kill chain is now explicit:
-  1. D2D push construct -> amdgpu 0000:1a:00.0 CP unrecoverable
-     ("unsuccessful queues preemption", KFD "DQM create queue type 1 failed
-     ret -5")
-  2. kernel AUTO-initiates GPU reset (BACO) - nobody chooses this; it is the
-     standard recovery for failed queue preemption
-  3. resetting the fabric-inconsistent card raises the fatal Bank 5 MCE
-     (CPU 21 bea0000001000108, confirmed at the 20:06:19 boot) -> instant
-     Proxmox host death.
-  Also absent: a ~ file for the 16:11 reboot -> the 11:30 FUSED=1 wedge never
-  took the host down (clean reboot; soft class).
-CONSEQUENCE: the escalation is AUTOMATIC - failed queue preemption forces the
-kernel's BACO reset, and that reset of a D2D-corrupted card is what kills the
-host. There is no careful-test variant: any run that lands the card in this
-state self-escalates to host death through the kernel's own recovery path.
-The copy-engine D2D fused wire is permanently closed on this platform.
-rasdaemon on the PVE host recommended for any future MCE decode.
+### 2026-12-16 (review) - STEPPIPE as committed (a0a23c195) spilled in every launch; fixed, result withdrawn
+- Code-object metadata (llvm-readelf --notes on the gfx906 code object in libggml-hip.so; no GPU needed):
+  build-rccl and build-pev: gcn_kq4_gemm dense Q4_0/Q8_0 80-83 VGPRs, 0 spills (one MoE variant 3 spills / 16 B).
+  build-sp (a0a23c195): every variant ~336-365 VGPR spills, ~0.9-1.2 KB scratch per thread. Cause: the pipeline was
+  a runtime kernel argument, so its registers (the next step's raw data) were allocated in every launch, at
+  G3_MINB=3's 84-VGPR cap. This is the "build-sp prefill ~8x below baseline" anomaly (not a CMake difference).
+- The recorded STEPPIPE A/B ran inside that build (both arms ~250 t/s vs ~2300 in production: off 234-254, on
+  253-260), so its "+4-9% at 9K/18.5K" is withdrawn: it only says the pipelined loop spills slightly less badly.
+- Fix (2026-12-16): STEPPIPE is now a template parameter SP; with GGML_GCN_KQ_STEPPIPE unset the kernels compile
+  statement-for-statement as before the change. The SP variants launch with 2 blocks per CU (G3_MINB=2's 128-VGPR
+  budget). NOT YET BUILT OR MEASURED (a server was running at review time). Before any A/B: build, then check the
+  code-object metadata - SP=false variants must match build-rccl (80/83 VGPRs, no spills), SP=true variants must
+  show no spills. Note the v3 kernel's existing G3_GPF (next-step global prefetch at G3_MINB=2) is the same idea.
