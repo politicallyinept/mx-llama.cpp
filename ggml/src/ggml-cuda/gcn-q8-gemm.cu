@@ -2125,16 +2125,80 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         for (int i = 0; i < 4; ++i) {
             const int row = row0 + rg + 16*i;
             if (row < M) {
-                const int64_t k = (int64_t) col*s1_dst + row;
-                dst[k] = acc[i][j];
-                // fused-epilogue wire: bf16 partial, written locally AND to the peer's inbox
-                // (remote write). Both GPUs later sum the same two bf16 values (__fadd_rn),
-                // so the pair stays bit-identical; the transfer overlaps this GEMM's compute.
-                if (fuse_part != nullptr) {
-                    const unsigned short fv = ggml_f32_to_bf16_bits(acc[i][j]);
-                    fuse_part[k] = fv;
+                dst[(int64_t) col*s1_dst + row] = acc[i][j];
+            }
+        }
+    }
+    // fused-epilogue wire: bf16 partials for the AR combine, written locally and into the
+    // peer's inbox. Both GPUs later sum the same two bf16 values (__fadd_rn), so the pair
+    // stays bit-identical; the transfer overlaps this GEMM's compute. Coalesced form: the
+    // partials are staged through the aq LDS buffer (dead after the K loop; 64x64 bf16 is
+    // exactly its 8 KiB), so each 8-row run of a column -- the contiguous run in this
+    // column-major-flat dst layout -- leaves as one 128-bit store per ring instead of
+    // eight 2-byte remote writes (the per-element form measured -16% prefill).
+    if (fuse_part != nullptr) {
+        const int rows_ok = min(64, M - row0);
+        const int cols_ok = min(64, N - col0);
+        // 128-bit ring stores need 8-aligned element offsets: s1_dst % 8 and the ring bases
+        const bool fuse_vec = ((int64_t) s1_dst & 7) == 0
+            && ((((uintptr_t) fuse_part) | ((uintptr_t) fuse_peer)) & 15) == 0;
+        if (fuse_vec) {
+            unsigned short * const ft = reinterpret_cast<unsigned short *>(&aq[0][0][0]);
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                const int c = cg + 16*j;
+                if (c >= cols_ok) {
+                    continue;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r = rg + 16*i;
+                    if (r < rows_ok) {
+                        ft[c*64 + r] = ggml_f32_to_bf16_bits(acc[i][j]);
+                    }
+                }
+            }
+            __syncthreads();
+            const int rg8 = (rows_ok + 7) / 8;
+            for (int gidx = tid; gidx < cols_ok*rg8; gidx += GQ_NT) {
+                const int c  = gidx / rg8;
+                const int r8 = 8*(gidx % rg8);
+                const int64_t k0 = (int64_t)(col0 + c)*s1_dst + row0 + r8;
+                if (r8 + 8 <= rows_ok) {
+                    const uint4 v = *(const uint4 *)(ft + c*64 + r8);
+                    *(uint4 *)(fuse_part + k0) = v;
                     if (fuse_peer != nullptr) {
-                        fuse_peer[k] = fv;
+                        *(uint4 *)(fuse_peer + k0) = v;
+                    }
+                } else {
+                    // partial group at the M edge: valid rows only, from the staged tile
+                    for (int r = r8; r < rows_ok; ++r) {
+                        const unsigned short fv = ft[c*64 + r];
+                        fuse_part[k0 + (r - r8)] = fv;
+                        if (fuse_peer != nullptr) {
+                            fuse_peer[k0 + (r - r8)] = fv;
+                        }
+                    }
+                }
+            }
+        } else {
+            // unaligned shape: the original per-element form
+#pragma unroll
+            for (int j = 0; j < NJ; ++j) {
+                const int col = col0 + cg + 16*j;
+                if (col >= N) {
+                    continue;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int row = row0 + rg + 16*i;
+                    if (row < M) {
+                        const unsigned short fv = ggml_f32_to_bf16_bits(acc[i][j]);
+                        const int64_t k = (int64_t) col*s1_dst + row;
+                        fuse_part[k] = fv;
+                        if (fuse_peer != nullptr) {
+                            fuse_peer[k] = fv;
+                        }
                     }
                 }
             }

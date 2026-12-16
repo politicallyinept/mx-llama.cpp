@@ -177,3 +177,31 @@ does not clear it). Fleet loads will fail until then.
   measurement bounds the machinery overhead; a coalesced remote store is the missing piece.
 - Re-verify engagement markers (ar-fuse] armed/combined) after any restart; the ppl gate caught the arm bug
   in one leg - keep it first in any future sequence.
+
+## 2026-12-15 (main-fork agent): vectorized fused epilogue - built, exact, still -15%
+
+The handoff task (vectorize the remote epilogue stores in gcn_kq4_gemm) is
+implemented and measured. Design: bf16 partials staged through the DEAD aq LDS
+buffer (64x64 bf16 is exactly its 8 KiB - zero occupancy cost, G3_MINB=3 kept),
+one barrier, then each 8-row run of a column (the contiguous run in the
+column-major-flat dst layout) leaves as one 128-bit store per ring; 16B
+alignment gate with the per-element form kept as fallback; M-edge partial
+groups scalar from the tile; MOE path untouched (returns before the epilogue).
+
+- ppl exactness leg FIRST (W2): 3.7616 - bit-identical to the scalar FUSED=2
+  reference. Mechanism correct.
+- uni.py A/B, two lane orders (pev3.sh, TSPLIT=0, qwen4-tp2 pair ROCm2,3):
+  fused-vec 1972/1901/1750 @2K/9K/18.5K vs push 2311/2283/2054; decode
+  96.9/92.8/87.0 vs 96.9/93.3/86.8; chat 99.6-100.8 vs 101.4; rocm_err=0,
+  no wedges, both orders replicate.
+- VERDICT: -15% vs push. Coalescing recovered only ~2% of the scalar form's
+  -16% (1930 -> 1972). The cost is NOT transaction count: it is the SM-issued
+  remote write to the peer's CACHED memory itself. The all-local accident
+  (+2.2%, 2356) shows the machinery is a net win; the remote write stream
+  (~1.3 GB/forward) is the entire remaining gap.
+- NEXT (the handoff fallback, W1 fix direction): source-side DMA push - the
+  epilogue writes only the LOCAL ring (all-local speed class), a DMA engine
+  copies local ring -> peer inbox asynchronously, post-copy event recorded,
+  the combine waits on THAT (cross-device event waits on the compute stream
+  are PUSHEV-proven safe; the combine reading peer CACHED memory is
+  push-wire-proven safe). FUSED=1 as committed stays forbidden (W1).
