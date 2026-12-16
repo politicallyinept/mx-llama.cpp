@@ -1428,6 +1428,14 @@ static __device__ __forceinline__ float ggml_bf16_bits_to_f32(unsigned short b) 
 #ifndef GKQ4_MOE32_MINB
 #define GKQ4_MOE32_MINB 4
 #endif
+// cross-step software pipeline (2026-12-16 deep dive): issue fetch(step+1)'s global
+// loads before store(step)/compute(step) so the per-step global-load latency hides
+// behind compute instead of serializing at every K-step boundary (single-buffered
+// LDS forbade the compiler from hoisting it itself). GGML_GCN_KQ_STEPPIPE=1 enables.
+static int gkq_steppipe_env() {
+    static int v = [] { const char * e = getenv("GGML_GCN_KQ_STEPPIPE"); return e ? atoi(e) : 0; }();
+    return v;
+}
 // BN: tokens per tile (MOE only: 32 for ~16-32 tokens per expert, the activation tile then loaded by the first two waves)
 template <ggml_type T, bool MOE = false, int BN = G3_BN>
 __launch_bounds__(GQ_NT, (MOE && BN == 32) ? GKQ4_MOE32_MINB : G3_MINB)
@@ -1438,7 +1446,8 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         const int32_t * __restrict__ moe_bounds = nullptr, const int32_t * __restrict__ moe_src = nullptr,
         const int32_t * __restrict__ moe_dst = nullptr, const int64_t sw_expert = 0, const int glu_epi = 0,
         const float glu_limit = INFINITY, const int k_valid = 0,
-        unsigned short * __restrict__ fuse_part = nullptr, unsigned short * __restrict__ fuse_peer = nullptr) {
+        unsigned short * __restrict__ fuse_part = nullptr, unsigned short * __restrict__ fuse_peer = nullptr,
+        const int steppipe = 0) {
     int moe_p0 = 0, moe_ncols = 0;
     if constexpr (MOE) {
         if ((int) blockIdx.y >= *moe_n_tiles) {
@@ -1985,8 +1994,14 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
         }
     }
 
+    raw_t Rcur = fetch(0);
     for (int step = 0; step < nstep; ++step) {
-        store(step, fetch(step));
+        const bool hnext = steppipe && step + 1 < nstep;
+        raw_t Rnext;
+        if (hnext) {
+            Rnext = fetch(step + 1);
+        }
+        store(step, Rcur);
         g3_sync();
 
         const int tid = opaque_tid();
@@ -2085,6 +2100,11 @@ static __global__ void gcn_kq4_gemm(const char * __restrict__ w, const int8_t * 
             __builtin_amdgcn_sched_barrier(0);
         }
         g3_sync();
+        if (hnext) {
+            Rcur = Rnext;
+        } else if (step + 1 < nstep) {
+            Rcur = fetch(step + 1);
+        }
     }
 
     const int tid = threadIdx.x;
@@ -2344,7 +2364,8 @@ bool ggml_cuda_gcn_kq_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     if (v4) {
 #define GKQ4_LAUNCH(TT) gcn_kq4_gemm<TT><<<grid, GQ_NT, 0, stream>>>(w, yq.get(), yf.get(), out, (int) M, (int) N, (int) K, \
             src0->nb[1], s1, sb_per_split, split_stride, nsplit, src0->nb[2], dst->nb[2]/sizeof(float), \
-            nullptr, nullptr, nullptr, nullptr, nullptr, (int64_t) 0, 0, INFINITY, 0, fuse_part, fuse_peer)
+            nullptr, nullptr, nullptr, nullptr, nullptr, (int64_t) 0, 0, INFINITY, 0, fuse_part, fuse_peer, \
+            gkq_steppipe_env())
         switch (src0->type) {
             case GGML_TYPE_Q4_K:   GKQ4_LAUNCH(GGML_TYPE_Q4_K);   break;
             case GGML_TYPE_Q5_K:   GKQ4_LAUNCH(GGML_TYPE_Q5_K);   break;
@@ -2653,7 +2674,8 @@ void ggml_cuda_gcn_kq_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     auto launch = [&](const ggml_tensor * w, const int epi) {
 #define GKQ4M_LAUNCH(TT, BNT) gcn_kq4_gemm<TT, true, BNT><<<grid, GQ_NT, 0, stream>>>((const char *) w->data, yq.get(), yf.get(), \
             (float *) dst->data, (int) M, (int) n_rows, (int) K, w->nb[1], s1, (int) (K/QK_K), 0, 1, 0, 0, \
-            tiles.get(), n_tiles.get(), bounds.get(), ids_src1.get(), ids_dst.get(), w->nb[2], epi, glu_limit, (int) Kr)
+            tiles.get(), n_tiles.get(), bounds.get(), ids_src1.get(), ids_dst.get(), w->nb[2], epi, glu_limit, (int) Kr, \
+            nullptr, nullptr, gkq_steppipe_env())
 #define GKQ4M_BN(TT) if (bn == 32) { GKQ4M_LAUNCH(TT, 32); } else { GKQ4M_LAUNCH(TT, 64); }
         switch (w->type) {
             case GGML_TYPE_Q4_K:    GKQ4M_BN(GGML_TYPE_Q4_K);    break;
