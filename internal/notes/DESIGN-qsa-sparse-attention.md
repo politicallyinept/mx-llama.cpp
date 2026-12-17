@@ -46,3 +46,25 @@ reading it needs the owner's OK. It may already solve the gather layout; check b
 2. PPL + KLD vs dense (llama-perplexity, 24 chunks, plus a long-context corpus where n_kv > 2048 so the selection
    is actually sparse - the usual 2048-token PPL chunks never exceed top_k).
 3. Prefill A/B 2K / 9K / 18.5K both lane orders; decode check (verify width uses the same op).
+
+## Port plan from the CV fork (owner OK 2026-12-16; source copied to the workspace ext/castagna-veloce @ 3483d46)
+CV's fattn-qsa-gcn.cu (938 lines) is a GROUP-UNION design, not per-query: qsa_build (one block per 4-token group:
+sorted union of the group's selected cells via an LDS nibble bitmap over 32K-cell windows + ballot-prefix compaction,
+with each token's exact f16 mask value per cell; also Q*scale -> f16), qsa_attn (48 rows = 4 tokens x 12 heads per
+block, 64-cell chunks, v_dot2_f32_f16 QK, f32 online softmax, P f16, PV f32, <= 128 VGPRs, segments of the union),
+qsa_combine (fixed-order segment merge, deterministic). Claimed +16% prefill on their stack.
+Differences to bridge for our tree:
+1. Selection input: CV matches CONT(TOP_K) -> FILL -> SET_ROWS -> ADD -> FLASH_ATTN_EXT and reads CELL indices plus the
+   dense mask. Ours is TOP_K -> TOP_K_MASK(keep, top_k picks, score, pool_idxs [kpool=4, n_pool], tail_idxs) -> FA.
+   Plan: an expand pre-pass writes per-token cell lists [T][512*4 + n_tail] (dead picks: score == -inf -> -1; tail
+   sentinel n_kv -> -1), then a NOMASK builder variant (every selected cell has mask value 0, so no mask gather).
+2. Heads: CV hardcodes G = 12 (query heads per KV head); ours is G = 8 per card (16 q / 2 kv heads, TP2 -> 8 / 1).
+   Keep R = 48 rows per block (the attention kernel's thread mapping is tuned to it) with TQ = 6 tokens x G = 8:
+   the builder's 4-bit-per-cell bitmap becomes a byte bitmap (WIN 16K cells to keep LDS <= ~48 KB) and mval becomes a
+   per-cell 6-bit selection mask (values are only 0 / -inf) that qsa_attn turns into the f16 mask. Alternative: TQ = 4,
+   R = 32 (simpler builder, every attention thread mapping changes).
+3. Hook: skip the TOP_K_MASK node when its only consumer is the FA node (GGML_CUDA_FA_QSA=1 gate), and at that FA node
+   run expand + build + attn (+ combine) with the TOP_K_MASK node's sources. Needs f16 K/V (adopted, P2c). Must work
+   inside the meta backend's per-lane subgraphs (both nodes in one lane subgraph - verify with GGML_META_RUN_DEBUG).
+4. Validation as above; PPL needs a long-context corpus (n_kv > 2048) or the selection is never sparse.
+Effort: a few sessions (port + adaptation ~600-900 lines, then validation and tuning).
