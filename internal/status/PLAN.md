@@ -100,7 +100,8 @@ attention mixer, MoE block) before writing kernels.
   n-max 7 vs MTP depth 2, same BEST-SETTINGS target): DFlash2 decode 37 / 47 / 35 t/s at 2K / 9K / 18.5K and chat 53
   vs MTP 110 / 137 / 105 and 117. Acceptance by position 0.55 / 0.26 / 0.13 / 0.06 (mean accepted length 2.03), and
   the drafter's per-round process step costs ~30 ms (2632 calls, 80 s): the drafter path, not the target, is the
-  problem (same symptom as the 27B DFlash2 run, chat 43.7). Next: profile one DFlash2 round (process vs generate,
+  problem (same symptom as the 27B DFlash2 run, chat 43.7). Second pair, n-max 4: chat 75-79 vs MTP 118-119, acceptance 0.26 vs
+  0.64; greedy text differs from the MTP lane (verify widths differ; Qwen4's noise floor, see C1). Next: profile one DFlash2 round (process vs generate,
   device placement, whether the target-feature catch-up re-runs over the whole context), and check the Qwen4 layer
   feature collapse (hc stream mean) against the reference before judging acceptance.
 - [x] **D4. 27B round fusion: scoped (2026-12-17) - out of scope for this tree.** Quartz's decode is one persistent
