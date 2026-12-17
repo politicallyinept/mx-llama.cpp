@@ -19,9 +19,8 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 ## notes/research-review-20261216.md, workspace HANDOFF-REVIEW-2026-12-16.md). Ordered by owner priority: prefill at depth.
 
 ### Prefill (owner priority)
-- [x] **P1. STEPPIPE fix verified (2026-12-16, build-sp2).** Default gcn_kq4_gemm kernels instruction-identical to the
-  pre-STEPPIPE build (except relocated table addresses), no spills; SP variants 0 spills. Remaining: measure STEPPIPE
-  on build-sp2 (absolute baseline first), together with P4's MINB=2.
+- [x] **P1. STEPPIPE: fixed, verified, measured - rejected (2026-12-16).** Default kernels instruction-identical to the
+  pre-STEPPIPE build; with STEPPIPE on (no spills now) prefill is -7-8% (2 blocks/CU). Stays default off.
 - [ ] **P2. Profile Qwen4 prefill at 18.5K.** Prefill falls ~13% from 2K to 18.5K; nobody has a kernel trace at depth.
   Find what grows (QSA lightning indexer, its top-k selection - a full per-row argsort at small pool counts -,
   attention). Picks the next kernel target for "prefill at depth".
@@ -31,8 +30,9 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   in range. Est. +3% Qwen4, +1-2% 27B. (research-review-20261216.md lane 1)
 - [ ] **P4. GEMM efficiency, deep-K shapes.** 2026-12-16 counters put M=6144/K=2048 (qkv) at ~38% and K=8192 (expert
   down) at ~47% of int8 peak, vs ~96% at K=256; qkv is the single largest time block (~155 ms per 2K prompt).
-  Conflicting earlier records: MINB=2 measured -1.03% (catalog R-094) vs "+5-8%" (deep-dive handoff); LDS reads
-  conflict-free, write conflicts padded (R-094). Re-measure MINB=2 vs 3 and the SP variants on the same build.
+  Measured 2026-12-16: G3_MINB=2 -5-7% and STEPPIPE -7-8% - occupancy (3 blocks/CU, <= 84 VGPRs) is worth more than
+  either; any new idea must keep it. Untested ideas that fit: LDS double-buffer within the budget, smaller-K-step
+  tiling for the qkv shape, a different M/N tile for M=6144.
 - [ ] **P5. MoE routing/pack fusion.** route/count/prefix/scatter/quantize/reduce are separate launches, ~25-30 ms
   per 2K Qwen4 prompt (~3%); one fused route+pack kernel as in the FlashInfer contest design. Est. 1-2%.
 - [ ] **P6. MTP prefill cost.** Drafter prompt catch-up = ~22% of MTP prefill on Qwen4 (decode matvec path).

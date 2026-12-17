@@ -253,3 +253,24 @@ no machine checks across all prior boots/campaigns.
 - The spill regression in a0a23c195 is closed. STEPPIPE itself is still unmeasured: next is an A/B on this build
   (absolute baseline first, ~2300 t/s at 2K on Qwen4 Q4_0), together with G3_MINB=2 on the same build (PLAN P4).
 - build-sp (root-owned) still holds the spilling binary; use build-sp2.
+
+### 2026-12-16 19:47 - STEPPIPE and G3_MINB=2 measured: both slower, both rejected
+Qwen4 Q4_0 TP2, TSPLIT=0, 8-bit wire, no MTP; build-sp2 (HEAD 898aff05c) and build-mb2 (same + -DG3_MINB=2).
+Absolute baseline sane: 2299-2322 / 2283-2305 / 2048-2082 t/s (known ~2304 / 2280 / 2045-2059).
+| arm | prefill 2K / 9K / 18.5K | vs paired base | PPL |
+|---|---|---|---|
+| STEPPIPE (GGML_GCN_KQ_STEPPIPE=1), paired | 2107 / 2104 / 1911 | -8.4 / -8.2 / -6.7% | 3.7700 (exact) |
+| STEPPIPE, solo lane (its pair's base failed to load) | 2099 / 2095 / 1901 | ~-9 / -8 / -7% vs known base | |
+| G3_MINB=2, order 1 | 2180 / 2151 / 1953 | -6.1 / -6.7 / -6.2% | 3.7456 |
+| G3_MINB=2, order 2 | 2178 / 2170 / 1956 | -5.6 / -4.9 / -5.0% | |
+Decode and chat unchanged in every arm; rocm_err 0 everywhere; no wedges.
+- STEPPIPE without spills is still -7-8%: its SP variants run 2 blocks per CU (95-107 VGPRs), and the lost occupancy
+  costs more than the hidden load latency gains. Consistent with the November counters (issue/latency-bound at
+  6 waves/SIMD) rather than the Dec 16 "global-load latency per K-step" hypothesis.
+- G3_MINB=2 is -5-7% (the Dec 16 handoff's "+5-8%" did not reproduce; the catalog's -1.03% was closer in sign).
+  For the v4 kernel it mostly lowers occupancy (dense Q4_0 80 -> 85 VGPRs = 3 -> 2 blocks/CU). Its PPL also moves
+  (3.7456) because G3_MINB feeds the split-K heuristic (bpc), changing accumulation order.
+- Decision: keep STEPPIPE default off (code stays, compile-time SP variant, harmless when off); G3_MINB stays 3.
+  Any future pipelining idea for gcn_kq4_gemm must fit 3 blocks per CU (<= 84 VGPRs).
+- Harness note: a llama-perplexity run that just exited can still show ~10 GB VRAM for a few seconds; spmb.sh's first
+  `up` hit cc-run's VRAM guard (FATAL ... holds bytes VRAM). Drain VRAM before the first server after PPL legs.
