@@ -45,9 +45,10 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   tiling for the qkv shape, a different M/N tile for M=6144.
 - [ ] **P5. MoE routing/pack fusion.** route/count/prefix/scatter/quantize/reduce are separate launches, ~25-30 ms
   per 2K Qwen4 prompt (~3%); one fused route+pack kernel as in the FlashInfer contest design. Est. 1-2%.
-- [ ] **P6. MTP prefill cost.** Drafter prompt catch-up = ~22% of MTP prefill on Qwen4 (decode matvec path).
-  LLAMA_MTP_KV_ONLY_CHUNKS=1 + LLAMA_MTP_PREFILL_TAIL=2048 is the measured fix on bench models (BEST-SETTINGS);
-  fleet adoption needs an A/B on a bench-quants MTP model first (owner scope rule).
+- [ ] **P6. MTP prefill cost - first fix adopted (2026-12-17).** The drafter's input projections ran as per-token mat-vecs
+  during prompt catch-up (3D operands); LLAMA_MTP_EH_2D=1 runs them as GEMMs: MTP prefill overhead 75 -> 45 ms per 2K
+  prompt, prefill +3-4% with MTP, acceptance unchanged. Remaining ~45 ms: the drafter layer's own GEMMs over the prompt
+  (KV-only for all rows but the last few is the next candidate). LLAMA_MTP_KV_ONLY_CHUNKS + PREFILL_TAIL cover long prompts.
 - [x] **Cross-card sums: closed on this platform (2026-12-15/16).** Qwen4 compute is on par with Quartz; the gap is
   the TP sums. Results: q8 push wire +8-9% (adopted); PUSHEV exact but neutral; overlap Steps 1/2 neutral/negative;
   fused-epilogue FUSED=2 exact but -15% (SM remote writes too slow); PULL wedged a GPU pair; copy-engine D2D
