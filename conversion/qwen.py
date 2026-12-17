@@ -927,7 +927,14 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
-            target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            if isinstance(self, target_cls):
+                target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
+            else:
+                # a target class whose vocab code uses zero-argument super() (e.g. Qwen4Exp) cannot run on this
+                # object: run it on a bare instance of the target class that shares this converter's state
+                shim = object.__new__(target_cls)
+                shim.__dict__ = self.__dict__
+                shim.set_vocab()
         else:
             super().set_vocab()
 

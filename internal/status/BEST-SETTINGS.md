@@ -1,13 +1,64 @@
 # Best known settings per model (4x MI50, gfx906)
 
-**Last updated:** 2026-12-17 01:10 (US Pacific)
-**Measured at code state:** `962f2f39b` on INT4-noquant for the base entries; the "prompt-tail" additions (Qwen4,
-Flash-Next) were measured at `977d0743a`; the 8-bit allreduce wire at the commit that added this line. Owner priority: **prefill at depth** (long prompts) over decode.
-**Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
+**Last updated:** 2026-12-17 (US Pacific). **Fleet section below = what to deploy.** The per-model sections further down
+are the evidence and history (A/B tables, older numbers).
+**Details and history:** `internal/notes/decode-latency-20261211.md`, `internal/notes/prefill-compute-20261214.md`.
 
-Quick reference for anyone launching these models. Every setting below sits **on top of the production env bundle**
-(the one the approved launcher sources). Model files are named by file name; they live in the bench model directory
-unless noted.
+Every setting sits **on top of the production env bundle** (the one the approved launcher sources). Model files are
+named by file name; they live in the bench model directory unless noted.
+
+## Fleet configuration (2026-12-17)
+
+**Build: INT4-noquant at or after `526bdbae4`.** Required, not optional: `7965ca19f` fixes a GPU memory fault (captured
+graphs replayed into a freed compute buffer) that the Qwen4 settings below can trigger at contexts where the compute
+buffer grows mid-session (seen at -c 12288; -c 20480 never hit it). `01f8b7429` (router route) and `526bdbae4`
+(strided conv) carry two of the env gates below; older builds ignore those gates silently.
+
+Shared by every MTP config ("new stack"):
+```
+LLAMA_SCHED_PER_SHAPE=2 GGML_META_SRC_REFRESH=1 GGML_META_TG_FAST=1 GGML_META_TG_CACHE=32
+```
+
+### Qwen4-35B-A3B Q4_0, 2 cards (bartowski file; drafter mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf)
+```
+env:  MX_PRESET=qwen4-tp2 <new stack> GGML_CUDA_AR_P2P_Q8=1 GGML_CUDA_REPACK_Q4_0=0 GGML_CUDA_MOE_CANONICAL=1
+      GGML_CUDA_FA_QSA=1 LLAMA_MTP_EH_2D=1 LLAMA_CONV_STRIDED=1 GGML_CUDA_MM_TILE_F_F32_NMAX=384
+      LLAMA_MTP_KV_ONLY_CHUNKS=1 LLAMA_MTP_PREFILL_TAIL=2048
+args: -ngl 999 -sm tensor -fa on --fit off -c 20480 -b 2048 -ub 2048 -ctk f16 -ctv f16 --parallel 1 --jinja -t 6
+      --lazy-mode on --model-draft mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf --spec-type draft-mtp --spec-draft-n-max 2
+```
+Measured on exactly this config (run/fleetcfg.sh, build at 1f7f0901f, two lane pairs):
+- prefill 2K / 9K / 18.5K: **2248-2280 / 2318-2356 / 2241-2277 t/s**; code prompts 1.5K / 6K / 13K: 2426-2434 /
+  2322-2337 / 2283-2294
+- chat (temp 0): **115-118 t/s**; MTP acceptance 0.64-0.65; no errors
+- the prompt tail (last line of env) is worth +4-6% prefill at every depth here (vs 2198-2203 / 2218-2229 / 2134-2156)
+- `-c`: memory allows more; the f16 KV costs ~4x the q4_0 KV but only on the 10 attention layers. REPACK_Q4_0=0 must
+  be passed explicitly (the production bundle sets 1 and a preset cannot override it).
+
+### Qwen4-35B-A3B Q8_0, 2 cards (unsloth 2-file GGUF; same Q4_0 drafter)
+Same env and args as Q4_0 **minus** `GGML_CUDA_REPACK_Q4_0=0 GGML_CUDA_MOE_CANONICAL=1`. f16 KV, QSA and EH_2D were
+measured on Q8_0 (2026-12-16/17); the router route, strided conv and prompt tail run the same graph and kernels but
+were measured on Q4_0 only.
+
+### Qwen3.8-Flash-Next Q4_0, 4 cards (bartowski file; drafter mtp-Qwen3.8-Flash-Next-Q8_0.gguf)
+```
+env:  MX_PRESET=flash-next-tp4-q8wire <new stack> GGML_CUDA_REPACK_Q4_0=0 LLAMA_MTP_SPLIT=1
+      GGML_CUDA_FA_QSA=1 LLAMA_MTP_EH_2D=1 LLAMA_MTP_KV_ONLY_CHUNKS=1 LLAMA_MTP_PREFILL_TAIL=2048
+args: -ngl 999 -fa on --fit off --lazy-mode on -b 8192 -ub 2048 -c 20480 --parallel 1 --jinja -t 12 -sm tensor
+      --model-draft mtp-Qwen3.8-Flash-Next-Q8_0.gguf --spec-type draft-mtp --spec-draft-n-max 2
+```
+prefill 2K / 9K / 18.5K ~1770 / ~1810 / ~1800, chat ~101. Loads stage the PLE table in host RAM (lowest free ~11 GB):
+a host-RAM guard above that needs relaxing for this load. LLAMA_CONV_STRIDED and the router route are not measured on
+Flash-Next: leave them off there for now.
+
+### Qwen3.8-27B, 2 cards
+Unchanged: see the per-model entries below (Q4_0 with the MTP head, depth 2; Q8_0 depth 3).
+
+### What changed vs the 2026-12-15 fleet settings
+Qwen4 (both quants): `-ctk/-ctv f16` instead of q4_0, plus `GGML_CUDA_FA_QSA=1 LLAMA_MTP_EH_2D=1 LLAMA_CONV_STRIDED=1
+GGML_CUDA_MM_TILE_F_F32_NMAX=384`; Flash-Next: plus `GGML_CUDA_FA_QSA=1 LLAMA_MTP_EH_2D=1`; all: the build floor.
+Qwen4 Q4_0 net: prefill 2K / 9K / 18.5K ~1850 / ~2000 / ~1840 -> ~2260 / ~2340 / ~2260, chat ~121 -> ~117 (within
+the chat set's lane spread; the old 121 was at -c 8192).
 
 ## How the numbers were measured
 
@@ -17,12 +68,13 @@ unless noted.
 - Two lanes of two cards each ran A/B pairs in parallel, both lane orders; Flash-Next uses all four cards and ran
   alone. Lane-to-lane spread is about +-2%.
 
-## Reference targets (latest Quartz a12f198 measured here 2026-12-14; llmx = its own published 0.3.0 numbers)
-| model | Quartz prefill 2K / 9K / 18.5K, decode 2K, chat | llmx published (no drafter) |
+## Reference targets (other MI50 engines; checked 2026-12-17)
+| model | Quartz (a12f198, measured here 2026-12-14) | others (their published numbers) |
 |---|---|---|
-| 27B Q8_0, 2 cards | 688 / 725 / 702, 120.6, chat 96.0 | - |
-| Qwen4-35B-A3B Q8_0, 2 cards | 2868 / 2736 / 2931, 227.2, chat 225.8 | prefill 3139 @2K, decode 136 |
-| Flash-Next, 4 cards | not supported | UD-Q4_K_XL prefill 2208 @2K, decode 84 |
+| 27B Q8_0, 2 cards | prefill 688 / 725 / 702, decode 120.6, chat 96.0 | AlwaysLearning llama.cpp fork + DFlash2: 75 avg, 482 pp @20K |
+| Qwen4-35B-A3B Q8_0, 2 cards | prefill 2868 / 2736 / 2931, decode 227.2, chat 225.8 | llmx 0.3.0 (local copy, no public repo found): prefill 3139 @2K, decode 136; sixvolts furnace, 1 card UD-Q4_K_XL: pp512 1119, tg 77.8, MTP 102 |
+| Flash-Next UD-Q4_K_XL, 4 cards | not supported | Llaminar 2026-12-15.1: prefill 2471 (437 tok), decode 148.7, dynamic MTP 201.5 prose / 220.5 code |
+Our numbers for comparison: Flash-Next UD-Q4_K_XL plain prefill 2208 @2K, decode 84; Qwen4 see the fleet section.
 Our gaps and their causes are tracked as open TODOs in internal/status/PLAN.md.
 
 ## Settings shared by every MTP config below ("new stack")
@@ -66,7 +118,7 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 ### Qwen4-35B-A3B Q4_0 (2 cards) - depth 2
 
 - Model: `Qwen4-35B-A3B-Q4_0.gguf` (bartowski); draft: `mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf`
-- Args: `-ngl 999 -sm tensor -fa on --fit off -c 8192 -b 2048 -ub 2048 -ctk q4_0 -ctv q4_0 --parallel 1 --jinja -t 6 --lazy-mode on --model-draft mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf --spec-type draft-mtp --spec-draft-n-max 2`
+- Args (2026-12-15; superseded by the fleet section): `-ngl 999 -sm tensor -fa on --fit off -c 8192 -b 2048 -ub 2048 -ctk q4_0 -ctv q4_0 --parallel 1 --jinja -t 6 --lazy-mode on --model-draft mtp-Qwen4-35B-A3B-Q4_0-newweights.gguf --spec-type draft-mtp --spec-draft-n-max 2`
 - Env: `MX_PRESET=qwen4-tp2` + new stack + **`GGML_CUDA_REPACK_Q4_0=0 GGML_CUDA_MOE_CANONICAL=1`**
   (pass REPACK_Q4_0=0 explicitly: the production bundle sets 1 and a preset cannot override it)
 - Result: **2K 136.5, chat 121.2, chat t0.7 121.5**, acceptance 3151/4878.
