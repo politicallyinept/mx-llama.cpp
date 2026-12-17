@@ -3,6 +3,7 @@
 #include "fattn-dense-gcn.cuh"
 #include "fattn-mma-f16.cuh"
 #include "fattn-qsa-gcn.cuh"
+#include "fattn-sparse-gcn.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -930,6 +931,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     // QSA (Qwen4 indexer) selection as the mask: sparse attention over the 4-token unions of the selected cells
     // (GGML_CUDA_FA_QSA=1, default off; fattn-qsa-gcn.cu)
     if (ggml_cuda_flash_attn_qsa(ctx, dst)) {
+        return;
+    }
+    // decode / MTP verify widths with a sparse mask (QSA): gather the visible K/V rows, then the tile kernel
+    // (GGML_CUDA_FA_SPARSE_GCN=1, default off; fattn-sparse-gcn.cu)
+    if (ggml_cuda_flash_attn_ext_supported(ctx.device, dst) && ggml_cuda_flash_attn_sparse_gcn_supported(dst)) {
+        ggml_cuda_flash_attn_sparse_gcn(ctx, dst);
         return;
     }
     // CV port: GCN prefill with D = 256, f32 accumulation (env gate GGML_CUDA_FA_DENSE_GCN=1, default off)

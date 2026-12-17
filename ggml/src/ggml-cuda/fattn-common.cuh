@@ -4,6 +4,10 @@
 #include "convert.cuh"
 #include "cp-async.cuh"
 #include "mma.cuh"
+
+// set by the sparse decode attention (fattn-sparse-gcn.cu) around its tile-kernel call: per-tile KV lengths that replace the
+// mask scan (the gathered buffer is padded past the union)
+extern thread_local const int * ggml_cuda_fattn_kv_max_override;
 #include "vecdotq.cuh"
 
 #include <cstdint>
@@ -1597,7 +1601,7 @@ void launch_fattn(
     // Only worth the overhead if there is at lease one FATTN_KQ_STRIDE x FATTN_KQ_STRIDE square to be skipped or
     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
     // The scan reads ncols1 mask rows per tile, including the last tile.
-    const bool scan_mask = !has_bias && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+    const bool scan_mask = !ggml_cuda_fattn_kv_max_override && !has_bias && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
         n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
     if (scan_mask) {
         const int64_t s31 = mask->nb[1] / sizeof(half2);
@@ -1781,7 +1785,7 @@ void launch_fattn(
         (const char *) V_data,
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
+        ggml_cuda_fattn_kv_max_override && !use_sparse ? ggml_cuda_fattn_kv_max_override : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,

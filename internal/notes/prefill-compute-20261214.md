@@ -420,3 +420,15 @@ identical to the radix path in both lane orders; acceptance 1776/2657 vs 1774/26
 decode A/B is inside MTP noise (18.5K: 94.8 vs 84.7 and 101.0 vs 102.5).
 Next lever for D2: sparse decode attention (+322 us/token at 20K, 3x the top-k share). Prior art in the CV copy:
 fattn-sparse-gcn.cu (decode / MTP verify up to 8 tokens, f16 K/V; CV: 222 -> 72 us per call at 33K).
+
+### 2026-12-17 00:00 - D2 fix 2: sparse decode attention (port of CV's fattn-sparse-gcn, decode part) - neutral, kept off
+Code: ggml/src/ggml-cuda/fattn-sparse-gcn.cu/.cuh (CV's compact + gather + tile-kernel-on-gathered-rows, opt-in
+GGML_CUDA_FA_SPARSE_GCN=1), a KV_max override hook in fattn-common.cuh (ggml_cuda_fattn_kv_max_override: skips the mask
+scan and replaces the per-tile KV lengths), dispatch in fattn.cu after the QSA prefill path.
+Engaged as intended (decode n_q 1: 2051 of 20480 cells gathered; verify n_q 3: union 3041), no errors.
+Decode kernel trace at 20K context (Qwen4 Q4_0, BEST-SETTINGS, run/pprof_dec_sp.sh vs the top-k-fixed trace):
+flash_attn_tile 381 -> 174 us per token, but spg_compact +133 and spg_gather +121: attention total 632 -> 626 us per
+token = no gain. CV's +3x came with 24 query heads sharing each gathered row on 2 cards; ours has 8 per card, so the
+attention per call is cheap next to the fixed compact/gather cost. To pay here the selection list would have to come
+from the QSA picks (no mask scan) and the tile kernel would read K/V through an index list (its kv_rows mode) instead of
+a copy - ceiling ~0.4 ms per token at 20K (~4%). Left opt-in, default off.
