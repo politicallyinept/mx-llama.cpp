@@ -244,3 +244,12 @@ no machine checks across all prior boots/campaigns.
   budget). NOT YET BUILT OR MEASURED (a server was running at review time). Before any A/B: build, then check the
   code-object metadata - SP=false variants must match build-rccl (80/83 VGPRs, no spills), SP=true variants must
   show no spills. Note the v3 kernel's existing G3_GPF (next-step global prefetch at G3_MINB=2) is the same idea.
+
+### 2026-12-16 19:30 - STEPPIPE fix verified in the compiled code (build-sp2 at 038770f64, no GPU used)
+- Default (env off) gcn_kq4_gemm: all 43 variants have the same VGPR count, spill count and scratch as build-rccl,
+  and are instruction-identical to build-pev (b1a64020b, pre-STEPPIPE) except one s_add_u32 PC-relative constant in
+  the 15 i-quant variants (address of the codebook table, shifted because the code object now holds more kernels).
+- STEPPIPE (SP) variants: 72-107 VGPRs, 0 spills, 0 scratch in all 43 (2 blocks per CU).
+- The spill regression in a0a23c195 is closed. STEPPIPE itself is still unmeasured: next is an A/B on this build
+  (absolute baseline first, ~2300 t/s at 2K on Qwen4 Q4_0), together with G3_MINB=2 on the same build (PLAN P4).
+- build-sp (root-owned) still holds the spilling binary; use build-sp2.

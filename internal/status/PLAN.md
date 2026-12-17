@@ -19,10 +19,9 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 ## notes/research-review-20261216.md, workspace HANDOFF-REVIEW-2026-12-16.md). Ordered by owner priority: prefill at depth.
 
 ### Prefill (owner priority)
-- [ ] **P1. Verify the STEPPIPE fix (GPU-free once a build is allowed).** e87ee5972 made STEPPIPE a template parameter
-  (HEAD before it spilled ~350 VGPRs in every gcn_kq4_gemm launch, prefill ~8x slower with the env off). Rebuild, run
-  run/kq4meta.sh: default variants must match build-rccl (80-84 VGPRs, ~0 spills), SP variants 0 spills. Optionally
-  compare default-variant ISA against build-rccl. Only then re-measure STEPPIPE (its earlier +4-9% is withdrawn).
+- [x] **P1. STEPPIPE fix verified (2026-12-16, build-sp2).** Default gcn_kq4_gemm kernels instruction-identical to the
+  pre-STEPPIPE build (except relocated table addresses), no spills; SP variants 0 spills. Remaining: measure STEPPIPE
+  on build-sp2 (absolute baseline first), together with P4's MINB=2.
 - [ ] **P2. Profile Qwen4 prefill at 18.5K.** Prefill falls ~13% from 2K to 18.5K; nobody has a kernel trace at depth.
   Find what grows (QSA lightning indexer, its top-k selection - a full per-row argsort at small pool counts -,
   attention). Picks the next kernel target for "prefill at depth".
