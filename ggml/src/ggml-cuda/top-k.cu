@@ -388,6 +388,9 @@ static void top_k_argsort_cuda(
 __launch_bounds__(TOP_K_ONE_NT)
 static __global__ void top_k_one_row(const float * __restrict__ src, int * __restrict__ dst, const int ncols, const int k) {
     constexpr int NW = TOP_K_ONE_NT/64;
+    // one block per row (contiguous rows of src and dst)
+    src += (int64_t) blockIdx.x*ncols;
+    dst += (int64_t) blockIdx.x*k;
     __shared__ int cnt[2][NW];
     __shared__ int cg[TOP_K_ONE_J][NW];
     __shared__ int ce[TOP_K_ONE_J][NW];
@@ -482,9 +485,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
 
     static const bool one_row = [] { const char * e = getenv("GGML_CUDA_TOP_K_ONE"); return e && atoi(e) != 0; }();
-    if (one_row && nrows == 1 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols <= TOP_K_ONE_NT*TOP_K_ONE_J && k <= ncols &&
+    // GGML_CUDA_TOP_K_ONE_ROWS (default 16): up to this many rows run as one block each (decode / MTP verify widths: the
+    // QSA indexer's selection otherwise takes the 6-kernel radix path, ~0.3 ms per token at 20K context on Qwen4)
+    static const int one_rows = [] { const char * e = getenv("GGML_CUDA_TOP_K_ONE_ROWS"); return e ? atoi(e) : 16; }();
+    if (one_row && nrows >= 1 && nrows <= std::max(1, one_rows) && dst->nb[1] == (size_t) k*sizeof(int) && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols <= TOP_K_ONE_NT*TOP_K_ONE_J && k <= ncols &&
             GGML_CUDA_CC_IS_GCN(ggml_cuda_info().devices[device].cc)) {
-        top_k_one_row<<<1, TOP_K_ONE_NT, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        top_k_one_row<<<(unsigned) nrows, TOP_K_ONE_NT, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
         CUDA_CHECK(cudaGetLastError());
         return;
     }

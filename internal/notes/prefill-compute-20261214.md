@@ -403,3 +403,20 @@ Speed (BEST-SETTINGS Flash-Next config with MTP + prompt tail, sequential off/on
 => 2K and 9K unchanged, **18.5K +3.5%**, chat unchanged. Smaller than Qwen4 because attention is a smaller share of
 Flash-Next prefill (4-card split, larger model, prompt-tail already flattening MTP's cost) and the padded layout
 wastes 25% of the attention rows; it should grow at longer contexts. rocm_err 0, no wedges.
+
+### 2026-12-16 23:50 - D2 (decode at depth): profile + first fix (QSA top-k at decode widths)
+Decode kernel trace, Qwen4 Q4_0 BEST-SETTINGS (f16 KV, sparse QSA, MTP), 2K vs 20K context (run/pprof_dec.sh,
+run/decprobe.py; the probe's cache reuse does not work with checkpoints off, so each decode request re-prefills: the
+analysis splits each request at its last prefill GEMM). Per generated token, 2K -> 20K:
+decode attention (flash_attn_tile 4-col + 1-col + combine) ~253 -> ~575 us (+322; decode/verify steps are 1-3 tokens,
+below the sparse path's 16-token minimum, so attention stays dense); QSA top-k selection ~0 -> ~310 us (+310: the 6-kernel
+radix path at 2-4 rows); k_broadcast_reduce +153; lightning indexer +79; get_rows +65; MoE/GEMV flat. Total growth ~0.9 ms
+on a ~10 ms step (~9%), consistent with plain decode's ~-10% from 2K to 18.5K. The larger MTP drop in uni runs is
+mostly acceptance noise (decode prompts differ per run).
+Fix 1 (top-k.cu): top_k_one_row (GGML_CUDA_TOP_K_ONE=1, set by the presets) now runs one block per row for up to
+GGML_CUDA_TOP_K_ONE_ROWS rows (default 16; was 1 row only). Kernel trace: top-k per token at 20K 359 -> 218 us
+(2K unchanged, below the 1024-column threshold): ~+1.4% decode at 20K. Exact: greedy 64-token outputs at ~18K context
+identical to the radix path in both lane orders; acceptance 1776/2657 vs 1774/2658 and 1788/2631 vs 1786/2631. The uni
+decode A/B is inside MTP noise (18.5K: 94.8 vs 84.7 and 101.0 vs 102.5).
+Next lever for D2: sparse decode attention (+322 us/token at 20K, 3x the top-k share). Prior art in the CV copy:
+fattn-sparse-gcn.cu (decode / MTP verify up to 8 tokens, f16 K/V; CV: 222 -> 72 us per call at 33K).

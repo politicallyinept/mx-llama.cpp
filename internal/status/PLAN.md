@@ -57,7 +57,9 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 ### Decode
 - [ ] **D1. Qwen4 base decode gap.** Our Qwen4 MTP chat (~111-121 t/s) ~ llmx's plain decode (~119). Profile a plain
   decode step (experts, router, allreduce) and close the base gap.
-- [ ] **D2. Qwen4 long-context decode.** 129 -> 74 t/s from 2K to 18.5K (Quartz 227 -> 200, llmx flat ~135). Check
+- [ ] **D2. Qwen4 long-context decode - profiled 2026-12-16.** Growth per token 2K -> 20K: dense decode attention +322 us,
+  QSA top-k +310 us (fixed: one block per row at decode widths, 359 -> 218 us, exact), all-reduce +153, indexer +79.
+  Next: port CV's fattn-sparse-gcn (decode/verify sparse attention, ext/castagna-veloce). Old note: 129 -> 74 t/s from 2K to 18.5K (Quartz 227 -> 200, llmx flat ~135). Check
   whether verify/draft use the QSA index at depth. Shares the profiling of P2.
 - [ ] **D3. Qwen4 + DFlash2 drafter.** Needs a Qwen4 DFlash2 GGUF (owner decision: download), then A/B vs MTP.
 - [ ] **D4. Round fusion for the 27B (Quartz-style persistent MTP round).** Large; scope first.
