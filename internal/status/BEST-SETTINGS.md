@@ -1,6 +1,6 @@
 # Best known settings per model (4x MI50, gfx906)
 
-**Last updated:** 2026-12-16 21:05 (US Pacific)
+**Last updated:** 2026-12-16 22:55 (US Pacific)
 **Measured at code state:** `962f2f39b` on INT4-noquant for the base entries; the "prompt-tail" additions (Qwen4,
 Flash-Next) were measured at `977d0743a`; the 8-bit allreduce wire at the commit that added this line. Owner priority: **prefill at depth** (long prompts) over decode.
 **Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
@@ -77,6 +77,10 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
   (fattn-dense-gcn needs f16 K/V). With MTP depth 2, both lane orders: prefill 2K / 9K / 18.5K +1-3% / +1-2% / +3-4%,
   chat +5-7% (2106-2105 / 2061-2077 / 1877-1887 vs 2081-2044 / 2046-2030 / 1824-1809; chat 120-122 vs 114-115).
   Without MTP: +4-5% prefill at 18.5K, decode +4-6%. Cost: ~4x KV memory for the 10 attention layers only.
+- **Sparse QSA attention (adopted 2026-12-16, build at 0ea83a7c7):** add `GGML_CUDA_FA_QSA=1` (needs the f16 KV above).
+  Attention over the 4-token unions of the indexer's selection instead of all keys. With MTP, both lane orders: prefill
+  18.5K +9-11%, 9K +3%, 2K unchanged; 35K prompt (no MTP) +21%. Numerically equivalent to the dense path (same keys,
+  KLD 0.019 from summation order). Under -sm tensor it also turns on the meta backend's alloc-deps hook.
 - Why canonical: the repacked path is slower here (2K 84.7) **and** its W4A4 prompt path hurts quality
   (perplexity 4.476 vs 3.754 canonical).
 
@@ -91,6 +95,10 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 - **KV cache f16 (adopted 2026-12-16):** `-ctk f16 -ctv f16` as for Q4_0. With MTP, both lane orders: prefill
   2K / 9K / 18.5K -2/+1% / +2% / +3.5-5% (2015-2081 / 2051-2055 / 1884-1892 vs 2057-2058 / 2015-2020 / 1804-1820),
   chat +2-3%.
+- **Sparse QSA attention (adopted 2026-12-16, build at 0ea83a7c7):** add `GGML_CUDA_FA_QSA=1` (needs the f16 KV above).
+  Attention over the 4-token unions of the indexer's selection instead of all keys. With MTP, both lane orders: prefill
+  18.5K +9-11%, 9K +3%, 2K unchanged; 35K prompt (no MTP) +21%. Numerically equivalent to the dense path (same keys,
+  KLD 0.019 from summation order). Under -sm tensor it also turns on the meta backend's alloc-deps hook.
 
 ### Qwen3.8-Flash-Next Q4_0 (4 cards) - depth 2
 

@@ -370,3 +370,17 @@ equivalent, not bit-exact.
 2344-2388). Decode/chat unchanged (decode calls stay dense). rocm_err 0. On top of P2c (f16 KV), vs the old q4_0-KV
 baseline at 18.5K (~2070): ~+14%.
 Next: MTP A/B with the BEST-SETTINGS configs (RCCL build), Q8_0, longer contexts (32K+), then adopt.
+
+### 2026-12-16 22:50 - sparse QSA attention with MTP (BEST-SETTINGS configs) and at 35K: adopted
+build-rccl at 0ea83a7c7 (preset token split, RCCL), f16 KV, MTP depth 2 newweights draft, run/qsamtp.sh, both lane orders.
+| | prefill 2K / 9K / 18.5K sparse vs dense | chat sparse / dense | acceptance sparse / dense |
+|---|---|---|---|
+| Qwen4 Q4_0 order 1 | 2116/2101, 2150/2070, 2089/1882 | 117.2 / 117.7 | 0.651 / 0.669 |
+| Qwen4 Q4_0 order 2 | 2085/2088, 2146/2089, 2068/1890 | 121.5 / 124.2 | 0.664 / 0.655 |
+| Qwen4 Q8_0 order 1 | 2066/2058, 2143/2071, 2073/1877 | 100.0 / 104.6 | 0.673 / 0.701 |
+| Qwen4 Q8_0 order 2 | 2058/2070, 2135/2083, 2073/1895 | 105.8 / 105.3 | 0.687 / 0.673 |
+=> 2K +-0.7%, 9K +2.5-3.9%, **18.5K +9.4-11.0%**; chat and acceptance noise (sparse never runs for chat prompts
+< 2304 keys or decode steps < 16 tokens; one Q8 decode-at-depth gap reversed between lane orders). rocm_err 0.
+Long context, no MTP (run/longprobe.py, -c 40960), 35116-token prompt, two runs: sparse 2176 / 2255 vs dense
+1795 / 1854 t/s = **+21-22%** (sparse prefill at 35K is still at its 2K rate; dense falls 10%+).
+Adopted in BEST-SETTINGS (GGML_CUDA_FA_QSA=1 with f16 KV) for Qwen4 Q4_0 and Q8_0.
