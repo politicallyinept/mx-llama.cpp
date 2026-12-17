@@ -475,3 +475,13 @@ Flash-Next Q4_0, 4 cards, BEST-SETTINGS (MTP + prompt tail + sparse QSA), build-
 => **2K +6.6%, 9K +6.9%**, 18.5K +0.7% (the prompt tail already limits the drafter's catch-up to the last 2K tokens, so
 the saving is a fixed amount per prompt); chat and acceptance unchanged; greedy outputs of all four runs identical;
 rocm_err 0. Larger than on Qwen4 (+3-4%): Flash-Next's drafter projections are larger.
+
+### 2026-12-17 00:45 - Flash-Next native 3-head sparse layout: sized and deferred
+Flash-Next prefill kernel trace (BEST-SETTINGS incl. sparse QSA + EH_2D, 4 cards, card 0, run/pprof_fnqsa.sh): per ~21K
+prompt, sparse QSA kernels 811 ms of ~10.95 s kernel time (7.4%; qsa_attn<4> 766 ms); at 2K the sparse path never runs.
+The padded G=4 layout wastes a quarter of the rows: removing only that saves ~190 ms (~1.5% at 21K), at best ~3% if a
+native layout also doubled efficiency. A native layout needs 16-token groups (48 rows = 16 x 3, the builder's bitmap
+4 -> 16 bits per cell), whose larger unions could eat the gain. Deferred: several hours for <= 1.5-3% at very long
+prompts only.
+For comparison, GDN + conv per prompt: Flash-Next 5.9% (2K) / 5.4% (21K); Qwen4 Q4_0 7.8% / 6.3% - at every depth.
+Next: chunkwise GDN prefill (P3).
