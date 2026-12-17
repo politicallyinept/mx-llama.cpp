@@ -24,9 +24,13 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 - [x] **P2. Profiled Qwen4 prefill at 21K (2026-12-16).** The depth cost is attention: flash_attn_tile 10.5 -> 93 us
   per token from 2K to 21K, computed DENSELY although QSA selects only top_k = 2048 keys per query (the selection is
   a dense mask; gfx906's tile kernel skips nothing but the tail). Indexer +8.7 us/token, top-k +3.6.
-- [ ] **P2b. Block-sparse attention skip (NEW TOP LANE for prefill at depth).** Skip KV tiles fully masked for a whole
-  query tile in flash_attn_tile (exact). First measure tile density from the real mask; ceiling ~+16-19% prefill at
-  21K, growing with context. Likely also fixes D2 (decode 129 -> 74 t/s at depth) via the decode attention path.
+- [ ] **P2b. Sparse attention at depth.** Measured 2026-12-16: QSA mask tile density is high (union of pooled
+  selections), so a block skip in the tile kernel only saves ~31% of attention work at 21K (~+5-6% prefill). The full
+  ceiling (~+16-19% at 21K) needs per-query sparse attention (each query reads its own 2048 keys); prior art: the CV
+  fork's fattn-qsa-gcn (outside the working area - owner OK needed to read it).
+- [ ] **P2c. f16 KV cache for Qwen4 (config, measured 2026-12-16).** -ctk/-ctv f16 lets fattn-dense-gcn engage:
+  prefill +4-5% at 18.5K, decode +4-6%, no MTP. Next: confirm with MTP on and on Qwen4 Q8_0, then adopt in
+  BEST-SETTINGS. A sparse variant of fattn-dense-gcn is the natural home for P2b.
 - [ ] **P3. Chunkwise-parallel GDN prefill.** Our GDN prefill kernels are token-sequential (~17% of fp32 peak,
   latency-bound). First: env switch forcing cparams.fused_gdn_ch=false to A/B the existing graph-level chunkwise
   builder (numerics reference + feasibility); then a fused chunkwise kernel with f16-dot intra-chunk products if

@@ -860,8 +860,72 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
     return f16_extra.end - (uintptr_t) dst->data;
 }
 
+// GGML_CUDA_FA_MASK_STATS=1 (diagnostic, default off; synchronizes the stream): for large prefill attention calls,
+// measure how many (query tile x key tile) blocks of the mask hold at least one visible entry, against the blocks the
+// tile kernel walks today (every key tile up to the last visible key of the query tile). Sizes the block-sparse skip.
+static __global__ void fa_mask_tile_vis(const half * __restrict__ mask, const int64_t nb1h, const int n_kv, const int n_q,
+                                        uint8_t * __restrict__ vis, const int nkt) {
+    const int qt = blockIdx.y, kt = blockIdx.x;
+    const int r = threadIdx.x / 32, c = threadIdx.x % 32;
+    const int q = qt*8 + r, k = kt*32 + c;
+    int v = 0;
+    if (q < n_q && k < n_kv) {
+        v = __half2float(mask[(int64_t) q*nb1h + k]) > -INFINITY;
+    }
+    v = __syncthreads_or(v);
+    if (threadIdx.x == 0) {
+        vis[(int64_t) qt*nkt + kt] = (uint8_t) v;
+    }
+}
+
+static void ggml_cuda_fa_mask_stats(ggml_backend_cuda_context & ctx, const ggml_tensor * dst) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_FA_MASK_STATS"); return e && atoi(e) != 0; }();
+    static int n_printed = 0;
+    const ggml_tensor * Q = dst->src[0], * mask = dst->src[3];
+    if (!on || mask == nullptr || mask->type != GGML_TYPE_F16 || mask->ne[2]*mask->ne[3] != 1 || Q->ne[1] < 512 ||
+            mask->ne[0] < 4096 || n_printed >= 400) {
+        return;
+    }
+    const int n_kv = (int) mask->ne[0], n_q = (int) std::min<int64_t>(Q->ne[1], mask->ne[1]);
+    const int nqt = (n_q + 7)/8, nkt = (n_kv + 31)/32;
+    ggml_cuda_pool_alloc<uint8_t> vis_d(ctx.pool(), (size_t) nqt*nkt);
+    fa_mask_tile_vis<<<dim3(nkt, nqt, 1), 256, 0, ctx.stream()>>>((const half *) mask->data, mask->nb[1]/sizeof(half),
+                                                                   n_kv, n_q, vis_d.get(), nkt);
+    std::vector<uint8_t> vis((size_t) nqt*nkt);
+    CUDA_CHECK(cudaMemcpyAsync(vis.data(), vis_d.get(), vis.size(), cudaMemcpyDeviceToHost, ctx.stream()));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
+    n_printed++;
+    fprintf(stderr, "[fa-mask] dev=%d n_q=%d n_kv=%d", ctx.device, n_q, n_kv);
+    for (int QT : {8, 16, 32}) {
+        for (int KT : {32, 64, 128}) {
+            const int fq = QT/8, fk = KT/32;
+            int64_t visible = 0, walked = 0, full = 0;
+            for (int a = 0; a < nqt; a += fq) {
+                int last = -1;
+                const int nb = (nkt + fk - 1)/fk;
+                for (int b = 0; b < nb; ++b) {
+                    bool any = false;
+                    for (int i = a; i < std::min(a + fq, nqt) && !any; ++i) {
+                        for (int j = b*fk; j < std::min((b + 1)*fk, nkt) && !any; ++j) {
+                            any = vis[(int64_t) i*nkt + j] != 0;
+                        }
+                    }
+                    visible += any;
+                    if (any) { last = b; }
+                }
+                walked += last + 1;
+                full += nb;
+            }
+            fprintf(stderr, " q%d/k%d:%.3f(of_walked)/%.3f(of_all)", QT, KT,
+                    walked ? (double) visible/walked : 0.0, full ? (double) visible/full : 0.0);
+        }
+    }
+    fprintf(stderr, "\n");
+}
+
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
+    ggml_cuda_fa_mask_stats(ctx, dst);
     // CV port: GCN prefill with D = 256, f32 accumulation (env gate GGML_CUDA_FA_DENSE_GCN=1, default off)
     if (ggml_cuda_flash_attn_sel(ctx, dst)) {
         return;

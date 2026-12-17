@@ -1,6 +1,6 @@
 # Best known settings per model (4x MI50, gfx906)
 
-**Last updated:** 2026-12-14 14:35 (US Pacific)
+**Last updated:** 2026-12-16 20:40 (US Pacific)
 **Measured at code state:** `962f2f39b` on INT4-noquant for the base entries; the "prompt-tail" additions (Qwen4,
 Flash-Next) were measured at `977d0743a`; the 8-bit allreduce wire at the commit that added this line. Owner priority: **prefill at depth** (long prompts) over decode.
 **Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
@@ -72,6 +72,9 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 - Result: **2K 136.5, chat 121.2, chat t0.7 121.5**, acceptance 3151/4878.
 - **Prompt-tail addition (owner choice: prefill at depth):** add `LLAMA_MTP_KV_ONLY_CHUNKS=1 LLAMA_MTP_PREFILL_TAIL=2048`
   (at -c 20480: prefill 2K/9K/18.5K 1922/1945/1763 -> 1854/2004/1837; acceptance 0.627 -> 0.598; 2K unaffected).
+- **Candidate (2026-12-16, not yet in the args above): `-ctk f16 -ctv f16` instead of q4_0.** Engages the GCN dense
+  prefill attention (fattn-dense-gcn needs f16 K/V): no-MTP A/B prefill +4-5% at 18.5K, decode +4-6%, chat +4-5%;
+  more KV memory for the 10 attention layers only. Confirm with MTP on before adopting.
 - Why canonical: the repacked path is slower here (2K 84.7) **and** its W4A4 prompt path hurts quality
   (perplexity 4.476 vs 3.754 canonical).
 

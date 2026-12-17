@@ -301,3 +301,34 @@ rocprofv3 kernel trace, card 0, build-sp2, Qwen4 Q4_0 TP2 (TSPLIT=0, 8-bit wire,
   or an offline pass over a dumped mask). Same mechanism likely explains D2 (decode 129 -> 74 t/s at 18.5K).
 - Harness: rocprofv3 hung our own llama-server in its chained SIGTERM handler after finalizing (as with Quartz on
   12-14); a second TERM cleared it. pprof_depth.sh now sends it automatically.
+
+### 2026-12-16 20:35 - P2b sizing: QSA mask tile density (GGML_CUDA_FA_MASK_STATS=1, new diagnostic in fattn.cu)
+Qwen4 Q4_0, 21K prompt, per attention call (dev 0, 180 calls): fraction of the key tiles the tile kernel walks
+(up to the last visible key of a query tile) that hold at least one visible key, at 8-token x 32-key tiles
+(the gfx906 tile config for D=256 is ~8-32 tokens x 32-64 keys):
+n_kv 4096: 1.00 | 6-10K: 0.89-0.93 | 12-16K: 0.67-0.76 | 18-20K: 0.43-0.51 (coarser tiles: higher).
+Each query's 2048 selected keys come in pools spread over the whole context, so a tile's union of selections
+covers most key tiles. Weighted by attention cost over a 21K prompt only ~31% of the attention work is skippable
+at tile granularity: ~0.6 of ~1.95 s attention per 21K prompt -> **block skip ~+5-6% at 21K** (not the 16-19%
+ceiling). The full ceiling needs per-query sparse attention (each query reads only its own 2048 keys).
+- Prior art (RAG docs): the CV fork's fattn-qsa-gcn ("exact sparse QSA prefill", claimed +16%) lives outside the
+  working area (owner OK needed to read/port). Our tree has CV's fattn-dense-gcn (D=256 GCN prefill attention,
+  default ON) but it requires an f16 KV cache, so the Qwen4 configs (-ctk/-ctv q4_0) silently fall back to
+  flash_attn_tile. A/B of f16 KV (dense-gcn engaged) vs q4_0 KV running now (run/fdgkv.sh).
+
+### 2026-12-16 20:35 - f16 KV cache on Qwen4 engages fattn-dense-gcn: +2-5% prefill at depth, +4-6% decode
+run/fdgkv.sh, build-sp2, Qwen4 Q4_0 TP2 (TSPLIT=0, 8-bit wire, no MTP, -c 20480), both lane orders:
+| | prefill 2K / 9K / 18.5K | decode 2K / 9K / 18.5K | chat |
+|---|---|---|---|
+| q4_0 KV (flash_attn_tile), order 1 | 2333 / 2302 / 2072 | 97.2 / 93.3 / 87.2 | 101.3 |
+| f16 KV (fattn-dense-gcn), order 1 | 2337 / 2346 / 2154 | 102.1 / 97.2 / 92.3 | 105.1 |
+| q4_0 KV, order 2 | 2308 / 2286 / 2069 | 96.9 / 93.6 / 87.3 | 101.8 |
+| f16 KV, order 2 | 2348 / 2359 / 2179 | 101.4 / 96.5 / 92.6 | 106.6 |
+=> prefill +0-2% at 2K, +2-3% at 9K, **+4-5% at 18.5K** (grows with depth); decode +4-6%; chat +4-5%.
+rocm_err 0. Engagement verified (GGML_CUDA_FA_DENSE_GCN_STATS=1): f16 lanes "dense-gcn FA port ACTIVE" (fallbacks only
+for T < 64, i.e. decode/verify calls); q4_0 lanes 0 active, 2400 fallbacks "K/V type/shape".
+- Config-only change: -ctk f16 -ctv f16 instead of q4_0. Cost: KV memory ~4x for the 10 attention layers only
+  (Qwen4's GDN layers keep their recurrent state), small at these contexts. Quality: f16 KV is more precise than q4_0
+  (the PPL references in this log already use the f16 default of llama-perplexity).
+- Not yet measured with the MTP drafter on (BEST-SETTINGS' Qwen4 config) or on Qwen4 Q8_0; same mechanism applies.
+- Attention is still dense (P2b): f16 KV + a sparse/skipping variant of fattn-dense-gcn is the follow-up.
