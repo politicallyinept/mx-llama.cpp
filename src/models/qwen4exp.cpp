@@ -738,12 +738,30 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(h_norm, "mtp_hnorm", il);
 
     ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * e_norm1 = e_norm; // [n_embd, n_tokens]: one row per token (the hc streams repeat it)
     e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(e_norm, "mtp_enorm", il);
 
+    // LLAMA_MTP_EH_2D=1 (default off): the input projections as 2D matmuls. As 3D [n_embd, hc, n_tokens] operands the
+    // tokens are matmul channels with hc columns each, so the backends pick the mat-vec kernel and re-read the weights
+    // once per token (Qwen4 2K-prompt catch-up: ~33 ms per prompt in 4 launches); eh_proj also runs on the repeated
+    // embedding hc times. Here eh_proj runs once per token and is broadcast over the streams, fc_hidden on [n_embd, hc*T].
+    // Prompt catch-up only (>= 16 tokens): at decode / verify widths the 3D form costs nothing (T is 1-3) and the 2D form
+    // (hc*T columns) moved the drafter onto a different kernel family, which cost acceptance (0.673 -> 0.645 in an A/B).
+    static const bool eh_2d_env = [] { const char * e = getenv("LLAMA_MTP_EH_2D"); return e != nullptr && atoi(e) != 0; }();
+    const bool eh_2d = eh_2d_env && n_tokens >= 16;
+
     // [n_embd, hc, n_tokens]
     ggml_tensor * res_hc;
-    if (layer.nextn.fc_hidden) {
+    if (eh_2d && layer.nextn.fc_hidden) {
+        ggml_tensor * eh = build_lora_mm(layer.nextn.eh_proj, e_norm1);                                      // [n_embd, T]
+        ggml_tensor * fh = build_lora_mm(layer.nextn.fc_hidden, ggml_reshape_2d(ctx0, h_norm, n_embd, hc*n_tokens)); // [n_embd, hc*T]
+        res_hc = ggml_add(ctx0, ggml_reshape_3d(ctx0, fh, n_embd, hc, n_tokens), ggml_reshape_3d(ctx0, eh, n_embd, 1, n_tokens));
+    } else if (eh_2d) {
+        ggml_tensor * x = ggml_concat(ctx0, e_norm, h_norm, 0);                                              // [2*n_embd, hc, T]
+        res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_reshape_2d(ctx0, ggml_cont(ctx0, x), 2*n_embd, hc*n_tokens));
+        res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, n_tokens);
+    } else if (layer.nextn.fc_hidden) {
         // split layout: eh_proj reads the embedding side and fc_hidden the hidden side, summed per hc stream
         res_hc = ggml_add(ctx0,
                 build_lora_mm(layer.nextn.eh_proj,   e_norm),

@@ -432,3 +432,23 @@ token = no gain. CV's +3x came with 24 query heads sharing each gathered row on 
 attention per call is cheap next to the fixed compact/gather cost. To pay here the selection list would have to come
 from the QSA picks (no mask scan) and the tile kernel would read K/V through an index list (its kv_rows mode) instead of
 a copy - ceiling ~0.4 ms per token at 20K (~4%). Left opt-in, default off.
+
+### 2026-12-17 00:00 - P6 (MTP prompt catch-up cost): the drafter's input projections ran as per-token mat-vecs
+Kernel traces, Qwen4 Q4_0 BEST-SETTINGS (f16 KV, sparse QSA), 2K prompts, MTP on vs off (run/pprof_mtpcost.sh):
+wall per prompt 0.995 vs 0.877 s (+118 ms); kernel time 866.6 vs 791.6 ms (+75). The largest part: mul_mat_vec_q
++32 ms in 4 launches of ~35 ms (grid y = 3148-4096 channels). Cause: graph_mtp ran eh_proj and fc_hidden on 3D
+[n_embd, hc, T] operands, so the T prompt tokens were matmul channels with hc columns each - the backend picked the
+mat-vec kernel and re-read the weights once per token; eh_proj also multiplied the repeated embedding hc times.
+Fix (LLAMA_MTP_EH_2D=1, opt-in, src/models/qwen4exp.cpp): eh_proj once per token on [n_embd, T] then broadcast over the
+streams; fc_hidden on [n_embd, hc*T] (2D, GEMM path). Mathematically identical; drafter-only (target outputs cannot
+change - every draft is verified). Trace with the fix: mul_mat_vec_q 34.6 -> 1.5 ms per prompt, GEMM +6: kernel time
+866.6 -> 836.7 ms: MTP's prefill overhead 75 -> 45 ms per 2K prompt.
+A/B (BEST-SETTINGS Qwen4 Q4_0 + MTP, both lane orders; greedy outputs identical in every pair):
+- 2D form for every drafter call: prefill +2.7-3.9% but acceptance 0.645 vs 0.673 (both pairs lower; the decode/verify
+  steps moved to a different kernel family with hc*T columns).
+- 2D form for prompt catch-up only (n_tokens >= 16; decode/verify keep the 3D form): prefill 2K / 9K / 18.5K
+  +3.1-3.8% / +2.8-4.0% / +2.6-3.7% (2169/2165 vs 2089/2099, 2225/2211 vs 2140/2150, 2141/2131 vs 2064/2076);
+  acceptance 0.674 vs 0.669 (3565/5287 vs 3552/5312: no cost); chat 122.6/123.4 vs 124.3/122.0. Adopted in
+  BEST-SETTINGS for Qwen4 (LLAMA_MTP_EH_2D=1); Flash-Next uses the same graph (qwen4exp) - not separately measured.
+Remaining MTP prefill overhead after the fix: ~45 ms per 2K prompt, mostly the drafter layer's own GEMMs over the prompt
+(KV for the drafter's attention plus its MoE) - candidates: KV-only processing for all rows but the last few.
