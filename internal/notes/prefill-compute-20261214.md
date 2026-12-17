@@ -274,3 +274,30 @@ Decode and chat unchanged in every arm; rocm_err 0 everywhere; no wedges.
   Any future pipelining idea for gcn_kq4_gemm must fit 3 blocks per CU (<= 84 VGPRs).
 - Harness note: a llama-perplexity run that just exited can still show ~10 GB VRAM for a few seconds; spmb.sh's first
   `up` hit cc-run's VRAM guard (FATAL ... holds bytes VRAM). Drain VRAM before the first server after PPL legs.
+
+### 2026-12-16 20:10 - P2: what grows with depth on Qwen4 prefill = attention computed densely despite QSA
+rocprofv3 kernel trace, card 0, build-sp2, Qwen4 Q4_0 TP2 (TSPLIT=0, 8-bit wire, -c 24576), prompts of 2060 and
+20930 tokens, each twice (run/pprof_depth.sh, run/depthprobe.py; trace run/out/prof-depth). Per token:
+| | 2K | 21K | delta |
+|---|---|---|---|
+| wall | 417 us | 497 us | +80 |
+| flash_attn_tile | 10.5 | **93.2** | **+82.7** |
+| lightning_indexer_kernel_tile | 2.3 | 11.0 | +8.7 |
+| gcn_kq4_gemm | 210 | 222 | +12 |
+| top-k (radix + mask) | ~0.7 | ~4.3 | +3.6 |
+| GDN, hc, MoE, everything else | | | ~0 |
+- Attention per token grows ~9x for 10x context: it is DENSE. Qwen4's indexer top_k is 2048 keys (GGUF
+  qwen4exp.attention.indexer.top_k = 2048), so past ~2K keys each query attends to at most 2048 (+ tail) keys.
+- Cause: the graph turns the selection into a dense F16 mask (ggml_top_k_mask, [n_kv, n_tokens]) and on gfx906 the
+  attention runs flash_attn_tile over all n_kv columns; it skips nothing but the trailing masked range (KV_max).
+  The fattn "use_sparse"/KV indirection path belongs to the MMA (NVIDIA) kernels; kv_rows (src[5]) is not used by
+  qwen4exp; GGML_CUDA_FA_SEL is decode-only (1 query) and needs f16 K/V (the configs use a q4_0 KV cache).
+- **Lane (new P2b): block-sparse skip in flash_attn_tile** - for each (query tile x KV tile), skip the KV tile when the
+  mask is -inf for every query of the tile (exact: a fully masked tile adds nothing to the online softmax). A per-tile
+  "any visible" bitmap can be built from the mask in one cheap pass (like flash_attn_mask_to_KV_max does for the tail).
+  Ceiling: attention back to ~its 2K cost -> ~80 of 497 us per token at 21K = **~+16-19% prefill at 21K**, more at
+  longer contexts; nothing at <= 2K. Actual gain depends on how many KV tiles a query tile's union of selections
+  touches (pooled selection, neighbouring queries share pools): measure that density first (a counter in the kernel
+  or an offline pass over a dumped mask). Same mechanism likely explains D2 (decode 129 -> 74 t/s at 18.5K).
+- Harness: rocprofv3 hung our own llama-server in its chained SIGTERM handler after finalizing (as with Quartz on
+  12-14); a second TERM cleared it. pprof_depth.sh now sends it automatically.

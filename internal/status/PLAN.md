@@ -21,9 +21,12 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 ### Prefill (owner priority)
 - [x] **P1. STEPPIPE: fixed, verified, measured - rejected (2026-12-16).** Default kernels instruction-identical to the
   pre-STEPPIPE build; with STEPPIPE on (no spills now) prefill is -7-8% (2 blocks/CU). Stays default off.
-- [ ] **P2. Profile Qwen4 prefill at 18.5K.** Prefill falls ~13% from 2K to 18.5K; nobody has a kernel trace at depth.
-  Find what grows (QSA lightning indexer, its top-k selection - a full per-row argsort at small pool counts -,
-  attention). Picks the next kernel target for "prefill at depth".
+- [x] **P2. Profiled Qwen4 prefill at 21K (2026-12-16).** The depth cost is attention: flash_attn_tile 10.5 -> 93 us
+  per token from 2K to 21K, computed DENSELY although QSA selects only top_k = 2048 keys per query (the selection is
+  a dense mask; gfx906's tile kernel skips nothing but the tail). Indexer +8.7 us/token, top-k +3.6.
+- [ ] **P2b. Block-sparse attention skip (NEW TOP LANE for prefill at depth).** Skip KV tiles fully masked for a whole
+  query tile in flash_attn_tile (exact). First measure tile density from the real mask; ceiling ~+16-19% prefill at
+  21K, growing with context. Likely also fixes D2 (decode 129 -> 74 t/s at depth) via the decode attention path.
 - [ ] **P3. Chunkwise-parallel GDN prefill.** Our GDN prefill kernels are token-sequential (~17% of fp32 peak,
   latency-bound). First: env switch forcing cparams.fused_gdn_ch=false to A/B the existing graph-level chunkwise
   builder (numerics reference + feasibility); then a fused chunkwise kernel with f16-dot intra-chunk products if
