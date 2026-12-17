@@ -332,3 +332,15 @@ for T < 64, i.e. decode/verify calls); q4_0 lanes 0 active, 2400 fallbacks "K/V 
   (the PPL references in this log already use the f16 default of llama-perplexity).
 - Not yet measured with the MTP drafter on (BEST-SETTINGS' Qwen4 config) or on Qwen4 Q8_0; same mechanism applies.
 - Attention is still dense (P2b): f16 KV + a sparse/skipping variant of fattn-dense-gcn is the follow-up.
+
+### 2026-12-16 21:00 - f16 KV with the MTP drafter (BEST-SETTINGS configs, build-rccl): adopted
+run/fdgmtp.sh, preset token split (RCCL), MTP depth 2 with the newweights draft, -c 20480, both lane orders.
+| | prefill 2K / 9K / 18.5K, f16 vs q4_0 | chat f16 vs q4_0 | acceptance f16 / q4_0 |
+|---|---|---|---|
+| Qwen4 Q4_0 order 1 | 2106/2081, 2061/2046, 1877/1824 | 121.8 / 113.5 | 0.690 / 0.652 |
+| Qwen4 Q4_0 order 2 | 2105/2044, 2077/2030, 1887/1809 | 120.2 / 114.8 | 0.641 / 0.661 |
+| Qwen4 Q8_0 order 1 | 2015/2057, 2055/2020, 1884/1820 | 102.3 / 99.7 | 0.679 / 0.701 |
+| Qwen4 Q8_0 order 2 | 2081/2058, 2051/2015, 1892/1804 | 105.5 / 103.9 | 0.690 / 0.654 |
+=> prefill +1-3% at 2K/9K (one Q8 2K point -2%), **+3-5% at 18.5K**; chat +2-7%; acceptance moves both ways (noise);
+MTP decode at depth noisy as usual. rocm_err 0. Smaller than without MTP (+4-5% at 18.5K) because the drafter's
+prompt catch-up adds fixed cost. Adopted in BEST-SETTINGS for both Qwen4 entries.
