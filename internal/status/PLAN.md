@@ -24,7 +24,7 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 - [x] **P2. Profiled Qwen4 prefill at 21K (2026-12-16).** The depth cost is attention: flash_attn_tile 10.5 -> 93 us
   per token from 2K to 21K, computed DENSELY although QSA selects only top_k = 2048 keys per query (the selection is
   a dense mask; gfx906's tile kernel skips nothing but the tail). Indexer +8.7 us/token, top-k +3.6.
-- [ ] **P2b. Sparse attention at depth.** Measured 2026-12-16: QSA mask tile density is high (union of pooled
+- [x] **P2b. Sparse attention at depth (done as P2d).** Measured 2026-12-16: QSA mask tile density is high (union of pooled
   selections), so a block skip in the tile kernel only saves ~31% of attention work at 21K (~+5-6% prefill). The full
   ceiling (~+16-19% at 21K) needs per-query sparse attention (each query reads its own 2048 keys); prior art: the CV
   fork's fattn-qsa-gcn (outside the working area - owner OK needed to read it).
@@ -34,17 +34,19 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   prefill 18.5K +9-11% (Q4_0 and Q8_0), 35K +21%; prefill now ~flat from 2K to 35K. Fleet adoption is the owner's call.
   Follow-ups: decode at depth (D2) still runs dense attention for 1-3 token steps (fallback T < 16) - a decode-width
   sparse path is the next lever there.
-- [ ] **P3. Chunkwise-parallel GDN prefill.** Our GDN prefill kernels are token-sequential (~17% of fp32 peak,
-  latency-bound). First: env switch forcing cparams.fused_gdn_ch=false to A/B the existing graph-level chunkwise
-  builder (numerics reference + feasibility); then a fused chunkwise kernel with f16-dot intra-chunk products if
-  in range. Est. +3% Qwen4, +1-2% 27B. (research-review-20261216.md lane 1)
+- [x] **P3. Chunkwise GDN prefill: closed, not in range on gfx906 (2026-12-17).** The graph-level chunkwise builder was
+  removed upstream (ccd360f06); the in-tree chunkwise kernel needs MMA hardware. Production colthread is 6.5% of kernel
+  time at ~18% fp32 peak; chunkwise needs ~2.75x the FLOPs and >50% fp32 peak to break even (f16 state would be
+  needed to win; upstream splits it into bf16 hi + lo for accuracy). Best case ~1.5%, not worth a kernel.
 - [ ] **P4. GEMM efficiency, deep-K shapes.** 2026-12-16 counters put M=6144/K=2048 (qkv) at ~38% and K=8192 (expert
   down) at ~47% of int8 peak, vs ~96% at K=256; qkv is the single largest time block (~155 ms per 2K prompt).
   Measured 2026-12-16: G3_MINB=2 -5-7% and STEPPIPE -7-8% - occupancy (3 blocks/CU, <= 84 VGPRs) is worth more than
   either; any new idea must keep it. Untested ideas that fit: LDS double-buffer within the budget, smaller-K-step
   tiling for the qkv shape, a different M/N tile for M=6144.
-- [ ] **P5. MoE routing/pack fusion.** route/count/prefix/scatter/quantize/reduce are separate launches, ~25-30 ms
-  per 2K Qwen4 prompt (~3%); one fused route+pack kernel as in the FlashInfer contest design. Est. 1-2%.
+- [x] **P5. MoE routing (2026-12-17): router GEMM fixed for 9-384 tokens, fusion not worth it.** Route/count/scatter
+  kernels are only ~1% of kernel time. The F32 router GEMM went to rocBLAS, 3-15x slow at 9-384 tokens:
+  GGML_CUDA_MM_TILE_F_F32_NMAX=384 (mm_tile_f) adopted, +0.6-1.7% at 2K. Open: the full 2048-token router GEMM (rocBLAS
+  ~3.6 TFLOP/s, ~2% of kernel time) - a tuned fp32 GEMM for M=256 K=2048 could save ~1%.
 - [ ] **P6. MTP prefill cost - first fix adopted (2026-12-17).** The drafter's input projections ran as per-token mat-vecs
   during prompt catch-up (3D operands); LLAMA_MTP_EH_2D=1 runs them as GEMMs: MTP prefill overhead 75 -> 45 ms per 2K
   prompt, prefill +3-4% with MTP, acceptance unchanged. Remaining ~45 ms: the drafter layer's own GEMMs over the prompt
@@ -66,12 +68,17 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   Old note: 129 -> 74 t/s from 2K to 18.5K (Quartz 227 -> 200, llmx flat ~135). Check
   whether verify/draft use the QSA index at depth. Shares the profiling of P2.
 - [ ] **D3. Qwen4 + DFlash2 drafter.** Needs a Qwen4 DFlash2 GGUF (owner decision: download), then A/B vs MTP.
-- [ ] **D4. Round fusion for the 27B (Quartz-style persistent MTP round).** Large; scope first.
+- [x] **D4. 27B round fusion: scoped (2026-12-17) - out of scope for this tree.** Quartz's decode is one persistent
+  kernel per card that runs the whole model for the round's rows and verifies drafts on the device, synchronizing its
+  blocks with a grid barrier (qwen35_cycle.hip ~2.3K lines + engine ~0.9K). That is a separate decode engine with its
+  own weights layout and scheduler, not a fusion of ggml graph nodes; porting it means bypassing the graph for decode.
+  Owner decision if wanted.
 
 ### Correctness / method (cheap, protect every item above)
-- [ ] **C1. Batch-invariance check.** Qwen4 FFN numerics change with batch split (KLD 0.023, same as -ub 1024), so
-  outputs depend on prompt chunking. Add a bitwise same-sample/different-batch-context check; decide whether any
-  kernel must be made batch-invariant.
+- [x] **C1. Batch invariance - measured (2026-12-17).** Runs are deterministic for a fixed config. Qwen4 has a KLD
+  noise floor of ~0.027 for ANY numeric change (ubatch split, summation order, 8-bit wire), with or without TP and with
+  no PPL change; the dense 27B shows 0.0005. Likely near-tie router flips (MoE property). Not making kernels
+  batch-invariant; method change: gate Qwen4 kernel changes on greedy identity + PPL ratio, KLD only above ~0.03.
 - [ ] **C2. Kernel differential tests at unaligned shapes** (M/N edges, partial tiles) before PPL gates; PPL on
   aligned 2048 batches misses boundary and precision faults.
 - [ ] **C3. Absolute-baseline sanity check** before accepting any A/B delta (the STEPPIPE result came from a broken

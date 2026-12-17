@@ -485,3 +485,82 @@ native layout also doubled efficiency. A native layout needs 16-token groups (48
 prompts only.
 For comparison, GDN + conv per prompt: Flash-Next 5.9% (2K) / 5.4% (21K); Qwen4 Q4_0 7.8% / 6.3% - at every depth.
 Next: chunkwise GDN prefill (P3).
+
+### 2026-12-17 01:20 - P3 chunkwise GDN prefill: sized, not in range on gfx906
+- The planned cheap first test is gone: upstream removed the graph-level chunkwise builder (ccd360f06 "remove non-fused
+  GDN and ubatch-dependent graph nodes"); cparams.fused_gdn_ch no longer selects anything. The only chunkwise kernel in
+  the tree (gated-delta-net-mma.cu) needs MMA/WMMA/MFMA hardware, which gfx906 lacks.
+- Measured (Qwen4 Q4_0 BEST-SETTINGS trace, card 0): production GDN prefill is gated_delta_net_colthread (GGML_GDN_COLTHREAD=1),
+  886 us per layer-call at 2K tokens = 6.5% of card kernel time (conv +1.1%). It runs the token recurrence at ~2.4
+  TFLOP/s (~18% of fp32 peak).
+- Chunkwise (WY form, chunk 64, D = 128) costs ~2.75x the FLOPs (~180 vs ~65 KFLOP per token-head). Even with the
+  state-free products (QK^T, KK^T, T, W, U) in a parallel pre-pass, the state-dependent part alone (W*S, Q*S, K^T*U:
+  ~3.2 GFLOP per call) must run at >50% of fp32 peak to break even with colthread. Going faster needs the state in
+  f16 for v_dot2_f32_f16; upstream's MMA kernel instead splits it into bf16 hi + lo for accuracy, which doubles the
+  cost again. Best case ~1.3x on GDN = ~1.5% prefill, with a numerics risk.
+Decision: P3 closed as not worth it on this hardware (estimate, no kernel written).
+
+### 2026-12-17 01:25 - P5 MoE routing: the router GEMM is the real target
+Same trace: route/count/offsets/scatter/topk kernels total ~1% of kernel time (fusion would save ~0.5%). The MoE
+router GEMM (F32 weights 256 x 2048, expert_router_f32) goes to rocBLAS for every batch >= 9 tokens:
+- 2048-token ubatch: Cijk_..._SB_MT128x128x16, 32 workgroups, ~580 us per layer (~3.6 TFLOP/s), 2.1% of kernel time.
+- 9-token remainder ubatch (2057-token prompt): Cijk_..._SB_MT32x64x16, 179 us per layer for ~9 MFLOP.
+Isolated (run/ub/router.hip, 1 card, M=256 K=2048, us per call; max abs diff vs rocBLAS 4-9e-6 for all):
+| N tokens | 9 | 16 | 64 | 128 | 256 | 384 | 512 | 1024 | 2048 | 4096 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| rocBLAS | 215 | 172 | 276 | 289 | 291-344 | 178 | 189-193 | 347 | 687 | 846-862 |
+| mm_tile_f 8x8 (in tree) | 15 | 13 | 35 | 58 | 104-112 | 147 | 198-206 | 405-414 | 820-829 | 1648-1665 |
+| LDS sgemm 128x128 split-K 4 | | | | | 173 | 190 | 229 | 375 | 590 | 1017 |
+mm_tile_f wins 3-15x up to ~384 tokens. For full ubatches a naive LDS sgemm only reaches ~590 vs ~690 us; a real
+fp32 GEMM for this shape is a separate project (worth ~1% at best). Added GGML_CUDA_MM_TILE_F_F32_NMAX (default 0 =
+unchanged): F32-weight GEMMs with 9..NMAX tokens take mm_tile_f. A/B pending (run/rtab.sh).
+
+### 2026-12-17 01:45 - router GEMM fix measured: small prefill gain, adopted (GGML_CUDA_MM_TILE_F_F32_NMAX=384)
+Qwen4 Q4_0 BEST-SETTINGS + MTP, build-rccl, two pairs in swapped lane order (run/rtab.sh). uni prompts are 2057 / 9063 /
+18537 tokens = remainder ubatches of 9 / 871 / 105 tokens; the fix only reaches remainders <= 384 tokens.
+| | prefill 2K / 9K / 18.5K | chat | acceptance |
+|---|---|---|---|
+| on 1 / off 1 | 2201 / 2227 / 2147 vs 2164 / 2215 / 2137 | - | 0.685 / 0.694 |
+| on 2 / off 2 | 2185 / 2210 / 2137 vs 2171 / 2220 / 2150 | 114.4 / 116.1 | 0.669 / 0.678 |
+=> 2K +1.7% / +0.6%; 9K and 18.5K within noise (as expected: 871-token remainder untouched, 105-token one saves ~7 ms
+of a ~8.5 s prompt). Greedy outputs identical in both pairs; rocm_err 0. KLD at -ub 256 vs rocBLAS 0.0287 - the Qwen4
+noise floor (next entry), PPL ratio 1.005 +/- 0.003. Small, never negative in principle (only shapes where rocBLAS is
+3-15x slower): adopted in BEST-SETTINGS. Full 2048-token ubatches still use rocBLAS (~580 us per layer, ~2% of kernel
+time); a proper fp32 GEMM for M=256 K=2048 is a possible later item (~1% at best).
+
+### 2026-12-17 01:45 - C1 batch invariance: Qwen4 has a KLD noise floor of ~0.027; the 27B does not
+llama-perplexity, 12 x 2048-token chunks, f16 KV, KLD against a -ub 256 base (run/c1inv.sh, c1wire.sh, c1tp1.sh, c1d27.sh):
+| model / setup | repeat, same config | -ub 512 | -ub 2048 | other perturbation |
+|---|---|---|---|---|
+| Qwen4 Q4_0, TP2, q8 wire | 0.000000 (max 6.5e-5) | 0.0268 | 0.0274 | router fp32 summation order: 0.0287 |
+| Qwen4 Q4_0, TP2, exact wire | - | 0.0268 | - | router order 0.0269; q8 wire on: 0.0302 |
+| Qwen4 Q4_0, 1 card | 0.000000 (max 5.8e-5) | 0.0270 | - | - |
+| Qwen3.8-27B Q4_0, 1 card | 0.000000 (max 7.0e-5) | 0.0005 | - | - |
+- Runs are deterministic for a fixed config. Any numeric change in Qwen4 - a different ubatch split, a ~1e-5 change in
+  the router logits' summation order, or the 8-bit allreduce wire - lands at the SAME KLD (~0.027, same-top-p ~93.7%),
+  with no PPL change. Not tensor parallelism (one card is the same), not the wire. The dense 27B shows 50x less.
+  Most likely cause: near-tie expert choices in the 256-expert router flip under any perturbation (an MoE property,
+  not a kernel bug); a per-component localization was not done.
+- Consequences: (1) for Qwen4, a KLD of ~0.03 is NOT evidence of a kernel error - gate Qwen4 kernel changes with
+  greedy identity + PPL ratio, and treat only KLD clearly above ~0.03 (or a PPL shift) as a signal; use the 27B when a
+  sensitive numerics check is needed. (2) Making kernels batch-invariant would not reduce quality differences that
+  matter (PPL unchanged) and would touch nearly every GEMM/attention path: not pursued.
+
+### 2026-12-17 01:55 - C2 kernel differential tests: one real bug found and fixed (MoE id helper, repeated ids)
+test-backend-ops (ROCm0 vs CPU) with the Qwen4 preset kernel envs on (run/tbo.sh; the suite covers unaligned M/N/K,
+partial tiles, odd token counts): MUL_MAT 2827/2827, FLASH_ATTN_EXT 4433/4433, TOP_K 663/663, ARGSORT 77/77,
+GATED_DELTA_NET 94/94, SSM_CONV 75/75, RMS_NORM 121/121, SOFT_MAX 241/241 passed.
+MUL_MAT_ID: GPU memory fault (moe_rowlane<q8_0>, and gcn_kq4_gemm<q8_0> with MOE_VEC=0) in test_mul_mat_id_dup -
+a token listing the same expert more than once. Also with the plain production env. Cause: the CV-legacy expert-bounds
+helper shared by our MoE paths (mmid.cu mm_ids_bounds_helper, < 128 tokens) staged one entry per (token, expert), so
+repeats left rows of the expert's range unwritten (garbage ids_dst -> wild dst writes); the >= 128-token counting-sort
+scatter did a non-atomic off[e]++ from several lanes (race on repeats). A router's top-k never repeats an expert, so
+production was not affected, but the op allows it (upstream's helper handles it).
+Fix: the helper now counts slots in a first pass and writes every matching slot in a second (ballot + popcount, no
+shared memory); the scatter ranks repeats by slot and advances the offset once per expert. For distinct ids the
+order is unchanged (token-major, slot-minor). Added a 160-token case to the dup test (counting-sort path).
+After the fix: dup tests 19/19 (production env and MOE_VEC=0), full MUL_MAT_ID 1108/1108 (production and preset envs).
+Cost check (kernel trace, 2K prompts, card 0): mm_ids_bounds_scatter 48.1 -> 52.9 us per call (the per-chunk repeat
+check: one thread per token, ids in registers; chunks without repeats take the original single-pass loop), helper
+5.1 -> 5.4 us: ~0.2 ms per 2K prompt. Production numerics unchanged: KLD vs the pre-fix -ub 256 base at repeat level
+(max 6.5e-5), greedy output identical to the pre-fix server run.

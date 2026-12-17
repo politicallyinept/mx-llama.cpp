@@ -14139,7 +14139,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // repeated expert ids within a row
     for (ggml_type ta : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
-        for (int n : {9, 16, 33, 64}) {
+        for (int n : {9, 16, 33, 64, 160}) { // 160: >= 128 tokens takes the CUDA counting-sort id helper
             test_cases.emplace_back(new test_mul_mat_id_dup(ta, GGML_TYPE_F32, 28, 10, false, 1024, n, 256));
         }
     }

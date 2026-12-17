@@ -127,7 +127,11 @@ bool ggml_cuda_mm_tile_f_supported(const ggml_tensor * src0, const ggml_tensor *
     // take the split-K rows_small_t kernel (GGML_CUDA_MM_TILE_F_SMALL_N=1 on)
     static const bool small_n = [] { const char * e = getenv("GGML_CUDA_MM_TILE_F_SMALL_N"); return e && atoi(e) != 0; }(); // opt-in: 14 vs 18 us isolated, neutral in-model
     const bool small = small_n && N >= 2 && N <= 8 && src0->type == GGML_TYPE_F32 && M >= 128 && M <= 4096;
-    if ((N <= 8 && !small) || M < 2 || (!small && M > (src0->type == GGML_TYPE_F32 ? 64 : 256)) || K % 4 != 0 || K > INT_MAX || M > INT_MAX || N > INT_MAX) {
+    // F32 weights, 9..NMAX tokens, wide matrices: rocBLAS picks badly here on gfx906 (MoE router 256 x 2048, K = 2048:
+    // 9 tokens 215 us, 256 tokens 290-340 us; this tile 15 / 105 us; crossover ~384 tokens). Opt-in.
+    static const int f32_nmax = [] { const char * e = getenv("GGML_CUDA_MM_TILE_F_F32_NMAX"); return e ? atoi(e) : 0; }();
+    const bool f32_mid = src0->type == GGML_TYPE_F32 && N > 8 && N <= f32_nmax && M <= 4096;
+    if ((N <= 8 && !small) || M < 2 || (!small && !f32_mid && M > (src0->type == GGML_TYPE_F32 ? 64 : 256)) || K % 4 != 0 || K > INT_MAX || M > INT_MAX || N > INT_MAX) {
         return false;
     }
     const size_t ts = ggml_type_size(src0->type);

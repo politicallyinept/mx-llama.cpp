@@ -80,6 +80,11 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 - **MTP input projections as GEMMs (adopted 2026-12-17):** add `LLAMA_MTP_EH_2D=1`. The drafter's prompt catch-up ran its
   eh_proj / fc_hidden as per-token mat-vecs (~33 ms per 2K prompt); with MTP prefill +3-4% at 2K / 9K / 18.5K,
   acceptance and outputs unchanged (measured on Q4_0; same drafter graph for Q8_0 and Flash-Next).
+- **Router GEMM for 9-384-token batches (adopted 2026-12-17, measured on Q4_0; same F32 router in Q8_0):** add
+  `GGML_CUDA_MM_TILE_F_F32_NMAX=384`. The F32 MoE router (256 x 2048) went to rocBLAS at 9+ tokens, 3-15x slow there
+  (9 tokens: 179-215 us per layer); now mm_tile_f. Prefill +0.6-1.7% at 2K (prompt remainders <= 384 tokens), else
+  neutral; greedy outputs identical. Its KLD (0.029) equals the Qwen4 noise floor: any numeric change scores ~0.027
+  (prefill notes, C1 entry 2026-12-17).
 - **Sparse QSA attention (adopted 2026-12-16, build at 0ea83a7c7):** add `GGML_CUDA_FA_QSA=1` (needs the f16 KV above).
   Attention over the 4-token unions of the indexer's selection instead of all keys. With MTP, both lane orders: prefill
   18.5K +9-11%, 9K +3%, 2K unchanged; 35K prompt (no MTP) +21%. Numerically equivalent to the dense path (same keys,
@@ -101,6 +106,11 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 - **MTP input projections as GEMMs (adopted 2026-12-17):** add `LLAMA_MTP_EH_2D=1`. The drafter's prompt catch-up ran its
   eh_proj / fc_hidden as per-token mat-vecs (~33 ms per 2K prompt); with MTP prefill +3-4% at 2K / 9K / 18.5K,
   acceptance and outputs unchanged (measured on Q4_0; same drafter graph for Q8_0 and Flash-Next).
+- **Router GEMM for 9-384-token batches (adopted 2026-12-17, measured on Q4_0; same F32 router in Q8_0):** add
+  `GGML_CUDA_MM_TILE_F_F32_NMAX=384`. The F32 MoE router (256 x 2048) went to rocBLAS at 9+ tokens, 3-15x slow there
+  (9 tokens: 179-215 us per layer); now mm_tile_f. Prefill +0.6-1.7% at 2K (prompt remainders <= 384 tokens), else
+  neutral; greedy outputs identical. Its KLD (0.029) equals the Qwen4 noise floor: any numeric change scores ~0.027
+  (prefill notes, C1 entry 2026-12-17).
 - **Sparse QSA attention (adopted 2026-12-16, build at 0ea83a7c7):** add `GGML_CUDA_FA_QSA=1` (needs the f16 KV above).
   Attention over the 4-token unions of the indexer's selection instead of all keys. With MTP, both lane orders: prefill
   18.5K +9-11%, 9K +3%, 2K unchanged; 35K prompt (no MTP) +21%. Numerically equivalent to the dense path (same keys,
