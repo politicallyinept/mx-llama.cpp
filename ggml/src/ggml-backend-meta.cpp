@@ -7130,9 +7130,11 @@ static void ggml_backend_meta_event_wait(ggml_backend_t backend, ggml_backend_ev
 // A lane fuses ops only if the layout of the meta graph happens to keep their inputs from overlapping the output. Without
 // these deps every reallocation can flip a fusion on or off and shift the results. GGML_META_FUSION_DEPS=1 (default off).
 static void ggml_backend_meta_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    // GGML_CUDA_FA_QSA (sparse QSA attention) needs the deps too: it reads the TOP_K_MASK inputs at the attention node
     static const bool enabled = [] {
         const char * e = getenv("GGML_META_FUSION_DEPS");
-        return e != nullptr && atoi(e) != 0;
+        const char * q = getenv("GGML_CUDA_FA_QSA");
+        return (e != nullptr && atoi(e) != 0) || (q != nullptr && atoi(q) != 0);
     }();
     if (!enabled) {
         return;

@@ -2,6 +2,7 @@
 #include "fattn-common.cuh"
 #include "fattn-dense-gcn.cuh"
 #include "fattn-mma-f16.cuh"
+#include "fattn-qsa-gcn.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
 #include "fattn.cuh"
@@ -926,6 +927,11 @@ static void ggml_cuda_fa_mask_stats(ggml_backend_cuda_context & ctx, const ggml_
 void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_set_device(ctx.device);
     ggml_cuda_fa_mask_stats(ctx, dst);
+    // QSA (Qwen4 indexer) selection as the mask: sparse attention over the 4-token unions of the selected cells
+    // (GGML_CUDA_FA_QSA=1, default off; fattn-qsa-gcn.cu)
+    if (ggml_cuda_flash_attn_qsa(ctx, dst)) {
+        return;
+    }
     // CV port: GCN prefill with D = 256, f32 accumulation (env gate GGML_CUDA_FA_DENSE_GCN=1, default off)
     if (ggml_cuda_flash_attn_sel(ctx, dst)) {
         return;

@@ -344,3 +344,29 @@ run/fdgmtp.sh, preset token split (RCCL), MTP depth 2 with the newweights draft,
 => prefill +1-3% at 2K/9K (one Q8 2K point -2%), **+3-5% at 18.5K**; chat +2-7%; acceptance moves both ways (noise);
 MTP decode at depth noisy as usual. rocm_err 0. Smaller than without MTP (+4-5% at 18.5K) because the drafter's
 prompt catch-up adds fixed cost. Adopted in BEST-SETTINGS for both Qwen4 entries.
+
+### 2026-12-16 22:00 - P2d: sparse QSA attention (port of the CV fork's fattn-qsa-gcn) - +8-10% prefill at 18.5K
+Code (GGML_CUDA_FA_QSA=1, default off): ggml/src/ggml-cuda/fattn-qsa-gcn.cu/.cuh (CV's builder unchanged, attention and
+combine templated on G = query heads per KV head: CV 12, Qwen4/TP2 8 -> 2 heads per 16-lane group, 32 rows per block),
+new qsa_expand (our TOP_K_MASK picks -> per-token cell lists), dispatch at the top of ggml_cuda_flash_attn_ext when the
+mask is (a RESHAPE of) a TOP_K_MASK, and alloc deps keeping the TOP_K_MASK inputs alive up to the attention
+(ggml-cuda.cu fusion_alloc_deps; the meta backend runs that hook when GGML_CUDA_FA_QSA=1). Needs f16 K/V (P2c).
+Code objects: qsa_attn<8> 105 VGPRs, 0 spills; builder 117 VGPRs, 0 spills.
+Bugs found on the way: the FA mask is RESHAPE(TOP_K_MASK) (fixed: look through reshape/view with equal data);
+the stats path synced during HIP graph capture (fixed: capture check).
+**Correctness** (llama-perplexity, Qwen4 Q4_0, -c 8192, 8 chunks, f16 KV, sparse vs dense logits): engaged on every
+call with n_kv 4096/6144/8192 (40 each per card; n_kv < 2304 falls back); 4-token unions ~2400 of 4096 cells.
+KLD mean 0.0192, 99% 0.297, same top 95.4%; PPL ratio 1.0031 +- 0.0016. Same visible set, different summation order;
+the size matches Qwen4's own batch-size sensitivity (-ub 1024 vs 2048: KLD 0.0239), so read as numerically
+equivalent, not bit-exact.
+**Speed** (server, build-sp2, f16 KV, TSPLIT=0, no MTP, both lane orders):
+| | prefill 2K / 9K / 18.5K | chat |
+|---|---|---|
+| sparse, order 1 | 2345 / 2436 / 2388 | 104.1 |
+| dense (fattn-dense-gcn), order 1 | 2333 / 2356 / 2166 | 107.4 |
+| sparse, order 2 | 2332 / 2421 / 2344 | 107.4 |
+| dense, order 2 | 2343 / 2362 / 2179 | 106.6 |
+=> 2K equal (falls back), 9K +2.5-3.4%, **18.5K +7.6-10.2%**: prefill is now ~flat from 2K to 18.5K (2332-2345 ->
+2344-2388). Decode/chat unchanged (decode calls stay dense). rocm_err 0. On top of P2c (f16 KV), vs the old q4_0-KV
+baseline at 18.5K (~2070): ~+14%.
+Next: MTP A/B with the BEST-SETTINGS configs (RCCL build), Q8_0, longer contexts (32K+), then adopt.

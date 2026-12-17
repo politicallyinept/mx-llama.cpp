@@ -8809,6 +8809,24 @@ static void ggml_backend_cuda_fusion_alloc_deps(ggml_cgraph * cgraph, ggml_backe
         }
         i = j + wr.node_count - 1;
     }
+    // GGML_CUDA_FA_QSA: the sparse QSA attention reads the TOP_K_MASK inputs (picks, scores, pool cells, tail cells) at the
+    // FLASH_ATTN_EXT, which may come several nodes later: keep them alive up to it
+    static const bool fa_qsa = ggml_cuda_env_flag("GGML_CUDA_FA_QSA");
+    for (int i = 0; fa_qsa && i < cgraph->n_nodes; ++i) {
+        ggml_tensor * fa = cgraph->nodes[i];
+        ggml_tensor * sel = fa->op == GGML_OP_FLASH_ATTN_EXT ? fa->src[3] : nullptr;
+        while (sel != nullptr && (sel->op == GGML_OP_RESHAPE || sel->op == GGML_OP_VIEW) && sel->src[0] != nullptr) {
+            sel = sel->src[0];
+        }
+        if (sel == nullptr || sel->op != GGML_OP_TOP_K_MASK) {
+            continue;
+        }
+        for (int k = 1; k <= 4; ++k) {
+            for (ggml_tensor * t = sel->src[k]; t != nullptr; t = t->view_src) {
+                params->add_alloc_dep(params->user_data, t, fa);
+            }
+        }
+    }
     // the fused GDN convolution reads the new column while it writes the normalized q and k
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_gdn_conv_dec_match m;

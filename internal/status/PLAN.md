@@ -30,9 +30,9 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   fork's fattn-qsa-gcn (outside the working area - owner OK needed to read it).
 - [x] **P2c. f16 KV cache for Qwen4: adopted in BEST-SETTINGS (2026-12-16).** Engages fattn-dense-gcn. With MTP:
   prefill +3-5% at 18.5K, chat +2-7% (Q4_0 and Q8_0, both lane orders). Fleet adoption is the owner's call.
-- [ ] **P2d. Per-query sparse QSA attention (design: internal/notes/DESIGN-qsa-sparse-attention.md).** Est. ~+12-14%
-  prefill at 21K over the q4_0-KV baseline. Step 0: owner OK to read the CV fork's fattn-qsa-gcn (outside the
-  working area) - it may already solve the gather layout.
+- [ ] **P2d. Sparse QSA attention: ported and measured (2026-12-16), adoption pending.** GGML_CUDA_FA_QSA=1 (CV fork port,
+  fattn-qsa-gcn.cu): prefill 18.5K +8-10% over f16-KV dense, flat from 2K to 18.5K; numerically equivalent (KLD 0.019,
+  PPL ratio 1.003, same visible set). Next: MTP A/B on the BEST-SETTINGS configs, Q8_0, 32K+ contexts; then adopt.
 - [ ] **P3. Chunkwise-parallel GDN prefill.** Our GDN prefill kernels are token-sequential (~17% of fp32 peak,
   latency-bound). First: env switch forcing cparams.fused_gdn_ch=false to A/B the existing graph-level chunkwise
   builder (numerics reference + feasibility); then a fused chunkwise kernel with f16-dot intra-chunk products if
