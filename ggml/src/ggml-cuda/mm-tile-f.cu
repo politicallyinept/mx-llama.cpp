@@ -131,6 +131,12 @@ bool ggml_cuda_mm_tile_f_supported(const ggml_tensor * src0, const ggml_tensor *
     // 9 tokens 215 us, 256 tokens 290-340 us; this tile 15 / 105 us; crossover ~384 tokens). Opt-in.
     static const int f32_nmax = [] { const char * e = getenv("GGML_CUDA_MM_TILE_F_F32_NMAX"); return e ? atoi(e) : 0; }();
     const bool f32_mid = src0->type == GGML_TYPE_F32 && N > 8 && N <= f32_nmax && M <= 4096;
+    static const bool f32_trace = [] { const char * e = getenv("GGML_CUDA_MM_TILE_F_TRACE"); return e && atoi(e) != 0; }();
+    if (f32_trace && f32_mid && M > 64) {
+        fprintf(stderr, "[mm-tile-f f32] %s x %s -> %s: M=%lld N=%lld K=%lld nb01=%zu nb11=%zu nb1=%zu src0 op %s view %d\n",
+            src0->name, src1->name, dst->name, (long long) M, (long long) N, (long long) K, src0->nb[1], src1->nb[1], dst->nb[1],
+            ggml_op_name(src0->op), src0->view_src != nullptr);
+    }
     if ((N <= 8 && !small) || M < 2 || (!small && !f32_mid && M > (src0->type == GGML_TYPE_F32 ? 64 : 256)) || K % 4 != 0 || K > INT_MAX || M > INT_MAX || N > INT_MAX) {
         return false;
     }

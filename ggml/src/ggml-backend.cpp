@@ -261,10 +261,25 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
         return;
     }
 
+    static const bool free_dbg = getenv("GGML_BUFFER_FREE_DEBUG") != NULL;
+    if (free_dbg) {
+        fprintf(stderr, "[buffree] %s size %zu usage %d host %d\n", ggml_backend_buffer_name(buffer), buffer->size, (int) buffer->usage,
+            (int) ggml_backend_buffer_is_host(buffer));
+    }
+    const bool device_mem = !ggml_backend_buffer_is_host(buffer);
     if (buffer->iface.free_buffer != NULL) {
         buffer->iface.free_buffer(buffer);
     }
     delete buffer;
+    // Captured graphs (CUDA/HIP graphs, meta token graphs) replay on a uid match. A scheduler compute-buffer realloc
+    // can keep every hashed tensor address (the meta backend's tensor->data are offsets into its own buffer) while the
+    // device memory behind them moved, so a freed buffer must change the post-alloc uids (GGML_SCHED_STABLE_UID mixes
+    // the scratch generation in). Seen 2026-12-17: Qwen4 TP2, sparse QSA grew the compute buffer mid-prompt, and the
+    // next prompt replayed a capture into the freed buffer (GPU memory fault).
+    // (device buffers only: pinned host staging buffers come and go while serving and are never baked into a capture)
+    if (device_mem) {
+        ggml_scratch_gen_bump("backend buffer free");
+    }
 }
 
 size_t ggml_backend_buffer_get_size(ggml_backend_buffer_t buffer) {

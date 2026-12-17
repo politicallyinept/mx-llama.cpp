@@ -564,3 +564,21 @@ Cost check (kernel trace, 2K prompts, card 0): mm_ids_bounds_scatter 48.1 -> 52.
 check: one thread per token, ids in registers; chunks without repeats take the original single-pass loop), helper
 5.1 -> 5.4 us: ~0.2 ms per 2K prompt. Production numerics unchanged: KLD vs the pre-fix -ub 256 base at repeat level
 (max 6.5e-5), greedy output identical to the pre-fix server run.
+
+### 2026-12-17 02:40 - GPU memory fault found and fixed: captured graphs replayed into a freed compute buffer
+Symptom (D1 run, then reproduced on both card pairs): Qwen4 Q4_0 TP2 + MTP + sparse QSA + router NMAX at -c 12288:
+uni's 4 x 2K prompts, then 9K prompts - the second 9K prompt faults in its first kernels (rms_norm_f32, "Memory Fault
+Error"). Bisection (run/bis.sh + run/two9k.py, all at -c 12288): needs QSA, MTP, the 2K prompts first,
+LLAMA_SCHED_PER_SHAPE=2 and (by address layout) the router route; GGML_META_TG_CACHE=0, GGML_META_STC_EPOCH=1 and
+GGML_META_STC_VALIDATE=1 do not help; -c 20480 never showed it.
+Root cause (GGML_CUDA_MALLOC_TRACE=1, new): the fault address lies in a 491 MB compute buffer allocated during the 2K
+prompts and freed when sparse QSA first engaged in the first 9K prompt (its alloc-deps lengthen lifetimes: the
+scheduler grew the buffer +4 KB, twice). With GGML_SCHED_STABLE_UID=1 (production) the post-alloc uid hashes tensor
+addresses as the meta backend sees them - offsets into its own buffer - which did not change, so the next prompt's
+first chunk matched a capture made against the old buffer and replayed it. The scratch generation (mixed into that
+hash) is only bumped for pool frees.
+Fix (ggml-backend.cpp): ggml_backend_buffer_free bumps the scratch generation for device buffers (not pinned host
+staging, which comes and goes while serving): ~100 bumps per server run, each costing at most a re-capture.
+Verified: the failing sequence passes (two9k warm x2, uni at -c 12288); BEST-SETTINGS at -c 20480 unchanged (prefill
+2193 / 2220 / 2150, chat 117.3), greedy identical to the pre-fix run. Larger contexts reserve enough up front, which is
+why -c 20480 runs never hit it; any setting that grows the compute buffer mid-session could.

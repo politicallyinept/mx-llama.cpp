@@ -293,7 +293,30 @@ static int ggml_cuda_op_offload_min_batch() {
     return min_batch;
 }
 
+// GGML_CUDA_MALLOC_TRACE=1: log every device allocation and free made here (address, size) - for matching a GPU
+// memory-fault address to the buffer it belonged to
+static bool ggml_cuda_malloc_trace() {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_MALLOC_TRACE"); return e && atoi(e) != 0; }();
+    return on;
+}
+static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device);
 static cudaError_t ggml_cuda_device_malloc(void ** ptr, size_t size, int device) {
+    const cudaError_t err = ggml_cuda_device_malloc_impl(ptr, size, device);
+    if (ggml_cuda_malloc_trace()) {
+        fprintf(stderr, "[malloc-trace] dev %d alloc %p .. %p (%zu)%s\n", device, err == cudaSuccess ? *ptr : nullptr,
+            err == cudaSuccess ? (void *) ((char *) *ptr + size) : nullptr, size, err == cudaSuccess ? "" : " FAILED");
+    }
+    return err;
+}
+static cudaError_t ggml_cuda_traced_free(void * ptr) {
+    if (ggml_cuda_malloc_trace()) {
+        int dev = -1;
+        (void) cudaGetDevice(&dev);
+        fprintf(stderr, "[malloc-trace] dev %d free %p\n", dev, ptr);
+    }
+    return cudaFree(ptr);
+}
+static cudaError_t ggml_cuda_device_malloc_impl(void ** ptr, size_t size, int device) {
     ggml_cuda_set_device(device);
     cudaError_t err;
     if (ggml_cuda_unified_memory_enabled()) {
@@ -655,7 +678,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         for (int i = 0; i < MAX_BUFFERS; ++i) {
             ggml_cuda_buffer & b = buffer_pool[i];
             if (b.ptr != nullptr) {
-                CUDA_CHECK(cudaFree(b.ptr));
+                CUDA_CHECK(ggml_cuda_traced_free(b.ptr));
                 pool_size -= b.size;
                 b.ptr  = nullptr;
                 b.size = 0;
@@ -774,7 +797,7 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         }
         GGML_LOG_DEBUG(GGML_CUDA_NAME " buffer pool full, increase MAX_CUDA_BUFFERS\n");
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(ptr));
+        CUDA_CHECK(ggml_cuda_traced_free(ptr));
         pool_size -= size;
         ggml_scratch_gen_bump("cuda pool full");  // see clear_pool
         invalidate_cuda_graphs();
@@ -985,7 +1008,7 @@ struct ggml_cuda_pool_debug : public ggml_cuda_pool {
 
     void free(void * ptr, size_t size) override {
         ggml_cuda_set_device(device);
-        CUDA_CHECK(cudaFree(ptr));
+        CUDA_CHECK(ggml_cuda_traced_free(ptr));
         pool_size -= size;
     }
 };
@@ -1171,7 +1194,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
                 CUBLAS_CHECK(cublasDestroy(cublas_handles[i][j]));
             }
             if (cublas_workspaces[i][j] != nullptr) {
-                CUDA_CHECK(cudaFree(cublas_workspaces[i][j]));
+                CUDA_CHECK(ggml_cuda_traced_free(cublas_workspaces[i][j]));
             }
         }
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
@@ -1196,7 +1219,7 @@ struct ggml_backend_cuda_buffer_context {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        CUDA_CHECK(cudaFree(dev_ptr));
+        CUDA_CHECK(ggml_cuda_traced_free(dev_ptr));
     }
 };
 
@@ -1654,7 +1677,7 @@ struct ggml_backend_cuda_comm_context {
     static void xfer_staging_free_buffers(std::vector<xfer_staging_buffer> & buffers) {
         for (xfer_staging_buffer & buffer : buffers) {
             if (buffer.ptr != nullptr) {
-                CUDA_CHECK(cudaFree(buffer.ptr));
+                CUDA_CHECK(ggml_cuda_traced_free(buffer.ptr));
             }
         }
         buffers.clear();
@@ -1671,7 +1694,7 @@ struct ggml_backend_cuda_comm_context {
                     CUDA_CHECK(cudaEventDestroy(slot.done));
                 }
                 if (slot.ptr != nullptr) {
-                    CUDA_CHECK(cudaFree(slot.ptr));
+                    CUDA_CHECK(ggml_cuda_traced_free(slot.ptr));
                 }
             }
             if (i < xfer_staging_free.size()) {
