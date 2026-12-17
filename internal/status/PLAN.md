@@ -17,11 +17,13 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 
 ## Goals (realigned with the owner 2026-12-17)
 Where we stand (BEST-SETTINGS fleet section) vs the other MI50 engines (published or measured here):
-| | ours | best other | gap |
+| | ours | others | gap |
 |---|---|---|---|
-| Qwen4 prefill 2K / 18.5K, 2 cards | ~2260 / ~2260 (Q4_0) | Quartz 2868 / 2931 (Q8_0) | ~25% |
-| Qwen4 decode / chat, 2 cards | plain ~105, chat ~117 (MTP) | Quartz decode 227, chat 226 (Q8_0) | ~2x |
-| Flash-Next prefill / decode, 4 cards | 2208 / 84 plain, chat ~101 (MTP) | Llaminar 2471 / 149 plain, 201-221 MTP | ~1.1x / ~1.8-2x |
+| Qwen4 prefill 2K / ~18K, 2 cards | ~2260 / ~2260 (Q4_0, MTP on) | llmx 3139 / 2736 (Q8_0, no drafter); Quartz 2868 / 2931 (Q8_0) | ~20-28% |
+| Qwen4 plain decode, 2 cards | ~105 (Q4_0) | llmx 136 (Q8_0), Quartz 227 (Q8_0) | 1.3x / 2.2x |
+| Qwen4 chat with drafter, 2 cards | ~117 (MTP) | Quartz 226 | ~1.9x |
+| Flash-Next, 4 cards | Q4_0: plain decode 84, MTP prefill ~1770 / chat ~101 | llmx UD-Q4_K_XL: prefill 2208, decode 84; Llaminar UD-Q4_K_XL: prefill 2471, decode 149 plain / 201-221 MTP | decode ~1.8-2x vs Llaminar |
+(A Q8_0 plain run of ours is needed for a like-for-like Qwen4 comparison with llmx and Quartz.)
 Both decode leaders run persistent or per-layer cooperative megakernels with captured graphs (Quartz: one kernel per
 card per token/round; Llaminar: per-layer megakernels). Our decode step is ~1400 small kernels per token and one card
 is barely slower than two (D1), so the decode gap is launch/latency structure, not bandwidth.

@@ -69,12 +69,12 @@ the chat set's lane spread; the old 121 was at -c 8192).
   alone. Lane-to-lane spread is about +-2%.
 
 ## Reference targets (other MI50 engines; checked 2026-12-17)
-| model | Quartz (a12f198, measured here 2026-12-14) | others (their published numbers) |
-|---|---|---|
-| 27B Q8_0, 2 cards | prefill 688 / 725 / 702, decode 120.6, chat 96.0 | AlwaysLearning llama.cpp fork + DFlash2: 75 avg, 482 pp @20K |
-| Qwen4-35B-A3B Q8_0, 2 cards | prefill 2868 / 2736 / 2931, decode 227.2, chat 225.8 | llmx 0.3.0 (local copy, no public repo found): prefill 3139 @2K, decode 136; sixvolts furnace, 1 card UD-Q4_K_XL: pp512 1119, tg 77.8, MTP 102 |
-| Flash-Next UD-Q4_K_XL, 4 cards | not supported | Llaminar 2026-12-15.1: prefill 2471 (437 tok), decode 148.7, dynamic MTP 201.5 prose / 220.5 code |
-Our numbers for comparison: Flash-Next UD-Q4_K_XL plain prefill 2208 @2K, decode 84; Qwen4 see the fleet section.
+| model | Quartz (a12f198, measured here 2026-12-14) | llmx (mxxm-t/llmx, published; main 273be7ac 2026-12-17) | Llaminar (2026-12-15.1, published) |
+|---|---|---|---|
+| 27B Q8_0, 2 cards | prefill 688 / 725 / 702, decode 120.6, chat 96.0 | - | - |
+| Qwen4-35B-A3B, 2 cards | Q8_0: prefill 2868 / 2736 / 2931, decode 227.2, chat 225.8 | Q8_0, no drafter: prefill 3139 @2K / 2736 @17K, decode 136 / 135; Q4_K_M @1.5K: prefill ~2390-2447, decode ~112-114 | - |
+| Flash-Next, 4 cards | not supported | UD-Q4_K_XL, tensor group of 4, no drafter: prefill 2208 @2K / 1771 @17K, decode 84 | UD-Q4_K_XL TP4: prefill 2471 (437 tok), decode 148.7, dynamic MTP 201.5 prose / 220.5 code |
+Ours: Qwen4 Q4_0 see the fleet section (plain decode ~105); Flash-Next Q4_0 plain decode 84.3, with MTP prefill ~1770 / chat ~101.
 Our gaps and their causes are tracked as open TODOs in internal/status/PLAN.md.
 
 ## Settings shared by every MTP config below ("new stack")
