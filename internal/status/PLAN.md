@@ -66,6 +66,9 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   compact + gather kernels eat it (632 -> 626): neutral, off. Remaining idea: picks-based list + kv_rows reads (~4% max).
   Old note: 129 -> 74 t/s from 2K to 18.5K (Quartz 227 -> 200, llmx flat ~135). Check
   whether verify/draft use the QSA index at depth. Shares the profiling of P2.
+  2026-12-17: tried the sparse QSA prefill kernels at decode widths (GGML_CUDA_FA_QSA_MIN_T=1): inconclusive - the
+  depth probe re-prefills 20K each request (recurrent cache not reused), so its t/s is prefill-dominated (7.9 vs 8.0);
+  greedy differs, acceptance noisy. Needs a decode-only at-depth harness (one long request with many output tokens).
 - [ ] **D3. Qwen4 + DFlash2 drafter.** Needs a Qwen4 DFlash2 GGUF (owner decision: download), then A/B vs MTP.
 - [x] **D4. 27B round fusion: scoped (2026-12-17) - out of scope for this tree.** Quartz's decode is one persistent
   kernel per card that runs the whole model for the round's rows and verifies drafts on the device, synchronizing its
