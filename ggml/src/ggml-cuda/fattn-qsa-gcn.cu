@@ -335,8 +335,10 @@ static __global__ void __launch_bounds__(NT, 2) qsa_attn(
         const unsigned k_nb1, const unsigned k_nb2, const unsigned v_nb1, const unsigned v_nb2,
         const int32_t * __restrict__ list, const uint2 * __restrict__ mval, const int32_t * __restrict__ count, const int cap,
         const int T, const int Hq, const int n_kvh, const int nseg,
-        float * __restrict__ dst, float * __restrict__ part, float2 * __restrict__ meta) {
+        float * __restrict__ dst, float * __restrict__ part, float2 * __restrict__ meta, const int gr) {
 #if QSA_DEVICE
+    // G = the block's head layout (a multiple of 4); gr = the real query heads per KV head (gr <= G): padded rows
+    // stage a real head's Q (finite, discarded) and are never written to dst
     constexpr int R = TQ*G;      // rows per block: TQ tokens x G heads
     constexpr int HPL = G/4;     // heads per 16-lane group (CV: G = 12 -> 3; ours: G = 8 -> 2)
     static_assert(G % 4 == 0 && R*8 <= 2*NT, "qsa_attn geometry");
@@ -389,8 +391,8 @@ static __global__ void __launch_bounds__(NT, 2) qsa_attn(
     // to whole groups, so no clamp
     const int qo = tid & 7;
     const int qr0 = tid >> 3, qr1 = (tid + NT) >> 3;
-    const unsigned qoff0 = (unsigned) (((t0 + qr0/G)*Hq + hk*G + qr0%G)*D + qo*8);
-    const unsigned qoff1 = tid + NT < R*8 ? (unsigned) (((t0 + qr1/G)*Hq + hk*G + qr1%G)*D + qo*8) : 0u;
+    const unsigned qoff0 = qr0 < R ? (unsigned) (((t0 + qr0/G)*Hq + hk*gr + min(qr0%G, gr - 1))*D + qo*8) : 0u;
+    const unsigned qoff1 = tid + NT < R*8 ? (unsigned) (((t0 + qr1/G)*Hq + hk*gr + min(qr1%G, gr - 1))*D + qo*8) : 0u;
     // K staging: cells kc and kc + 32, 16-B piece ko of the 128-B quarter row
     const int kc = tid >> 3, ko = tid & 7;
     // V staging: cell pair pr of the 16-cell stage, 16-B piece dc of the 512-B row
@@ -442,7 +444,10 @@ static __global__ void __launch_bounds__(NT, 2) qsa_attn(
         for (int qd = 0; qd < D/DS; ++qd) {
             const uint4 ka = *(const uint4 *) (Kc + (sKo[kc]      + (unsigned) (qd*DS*2 + ko*16)));
             const uint4 kb = *(const uint4 *) (Kc + (sKo[kc + 32] + (unsigned) (qd*DS*2 + ko*16)));
-            const uint4 qa = *(const uint4 *) (q16 + (qoff0 + (unsigned) (qd*DS)));
+            uint4 qa = make_uint4(0, 0, 0, 0);
+            if (qr0 < R) { // R = 16 (G = 4) uses half the threads for Q staging
+                qa = *(const uint4 *) (q16 + (qoff0 + (unsigned) (qd*DS)));
+            }
             uint4 qb = make_uint4(0, 0, 0, 0);
             if (tid + NT < R*8) {
                 qb = *(const uint4 *) (q16 + (qoff1 + (unsigned) (qd*DS)));
@@ -450,7 +455,9 @@ static __global__ void __launch_bounds__(NT, 2) qsa_attn(
             lds_barrier(); // the previous readers of sKV / sQ are done
             *(uint4 *) &sKV[kc*KP + ko*4]        = ka;
             *(uint4 *) &sKV[(kc + 32)*KP + ko*4] = kb;
-            *(uint4 *) &sQ[qr0*KP + qo*4]        = qa;
+            if (qr0 < R) {
+                *(uint4 *) &sQ[qr0*KP + qo*4] = qa;
+            }
             if (tid + NT < R*8) {
                 *(uint4 *) &sQ[qr1*KP + qo*4] = qb;
             }
@@ -581,9 +588,12 @@ static __global__ void __launch_bounds__(NT, 2) qsa_attn(
         if (nseg == 1) {
 #pragma unroll
             for (int h = 0; h < G; ++h) {
+                if (h >= gr) {
+                    continue;
+                }
                 const float lsum = sL[w*G + h];
                 const float inv  = lsum > 0.0f ? 1.0f/lsum : 0.0f;
-                *(float4 *) &dst[((size_t) t*Hq + hk*G + h)*D + 4*l] = make_float4(O[h][0]*inv, O[h][1]*inv, O[h][2]*inv, O[h][3]*inv);
+                *(float4 *) &dst[((size_t) t*Hq + hk*gr + h)*D + 4*l] = make_float4(O[h][0]*inv, O[h][1]*inv, O[h][2]*inv, O[h][3]*inv);
             }
         } else {
             float * pt = part + pm*R*D;
@@ -610,7 +620,7 @@ static __global__ void __launch_bounds__(NT, 2) qsa_attn(
 template <int G>
 static __global__ void __launch_bounds__(NT) qsa_combine(
         const float * __restrict__ part, const float2 * __restrict__ meta, float * __restrict__ dst,
-        const int nrows, const int Hq, const int n_kvh, const int nseg) {
+        const int nrows, const int Hq, const int n_kvh, const int nseg, const int gr) {
 #if QSA_DEVICE
     constexpr int R = TQ*G;
     const int r = __builtin_amdgcn_readfirstlane(blockIdx.x*(NT/64) + (threadIdx.x >> 6));
@@ -619,8 +629,8 @@ static __global__ void __launch_bounds__(NT) qsa_combine(
         return;
     }
     const int t = r / Hq, hq = r - t*Hq;
-    const int g = t / TQ, hk = hq / G;
-    const int row = (t % TQ)*G + (hq - hk*G);
+    const int g = t / TQ, hk = hq / gr;
+    const int row = (t % TQ)*G + (hq - hk*gr);
     const size_t b = (size_t) (g*n_kvh + hk)*nseg;
     const float2 * mp = meta + b*R + row;
     const float4 * pp = (const float4 *) (part + (b*R + row)*D) + l;
@@ -719,13 +729,13 @@ static void launch_build(const params & p, hipStream_t st) {
 template <int G>
 static void launch_attn(const params & p, hipStream_t st) {
     qsa_attn<G><<<dim3(n_groups(p.T), p.n_kvh, p.nseg), NT, 0, st>>>(p.q16, p.K, p.V, p.k_nb1, p.k_nb2, p.v_nb1, p.v_nb2,
-        p.list, p.mval, p.count, p.cap, p.T, p.Hq, p.n_kvh, p.nseg, p.dst, p.part, p.meta);
+        p.list, p.mval, p.count, p.cap, p.T, p.Hq, p.n_kvh, p.nseg, p.dst, p.part, p.meta, p.Hq/p.n_kvh);
 }
 template <int G>
 static void launch_combine(const params & p, hipStream_t st) {
     if (p.nseg > 1) {
         const int nrows = p.T*p.Hq;
-        qsa_combine<G><<<(nrows + NT/64 - 1)/(NT/64), NT, 0, st>>>(p.part, p.meta, p.dst, nrows, p.Hq, p.n_kvh, p.nseg);
+        qsa_combine<G><<<(nrows + NT/64 - 1)/(NT/64), NT, 0, st>>>(p.part, p.meta, p.dst, nrows, p.Hq, p.n_kvh, p.nseg, p.Hq/p.n_kvh);
     }
 }
 template <int G>
@@ -806,8 +816,10 @@ static const char * qsa_unsupported(const ggml_tensor * fa, const int min_t, con
         return "K/V type/shape (needs f16 K/V, head size 256)";
     }
     const int64_t G = K->ne[2] > 0 ? Q->ne[2]/K->ne[2] : 0;
-    if (Q->ne[2] != G*K->ne[2] || (G != 8 && G != 12)) {
-        return "GQA ratio (8 or 12)";
+    if (Q->ne[2] != G*K->ne[2] || G < 3 || G > 12) {
+        static thread_local char buf[96];
+        snprintf(buf, sizeof(buf), "GQA ratio (3..12 supported): Q heads %lld, K heads %lld", (long long) Q->ne[2], (long long) K->ne[2]);
+        return buf;
     }
     if (K->nb[0] != sizeof(half) || V->nb[0] != sizeof(half) || (K->nb[1] | K->nb[2] | V->nb[1] | V->nb[2]) % 16 != 0 ||
             ((uintptr_t) K->data | (uintptr_t) V->data) % 16 != 0) {
@@ -863,7 +875,8 @@ bool ggml_cuda_flash_attn_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * fa)
     }
     const ggml_tensor * Q = fa->src[0], * K = fa->src[1], * V = fa->src[2], * sel = qsa_sel_of(fa);
     const ggml_tensor * top_k = sel->src[1], * score = sel->src[2], * blocks = sel->src[3], * extra = sel->src[4];
-    const int G = (int) (Q->ne[2]/K->ne[2]);
+    const int gq = (int) (Q->ne[2]/K->ne[2]);
+    const int G  = gq <= 4 ? 4 : gq <= 8 ? 8 : 12; // the block layout (multiple of 4); the real ratio is p.Hq/p.n_kvh
     cudaStream_t st = ctx.stream();
 
     const int T      = (int) Q->ne[1];
@@ -923,7 +936,9 @@ bool ggml_cuda_flash_attn_qsa(ggml_backend_cuda_context & ctx, ggml_tensor * fa)
     p.part  = part.ptr;
     p.meta  = meta.ptr;
 
-    if (G == 8) {
+    if (G == 4) {
+        qsa::launch<4>(p, st);
+    } else if (G == 8) {
         qsa::launch<8>(p, st);
     } else {
         qsa::launch<12>(p, st);

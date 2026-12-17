@@ -1,6 +1,6 @@
 # Best known settings per model (4x MI50, gfx906)
 
-**Last updated:** 2026-12-16 22:55 (US Pacific)
+**Last updated:** 2026-12-16 23:45 (US Pacific)
 **Measured at code state:** `962f2f39b` on INT4-noquant for the base entries; the "prompt-tail" additions (Qwen4,
 Flash-Next) were measured at `977d0743a`; the 8-bit allreduce wire at the commit that added this line. Owner priority: **prefill at depth** (long prompts) over decode.
 **Details and history:** `internal/notes/decode-latency-20261211.md` (all A/B tables, rejected options, root causes).
@@ -108,6 +108,8 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
   measured). The preset carries `LLAMA_PLE_SHARD=1`: the PLE table is staged through host RAM once at load (lowest
   free RAM ~11 GB during load), so a host-RAM guard above that needs relaxing for this load.
 - Result: **2K 126.4, chat 102.4, chat t0.7 96.6**, acceptance 3098/4661. Plain decode: 84.3 / 92.4.
+- **Sparse QSA attention (adopted 2026-12-16):** add `GGML_CUDA_FA_QSA=1` (KV cache stays the default f16): prefill
+  18.5K +3.5% (1725 -> 1784-1787 with MTP + prompt tail), 2K / 9K / chat unchanged; numerically equivalent (KLD 0.016).
 - **Prompt-tail addition (owner choice: prefill at depth):** add `LLAMA_MTP_KV_ONLY_CHUNKS=1 LLAMA_MTP_PREFILL_TAIL=2048`
   (at -c 20480: prefill 2K/9K/18.5K 1590/1600/1478 MTP default -> 1653/1691/1721, i.e. 18.5K equal to MTP off
   (1708); acceptance 0.742 -> 0.702; chat 95.5 -> 101.1).

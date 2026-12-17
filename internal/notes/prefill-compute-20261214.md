@@ -384,3 +384,22 @@ build-rccl at 0ea83a7c7 (preset token split, RCCL), f16 KV, MTP depth 2 newweigh
 Long context, no MTP (run/longprobe.py, -c 40960), 35116-token prompt, two runs: sparse 2176 / 2255 vs dense
 1795 / 1854 t/s = **+21-22%** (sparse prefill at 35K is still at its 2K rate; dense falls 10%+).
 Adopted in BEST-SETTINGS (GGML_CUDA_FA_QSA=1 with f16 KV) for Qwen4 Q4_0 and Q8_0.
+
+### 2026-12-16 23:45 - sparse QSA attention on Flash-Next (qwen4exp, 4 cards): +3.5% at 18.5K
+Flash-Next has 24 query / 2 KV heads, but under the 4-card split each card holds 6 query heads and BOTH KV heads, so the
+per-card ratio is 3 (first run: every call fell back on "GQA ratio"). The kernel now pads the head layout to a multiple
+of 4 (real ratio gr runtime, layout G in {4, 8, 12}; padded rows stage a real head's Q and are never written) and
+guards the first Q-staging piece for R = 16 rows. qsa_attn<4>: 82 VGPRs, 0 spills. Qwen4 (G = 8) regression after
+the change: KLD vs dense 0.019205 / same top 95.406% - identical to before.
+Correctness (Flash-Next Q4_0, -c 8192, 8 chunks, f16 KV): engaged on every call at n_kv 4096/6144/8192 on all 4 cards;
+PPL ratio 1.0001 +- 0.0013, KLD 0.0162, same top 94.8% (same class as Qwen4).
+Speed (BEST-SETTINGS Flash-Next config with MTP + prompt tail, sequential off/on/on/off):
+| | prefill 2K / 9K / 18.5K | chat | acceptance |
+|---|---|---|---|
+| dense 1 | 1656 / 1696 / 1725 | 101.6 | 0.733 |
+| sparse 1 | 1662 / 1694 / 1787 | 101.3 | 0.730 |
+| sparse 2 | 1656 / 1693 / 1784 | 101.5 | 0.705 |
+| dense 2 | 1654 / 1695 / 1725 | 101.6 | (see log) |
+=> 2K and 9K unchanged, **18.5K +3.5%**, chat unchanged. Smaller than Qwen4 because attention is a smaller share of
+Flash-Next prefill (4-card split, larger model, prompt-tail already flattening MTP's cost) and the padded layout
+wastes 25% of the attention rows; it should grow at longer contexts. rocm_err 0, no wedges.
