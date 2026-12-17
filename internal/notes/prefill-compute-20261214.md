@@ -463,3 +463,15 @@ LLAMA_MTP_PREFILL_TAIL=2048). 2K prompts (2048-token chunk + 9-token tail chunk)
   2048-token target chunk ~7 ms (30 layers, MTP-only: recurrent-state snapshot copies for draft rollback, which a
   prompt chunk never needs - skipping them would save ~7 ms, <1%); the rest is host-side gaps around the drafter pass.
 Decision: P6 mostly closed; the snapshot skip is a small optional item.
+
+### 2026-12-17 01:10 - LLAMA_MTP_EH_2D on Flash-Next: +6.5-7% prefill at 2K/9K, adopted
+Flash-Next Q4_0, 4 cards, BEST-SETTINGS (MTP + prompt tail + sparse QSA), build-rccl, sequential off/on/on/off (run/fneh.sh):
+| | prefill 2K / 9K / 18.5K | chat | acceptance |
+|---|---|---|---|
+| off 1 | 1659 / 1698 / 1789 | 101.6 | 0.706 |
+| EH_2D 1 | 1774 / 1812 / 1800 | 101.0 | 0.717 |
+| EH_2D 2 | 1767 / 1815 / 1803 | 101.3 | 0.701 |
+| off 2 | 1661 / 1694 / 1787 | 102.1 | 0.726 |
+=> **2K +6.6%, 9K +6.9%**, 18.5K +0.7% (the prompt tail already limits the drafter's catch-up to the last 2K tokens, so
+the saving is a fixed amount per prompt); chat and acceptance unchanged; greedy outputs of all four runs identical;
+rocm_err 0. Larger than on Qwen4 (+3-4%): Flash-Next's drafter projections are larger.
