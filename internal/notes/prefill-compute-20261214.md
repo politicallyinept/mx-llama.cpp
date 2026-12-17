@@ -452,3 +452,14 @@ A/B (BEST-SETTINGS Qwen4 Q4_0 + MTP, both lane orders; greedy outputs identical 
   BEST-SETTINGS for Qwen4 (LLAMA_MTP_EH_2D=1); Flash-Next uses the same graph (qwen4exp) - not separately measured.
 Remaining MTP prefill overhead after the fix: ~45 ms per 2K prompt, mostly the drafter layer's own GEMMs over the prompt
 (KV for the drafter's attention plus its MoE) - candidates: KV-only processing for all rows but the last few.
+
+### 2026-12-17 00:25 - P6 remainder: what MTP still costs in prefill (full documented config)
+Config: BEST-SETTINGS Qwen4 Q4_0 + LLAMA_MTP_EH_2D=1 + the prompt-tail addition (LLAMA_MTP_KV_ONLY_CHUNKS=1
+LLAMA_MTP_PREFILL_TAIL=2048). 2K prompts (2048-token chunk + 9-token tail chunk).
+- Wall (server prompt eval): 0.914-0.926 s vs 0.877 s without MTP: **~36-46 ms (~4-5%)** - was ~118 ms (~13%) before
+  EH_2D with the plain config.
+- Kernel time 813.6 vs 791.6 ms per prompt (+22): the drafter's KV-only pass between target chunks ~13 ms (5 GEMMs:
+  its K/V and hc projections over the prompt - needed); per-GDN-layer concat_non_cont + cpy_scalar_transpose in the
+  2048-token target chunk ~7 ms (30 layers, MTP-only: recurrent-state snapshot copies for draft rollback, which a
+  prompt chunk never needs - skipping them would save ~7 ms, <1%); the rest is host-side gaps around the drafter pass.
+Decision: P6 mostly closed; the snapshot skip is a small optional item.

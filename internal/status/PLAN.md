@@ -48,7 +48,8 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
 - [ ] **P6. MTP prefill cost - first fix adopted (2026-12-17).** The drafter's input projections ran as per-token mat-vecs
   during prompt catch-up (3D operands); LLAMA_MTP_EH_2D=1 runs them as GEMMs: MTP prefill overhead 75 -> 45 ms per 2K
   prompt, prefill +3-4% with MTP, acceptance unchanged. Remaining ~45 ms: the drafter layer's own GEMMs over the prompt
-  (KV-only for all rows but the last few is the next candidate). LLAMA_MTP_KV_ONLY_CHUNKS + PREFILL_TAIL cover long prompts.
+  With KV_ONLY_CHUNKS + PREFILL_TAIL too, MTP costs ~36-46 ms per 2K prompt (~4-5%, was ~13%): drafter KV pass ~13 ms
+  (needed), GDN snapshot copies in prompt chunks ~7 ms (skippable, <1%), host gaps. Mostly closed.
 - [x] **Cross-card sums: closed on this platform (2026-12-15/16).** Qwen4 compute is on par with Quartz; the gap is
   the TP sums. Results: q8 push wire +8-9% (adopted); PUSHEV exact but neutral; overlap Steps 1/2 neutral/negative;
   fused-epilogue FUSED=2 exact but -15% (SM remote writes too slow); PULL wedged a GPU pair; copy-engine D2D
