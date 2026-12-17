@@ -634,3 +634,22 @@ netted ~0 because AR(B) was never hidden (the next subgraph joined on it).
   (no split-K) 2335/2286/2028 and 2345/2298/2054 vs base 2358/2314/2057 and 2342/2304/2049: neutral.
   + GGML_CUDA_AR_P2P_LARGE_BLOCKS=16: 2270/2232/1996 and 2258/2215/1983: -3%. Both rejected; the profile-level
   differences above (single profiled run each) were within run-to-run noise.
+
+## 2026-12-17 - D1: Qwen4 base decode gap - one card decodes almost as fast as two
+Qwen4 Q4_0, BEST-SETTINGS env (incl. router NMAX), f16 KV, -c 12288, build-rccl. Plain decode = 256 tokens after a
+short prompt (run/basedec.py, server timings); MTP = uni 2K/9K + chat. Two rounds with the cards swapped (run/d1tp1.sh):
+| | plain decode t/s | MTP 2K prefill / decode | MTP 9K prefill / decode | MTP chat |
+|---|---|---|---|---|
+| 1 card (ROCm0 / ROCm3) | 99.5-101.5 / 102.0-103.1 | 1665 / 132, 1664 / 124 | 1611 / 124, 1613 / 125 | 105.4 / 107.2 |
+| TP2 (ROCm2,3 / ROCm0,1) | 103.5-105.7 / 105.9-107.5 | 2177 / 155, 2165 / 138 | 2206 / 141 | 114.8 |
+(The second TP2 MTP lane hit the compute-buffer replay fault fixed the same day, see the prefill notes.)
+- TP2 buys only ~4-5% plain decode and ~8% MTP chat over one card (prefill +30%). At ~1.7 GB of active weights per
+  token, 10 ms per token is ~170 GB/s effective: the step is bound by kernel count and latency, not bandwidth and not
+  mainly by the allreduce (one card has none and is barely slower).
+- Plain-decode profile (TP2, rocprofv3, card 0, 256 tokens): 1433 kernels per token. Per token: mat-vecs 372 launches,
+  allreduce kernels 80 (2.7 ms traced, mostly waiting on the peer), quantize_q8_1 243 (0.9 ms traced; most are distinct
+  activations - the q8_1 cache already shares identical ones), hc ops ~160, norms/adds/GLUs ~300. Traced 12.8 ms vs
+  9.5 ms untraced; as recorded above for the 27B, small-kernel fusions recover far less than rocprof suggests.
+- llmx's ~119 t/s plain decode (published figure) vs our ~105: the gap is per-step overhead. Closing it needs far fewer
+  launches per token - a persistent per-layer or whole-step decode kernel as Quartz does (see D4) - not more tuning of
+  individual kernels. D1 closed as analysed; no cheap lever found.

@@ -38,20 +38,17 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   removed upstream (ccd360f06); the in-tree chunkwise kernel needs MMA hardware. Production colthread is 6.5% of kernel
   time at ~18% fp32 peak; chunkwise needs ~2.75x the FLOPs and >50% fp32 peak to break even (f16 state would be
   needed to win; upstream splits it into bf16 hi + lo for accuracy). Best case ~1.5%, not worth a kernel.
-- [ ] **P4. GEMM efficiency, deep-K shapes.** 2026-12-16 counters put M=6144/K=2048 (qkv) at ~38% and K=8192 (expert
-  down) at ~47% of int8 peak, vs ~96% at K=256; qkv is the single largest time block (~155 ms per 2K prompt).
-  Measured 2026-12-16: G3_MINB=2 -5-7% and STEPPIPE -7-8% - occupancy (3 blocks/CU, <= 84 VGPRs) is worth more than
-  either; any new idea must keep it. Untested ideas that fit: LDS double-buffer within the budget, smaller-K-step
-  tiling for the qkv shape, a different M/N tile for M=6144.
+- [ ] **P4. GEMM efficiency, deep-K shapes - scoped 2026-12-17, needs a dedicated redesign (owner decision).** The
+  Q4_0 GEMM's K loop is LDS-bandwidth-bound by construction (512 dot4 vs ~592 LDS cycles per K step); more reuse per
+  LDS byte needs a bigger per-thread tile, which must still fit 84 VGPRs / 3 blocks per CU (MINB=2 and STEPPIPE were
+  -5-8%). Multi-day kernel project; details in the prefill notes (2026-12-17 02:55).
 - [x] **P5. MoE routing (2026-12-17): router GEMM fixed for 9-384 tokens, fusion not worth it.** Route/count/scatter
   kernels are only ~1% of kernel time. The F32 router GEMM went to rocBLAS, 3-15x slow at 9-384 tokens:
   GGML_CUDA_MM_TILE_F_F32_NMAX=384 (mm_tile_f) adopted, +0.6-1.7% at 2K. Open: the full 2048-token router GEMM (rocBLAS
   ~3.6 TFLOP/s, ~2% of kernel time) - a tuned fp32 GEMM for M=256 K=2048 could save ~1%.
-- [ ] **P6. MTP prefill cost - first fix adopted (2026-12-17).** The drafter's input projections ran as per-token mat-vecs
-  during prompt catch-up (3D operands); LLAMA_MTP_EH_2D=1 runs them as GEMMs: MTP prefill overhead 75 -> 45 ms per 2K
-  prompt, prefill +3-4% with MTP, acceptance unchanged. Remaining ~45 ms: the drafter layer's own GEMMs over the prompt
-  With KV_ONLY_CHUNKS + PREFILL_TAIL too, MTP costs ~36-46 ms per 2K prompt (~4-5%, was ~13%): drafter KV pass ~13 ms
-  (needed), GDN snapshot copies in prompt chunks ~7 ms (skippable, <1%), host gaps. Mostly closed.
+- [x] **P6. MTP prefill cost (2026-12-17).** LLAMA_MTP_EH_2D=1 (drafter projections as GEMMs, +3-4% with MTP) and
+  LLAMA_CONV_STRIDED=1 (no transposed conv copy per GDN layer, +0.5-1%) adopted. Remaining MTP prefill overhead is the
+  drafter's own KV pass (~13 ms per 2K prompt, needed) and host gaps.
 - [x] **Cross-card sums: closed on this platform (2026-12-15/16).** Qwen4 compute is on par with Quartz; the gap is
   the TP sums. Results: q8 push wire +8-9% (adopted); PUSHEV exact but neutral; overlap Steps 1/2 neutral/negative;
   fused-epilogue FUSED=2 exact but -15% (SM remote writes too slow); PULL wedged a GPU pair; copy-engine D2D
@@ -59,8 +56,10 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   a new transport idea that uses SM-kernel remote writes only.
 
 ### Decode
-- [ ] **D1. Qwen4 base decode gap.** Our Qwen4 MTP chat (~111-121 t/s) ~ llmx's plain decode (~119). Profile a plain
-  decode step (experts, router, allreduce) and close the base gap.
+- [x] **D1. Qwen4 base decode gap - analysed (2026-12-17).** One card decodes ~100 t/s, TP2 ~105 (MTP chat 106 vs
+  115): the step is bound by ~1400 small kernels per token (~170 GB/s effective), not bandwidth or the allreduce.
+  llmx's ~119 needs far fewer launches per token (persistent per-layer/whole-step decode kernel, see D4); no cheap
+  lever. Details: notes/decode-latency-20261211.md (2026-12-17).
 - [ ] **D2. Qwen4 long-context decode - profiled 2026-12-16.** Growth per token 2K -> 20K: dense decode attention +322 us,
   QSA top-k +310 us (fixed: one block per row at decode widths, 359 -> 218 us, exact), all-reduce +153, indexer +79.
   CV's sparse decode attention ported (GGML_CUDA_FA_SPARSE_GCN=1): attention kernel 381 -> 174 us/token at 20K but the
@@ -79,10 +78,11 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   noise floor of ~0.027 for ANY numeric change (ubatch split, summation order, 8-bit wire), with or without TP and with
   no PPL change; the dense 27B shows 0.0005. Likely near-tie router flips (MoE property). Not making kernels
   batch-invariant; method change: gate Qwen4 kernel changes on greedy identity + PPL ratio, KLD only above ~0.03.
-- [ ] **C2. Kernel differential tests at unaligned shapes** (M/N edges, partial tiles) before PPL gates; PPL on
-  aligned 2048 batches misses boundary and precision faults.
-- [ ] **C3. Absolute-baseline sanity check** before accepting any A/B delta (the STEPPIPE result came from a broken
-  build), and a second, differently shaped test prompt.
+- [x] **C2. Kernel differential tests (2026-12-17).** test-backend-ops with the Qwen4 preset kernels: MUL_MAT,
+  FLASH_ATTN_EXT, TOP_K, ARGSORT, GATED_DELTA_NET, SSM_CONV, RMS_NORM, SOFT_MAX all pass; MUL_MAT_ID found a real bug
+  (repeated expert ids -> GPU memory fault in our MoE id helper), fixed, 1108/1108. Rerun run/tbo.sh after kernel work.
+- [x] **C3. Absolute baseline + second prompt (2026-12-17).** run/uni.py UNI_PREFILL_FLOOR (absolute floor check)
+  and UNI_SHAPE=code (source-code prompts at 1.5K / 6K / 13K); used for the strided-conv A/B.
 
 ## Queued
 - **taskL4 Q8_0 DFlash2 chat entry live load test** on build 13380 — QUEUED (separate GPU

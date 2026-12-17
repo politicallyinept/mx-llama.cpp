@@ -1345,7 +1345,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
     ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il, /* keep_snapshots = */ true);
+            conv_kernel_size - 1, conv_channels, il, /* keep_snapshots = */ true, /* strided = */ true);
 
     // mtp-gdn-k1: under MTP verify the ring holds K = n_rs_seq + 1 snapshot rows per sequence (n_rs > n_seqs,
     // impossible without n_rs_seq > 0). Split the state gather: the GDN reads its row through s_copy_main (the
@@ -1645,11 +1645,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_conv_state_at(
         int64_t              state_cols,
         int64_t              channels,
         int                  il,
-        bool                 keep_snapshots) {
+        bool                 keep_snapshots,
+        bool                 strided) {
     const auto * mctx_cur = inp->mctx;
 
     if (cparams.rs_replay) {
-        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il);
+        return build_conv_state_replay(inp, conv_states_all, x, state_cols, channels, il, nullptr, 0, strided);
     }
     const int64_t n_seqs    = ubatch.n_seqs;
     const int64_t row_total = conv_states_all->ne[0];

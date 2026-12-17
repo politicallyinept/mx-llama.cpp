@@ -85,6 +85,15 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
 
     constexpr int load_cols   = d_conv - 1 + split_n_t;
     constexpr int total_elems = split_d_inner * load_cols;
+    if (src0_nb0 != (int) sizeof(float)) {
+        // channels-first input (a transposed view, nb1 = sizeof(float)): thread = channel, one coalesced row of channels
+        // per time step; the input may end before load_cols (last block), the unused columns are never read
+        const int stride_t = src0_nb0 / sizeof(float);
+        const int n_load   = (int) min((int64_t) load_cols, (int64_t) d_conv - 1 + local_n_t);
+        for (int c = 0; c < n_load; ++c) {
+            smem[tid * n_cols + c] = x_block[tid * stride_x + c * stride_t];
+        }
+    } else {
     int row = tid / load_cols;
     int col = tid % load_cols;
 #pragma unroll
@@ -99,6 +108,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0, 
         if (idx >= total_elems - tid - split_d_inner) {
             break;
         }
+    }
     }
     __syncthreads();
 
@@ -180,9 +190,13 @@ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, g
     const int64_t n_s = out->ne[2];                 // number of sequences in the batch
 
     GGML_ASSERT(out->ne[0] == nr);
-    GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
-    GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
+    if (src0->nb[0] == sizeof(float)) {
+        GGML_ASSERT(src0->nb[1] == src0->ne[0] * sizeof(float));
+    } else {
+        // channels-first input (a transposed view of [channels, time]): only the long-token kernel reads it
+        GGML_ASSERT(src0->nb[1] == sizeof(float) && n_t > 32);
+    }
 
     const float * src0_d = (const float *) src0->data;
     const float * src1_d = (const float *) src1->data;

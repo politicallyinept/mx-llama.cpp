@@ -582,3 +582,35 @@ staging, which comes and goes while serving): ~100 bumps per server run, each co
 Verified: the failing sequence passes (two9k warm x2, uni at -c 12288); BEST-SETTINGS at -c 20480 unchanged (prefill
 2193 / 2220 / 2150, chat 117.3), greedy identical to the pre-fix run. Larger contexts reserve enough up front, which is
 why -c 20480 runs never hit it; any setting that grows the compute buffer mid-session could.
+
+### 2026-12-17 02:55 - P4 deep-K GEMM: scoped (LDS-bound by construction), needs a dedicated redesign
+Per 2K prompt (card 0 trace): MoE gate/up tiles (gcn_kq4_gemm<q4_0, MoE, BN 32>) ~1.08 ms x 2 per layer, the 30 GDN
+qkv projections (<q4_0, dense, BN 64>, grid 8192 x 96) 2.6 ms each, MoE down ~1.25 ms per layer: ~70% of GEMM time.
+ISA of the dense Q4_0 variant (llvm-objdump of the gfx906 code object; main K loop): 512 v_dot4_i32_i8 against 60
+ds_read2st64_b64 + 16 ds_read2_b32 + 6 ds_read_b128 per K step. Per CU: dot4 issue ~512 cycles (4 SIMDs, 4 cycles per
+wave instruction) vs LDS ~592 cycles at 128 B/clk: the loop is LDS-bandwidth-bound even with perfect overlap; the
+measured 38-47% of int8 peak adds barrier waits and the Q4_0 decode into LDS (ds_write_b16_d16_hi x16).
+More dot4 per LDS byte needs a larger per-thread register tile (64x64 block, 256 threads -> 4x4 now; 8x4 doubles the
+reuse) or a 128-row block - both raise VGPRs past the 84 that keep 3 blocks per CU, and STEPPIPE / MINB=2 (2 blocks)
+were -5-8%. A redesign that keeps 3 blocks (e.g. 8x4 tile with the K step halved and A held in registers across two
+B fragments) is a multi-day kernel project with its own validation; not started. Owner decision.
+
+### 2026-12-17 03:10 - P6 option: conv reads the channels-first view (LLAMA_CONV_STRIDED=1): +0.5-1%, exact, adopted
+Under MTP (rs_replay) the GDN conv input was built channels-first and then copied transposed (cpy_scalar_transpose,
+~55 us per GDN layer per 2K chunk). The CUDA long-token conv now reads a transposed view directly (thread = channel,
+coalesced rows per time step); the graph hands it the view for prompt chunks > 32 tokens when LLAMA_CONV_STRIDED=1,
+only at Qwen4's GDN call site (an explicit `strided` argument; the PLE conv and other models are untouched).
+A/B (run/strab.sh, BEST-SETTINGS + MTP, swapped pairs; prefill 2K / 9K / 18.5K):
+| | on | off |
+|---|---|---|
+| pair 1 | 2201 / 2235 / 2155 | 2190 / 2213 / 2134 |
+| pair 2 | 2191 / 2221 / 2148 | 2185 / 2222 / 2144 |
+| code prompts 1.5K / 6K / 13K | 2376 / 2240 / 2177 | 2351 / 2220 / 2156 |
+=> +0.3-1.1% prefill, chat and acceptance unchanged, greedy outputs identical in both pairs (same sums, same order).
+
+### 2026-12-17 03:10 - C3: second workload and absolute floor
+run/uni.py: UNI_SHAPE=code runs C++/HIP source prompts at 1500 / 6000 / 12500 tokens (other remainder ubatches and
+token statistics than the prose set); UNI_PREFILL_FLOOR=<t/s> prints "SANITY FAIL" when a median prefill falls below
+an absolute floor (the broken-build case behind the withdrawn STEPPIPE result). Qwen4 Q4_0 BEST-SETTINGS on the code
+set: 2351-2376 / 2220-2240 / 2156-2177 t/s, same direction as the prose set for the strided-conv A/B.
+Suggested floors for this host (BEST-SETTINGS, MTP): Qwen4 Q4_0 prose 2K >= 2000 t/s, Flash-Next 2K >= 1600 t/s.

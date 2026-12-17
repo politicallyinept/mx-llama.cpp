@@ -80,6 +80,8 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 - **MTP input projections as GEMMs (adopted 2026-12-17):** add `LLAMA_MTP_EH_2D=1`. The drafter's prompt catch-up ran its
   eh_proj / fc_hidden as per-token mat-vecs (~33 ms per 2K prompt); with MTP prefill +3-4% at 2K / 9K / 18.5K,
   acceptance and outputs unchanged (measured on Q4_0; same drafter graph for Q8_0 and Flash-Next).
+- **GDN conv on the channels-first view (adopted 2026-12-17, with MTP):** add `LLAMA_CONV_STRIDED=1`. Prompt chunks
+  skip one transposed copy per GDN layer: prefill +0.3-1.1%, exact (greedy identical). Measured on Q4_0.
 - **Router GEMM for 9-384-token batches (adopted 2026-12-17, measured on Q4_0; same F32 router in Q8_0):** add
   `GGML_CUDA_MM_TILE_F_F32_NMAX=384`. The F32 MoE router (256 x 2048) went to rocBLAS at 9+ tokens, 3-15x slow there
   (9 tokens: 179-215 us per layer); now mm_tile_f. Prefill +0.6-1.7% at 2K (prompt remainders <= 384 tokens), else
@@ -106,6 +108,8 @@ Not used by Flash-Next (4-card groups take the RCCL path, which its preset alrea
 - **MTP input projections as GEMMs (adopted 2026-12-17):** add `LLAMA_MTP_EH_2D=1`. The drafter's prompt catch-up ran its
   eh_proj / fc_hidden as per-token mat-vecs (~33 ms per 2K prompt); with MTP prefill +3-4% at 2K / 9K / 18.5K,
   acceptance and outputs unchanged (measured on Q4_0; same drafter graph for Q8_0 and Flash-Next).
+- **GDN conv on the channels-first view (adopted 2026-12-17, with MTP):** add `LLAMA_CONV_STRIDED=1`. Prompt chunks
+  skip one transposed copy per GDN layer: prefill +0.3-1.1%, exact (greedy identical). Measured on Q4_0.
 - **Router GEMM for 9-384-token batches (adopted 2026-12-17, measured on Q4_0; same F32 router in Q8_0):** add
   `GGML_CUDA_MM_TILE_F_F32_NMAX=384`. The F32 MoE router (256 x 2048) went to rocBLAS at 9+ tokens, 3-15x slow there
   (9 tokens: 179-215 us per layer); now mm_tile_f. Prefill +0.6-1.7% at 2K (prompt remainders <= 384 tokens), else
