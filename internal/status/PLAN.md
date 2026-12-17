@@ -29,7 +29,14 @@ Priorities now: (1) decode structure (E1 below), (2) prefill GEMM (P4), (3) draf
 redesigns (sparse decode, Flash-Next 3-head layout).
 
 ### E1. Decode engine: fewer, fatter kernels per step (new, owner go 2026-12-17)
-Target: Qwen4 TP2 plain decode ~105 -> 150+ t/s. Approach to scope first: per-layer fused decode kernels (one
+Target: Qwen4 TP2 plain decode ~105 -> 150+ t/s. Budget from the 2026-12-11 measurements (decode-latency notes):
+a dependent step costs ~1.65 us whether it is a graph-replayed kernel or a persistent-kernel grid barrier, so ~1400
+steps per token are a ~2.3 ms floor of a ~9.5 ms token (Quartz runs Qwen4 at ~6.25 ms); tiny kernels largely overlap
+their neighbours (removing 159 saved 0.1 ms); small mat-vecs bottom out at ~3.5 us and Q4_0 mat-vecs run at 240-440
+GB/s; the allreduce is ~9.3 us x 80 per token. Per decode token (TP2 trace, card 0): 30 GDN segments of 17 kernels,
+40 MoE segments of 14, 10 attention segments of 27. So the lever is fewer DEPENDENT steps (merge independent mat-vecs
+and the elementwise chains between them into wider kernels) plus faster small Q4_0 mat-vecs, not launch count as such.
+Approach to scope first: per-layer fused decode kernels (one
 cooperative kernel per layer segment between the two allreduces) recognised as fusion patterns in the CUDA backend, so
 the ggml graph and the meta backend stay intact; measure kernel count and step time per segment type (GDN mixer,
 attention mixer, MoE block) before writing kernels.
@@ -89,7 +96,13 @@ attention mixer, MoE block) before writing kernels.
   depth probe re-prefills 20K each request (recurrent cache not reused), so its t/s is prefill-dominated (7.9 vs 8.0);
   greedy differs, acceptance noisy. Needs a decode-only at-depth harness (one long request with many output tokens).
 - [ ] **D3. Qwen4 + DFlash2 drafter (owner go 2026-12-17).** RadixArk/Qwen4-35B-A3B-Dflash2 downloaded and converted to
-  Q8_0 (workspace models/qwen4-dflash2/); A/B vs MTP running (run/d3df.sh).
+  Q8_0 (workspace models/qwen4-dflash2/; converter fixed for the Qwen4 target vocab). First pair (run/d3df.sh,
+  n-max 7 vs MTP depth 2, same BEST-SETTINGS target): DFlash2 decode 37 / 47 / 35 t/s at 2K / 9K / 18.5K and chat 53
+  vs MTP 110 / 137 / 105 and 117. Acceptance by position 0.55 / 0.26 / 0.13 / 0.06 (mean accepted length 2.03), and
+  the drafter's per-round process step costs ~30 ms (2632 calls, 80 s): the drafter path, not the target, is the
+  problem (same symptom as the 27B DFlash2 run, chat 43.7). Next: profile one DFlash2 round (process vs generate,
+  device placement, whether the target-feature catch-up re-runs over the whole context), and check the Qwen4 layer
+  feature collapse (hc stream mean) against the reference before judging acceptance.
 - [x] **D4. 27B round fusion: scoped (2026-12-17) - out of scope for this tree.** Quartz's decode is one persistent
   kernel per card that runs the whole model for the round's rows and verifies drafts on the device, synchronizing its
   blocks with a grid barrier (qwen35_cycle.hip ~2.3K lines + engine ~0.9K). That is a separate decode engine with its
