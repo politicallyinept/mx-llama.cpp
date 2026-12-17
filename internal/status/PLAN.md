@@ -15,6 +15,25 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   kernel-routing-log; keep the ledger warning, do NOT un-flag; n-max 1 is not a remedy.
   → MY-OPEN-ITEMS §96 addendum 85.
 
+## Goals (realigned with the owner 2026-12-17)
+Where we stand (BEST-SETTINGS fleet section) vs the other MI50 engines (published or measured here):
+| | ours | best other | gap |
+|---|---|---|---|
+| Qwen4 prefill 2K / 18.5K, 2 cards | ~2260 / ~2260 (Q4_0) | Quartz 2868 / 2931 (Q8_0) | ~25% |
+| Qwen4 decode / chat, 2 cards | plain ~105, chat ~117 (MTP) | Quartz decode 227, chat 226 (Q8_0) | ~2x |
+| Flash-Next prefill / decode, 4 cards | 2208 / 84 plain, chat ~101 (MTP) | Llaminar 2471 / 149 plain, 201-221 MTP | ~1.1x / ~1.8-2x |
+Both decode leaders run persistent or per-layer cooperative megakernels with captured graphs (Quartz: one kernel per
+card per token/round; Llaminar: per-layer megakernels). Our decode step is ~1400 small kernels per token and one card
+is barely slower than two (D1), so the decode gap is launch/latency structure, not bandwidth.
+Priorities now: (1) decode structure (E1 below), (2) prefill GEMM (P4), (3) drafter options (D3), (4) the deferred
+redesigns (sparse decode, Flash-Next 3-head layout).
+
+### E1. Decode engine: fewer, fatter kernels per step (new, owner go 2026-12-17)
+Target: Qwen4 TP2 plain decode ~105 -> 150+ t/s. Approach to scope first: per-layer fused decode kernels (one
+cooperative kernel per layer segment between the two allreduces) recognised as fusion patterns in the CUDA backend, so
+the ggml graph and the meta backend stay intact; measure kernel count and step time per segment type (GDN mixer,
+attention mixer, MoE block) before writing kernels.
+
 ## Open TODO (rewritten 2026-12-16; context: BEST-SETTINGS.md, notes/prefill-compute-20261214.md,
 ## notes/research-review-20261216.md, workspace HANDOFF-REVIEW-2026-12-16.md). Ordered by owner priority: prefill at depth.
 
@@ -69,7 +88,8 @@ State index: `docs/current_state.md`. Open-item canonical list: workstation
   2026-12-17: tried the sparse QSA prefill kernels at decode widths (GGML_CUDA_FA_QSA_MIN_T=1): inconclusive - the
   depth probe re-prefills 20K each request (recurrent cache not reused), so its t/s is prefill-dominated (7.9 vs 8.0);
   greedy differs, acceptance noisy. Needs a decode-only at-depth harness (one long request with many output tokens).
-- [ ] **D3. Qwen4 + DFlash2 drafter.** Needs a Qwen4 DFlash2 GGUF (owner decision: download), then A/B vs MTP.
+- [ ] **D3. Qwen4 + DFlash2 drafter (owner go 2026-12-17).** RadixArk/Qwen4-35B-A3B-Dflash2 downloaded and converted to
+  Q8_0 (workspace models/qwen4-dflash2/); A/B vs MTP running (run/d3df.sh).
 - [x] **D4. 27B round fusion: scoped (2026-12-17) - out of scope for this tree.** Quartz's decode is one persistent
   kernel per card that runs the whole model for the round's rows and verifies drafts on the device, synchronizing its
   blocks with a grid barrier (qwen35_cycle.hip ~2.3K lines + engine ~0.9K). That is a separate decode engine with its
