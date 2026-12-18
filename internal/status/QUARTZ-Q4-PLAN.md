@@ -45,17 +45,29 @@ prefill GEMM `kernels/pf_gemm.h` + `arch/qwen4/qwen4_gemm.h`. Weight reads in th
 | plain (`QZ_QWEN4_MTP=0`) | 3019 / 2889 / 3090 | 148.5 | 160 |
 | MTP (default) | 2875 / 2715 / 2921 | 228 | 230 |
 
-Bandwidth arithmetic for the stretch goal: Q4_0 is 0.5625 bytes/weight against 1.0625. If ~70% of a Quartz decode
-step is weight streaming, Q4 gives roughly +30-35%; +25% is the target, parity the floor.
+Bandwidth arithmetic for the stretch goal: Q4_0 is 0.5625 bytes/weight against 1.0625 (ratio 0.53). Speedup =
+1 / ((1 - f) + 0.53 f) for a weight-streaming fraction f: f = 0.5 gives +31%, f = 0.7 gives +49%. f is not measured
+yet (M3 measures it), and it is lower under MTP (each round's weight reads serve several tokens), so the MTP gain will
+be smaller than the plain one. +25% is the target, parity the floor.
 
 ## 3. Ground rules (non-negotiable; a violation stops the run)
 
-- **GPU access:** only through `run/refrun.sh` under `flock /root/gpu.lock` (copy the pattern of `run/qref.sh`).
-  Never start a bare engine. Stop only with TERM (refrun does it), never `kill -9` a loading process.
+- **GPU access:** Quartz only through `run/refrun.sh` under `flock /root/gpu.lock` (copy the pattern of
+  `run/qref.sh`; it carries the gates of `/root/quartz-guarded.sh`, which launches a different Quartz tree outside the
+  workspace and is not used here: gpu.lock, production env, TheRock runtime checked by `ldd`, VRAM-busy refusal, RAM
+  guard, one load attempt with `QZ_START_RETRIES=0 QZ_RUN_RESTARTS=0`, TERM-only stop). The llama.cpp comparison legs (M0.3/M0.4, G1/G2) only through `run/lib.sh` `up` (it calls
+  `bin/cc-run.sh`, the approved copy of `/root/mi50-run.sh` that sources the production env) inside a script run by
+  `bin/cc-batch.sh` (which holds the lock), as `run/e1ab.sh` / `run/e1kl.sh` do. Never a bare `llama-server`,
+  `llama-bench` or engine: on this host a bare-env launch can wedge the cards.
+- **One engine at a time:** Quartz pins ~21.8 GB of host RAM for the engram table, so no llama.cpp leg may run while
+  a Quartz server is up (and refrun refuses to start under 30 GB free). Run the Quartz and llama.cpp legs of a gate
+  one after the other, never side by side. Stop only with TERM (refrun does it), never `kill -9` a loading process.
   `QZ_DEVICES=0,1` (or `2,3`); one engine per card pair.
 - **Never add GPU peer READS** (one card reading another card's VRAM). They wedged cards 0-1 and needed host restarts.
   Quartz's card exchange uses peer writes; do not change `quartz/core/cards.h`, `quartz/kernels/xchg.h` or
   `quartz/core/link.h` at all in this plan.
+- **Disk:** check `df -h /root/cc-workspace` before each milestone; stop and report below 15 GB free. Do not delete
+  anything in `/root/bench-quants` (off limits) or other agents' build trees; ask for a cleanup instead.
 - **Host RAM:** the box has 40 GB. Quartz pins the engram table (21.8 GB at Q8_0). refrun refuses to start under 30 GB
   free; do not build while an engine runs.
 - **Build:** `run/qz-build.sh` (TheRock toolchain, gfx906). Keep the previous `build/bin/libquartz.so` as
@@ -76,8 +88,13 @@ Each milestone ends with a report (section 6) and a review by Claude before the 
    has; off by default, zero cost when off).
 3. Add `run/qzkl.py`: same 24 prompts x 96 greedy tokens as `run/deckl.py` (copy its prompt selection), against Quartz
    (dump) and llama-server (`n_probs` 20); KL over positions with identical context (up to and including the first
-   differing token), same output format as `deckl.py cmp`.
-4. Measure the floors: (a) Quartz Q8_0 vs llama.cpp Q8_0, same file; (b) llama.cpp Q4_0 vs llama.cpp Q8_0.
+   differing token), same output format and the same KL definition as `deckl.py cmp`: KL(ref || cand) summed over
+   the reference's top-20 tokens, not renormalised, a token missing from the candidate's top-20 taking the
+   candidate's lowest listed logprob. Floors and gates all use this one tool.
+4. Measure the floors: (a) Quartz Q8_0 vs llama.cpp Q8_0, same file; (b) llama.cpp Q4_0 vs llama.cpp Q8_0. Note: the
+   Q8_0 file is unsloth's 2-file split, the Q4_0 is bartowski's, so floor (b) also carries the two quantisers'
+   differences (imatrix, per-tensor type choices). G2 compares Quartz against the same pair, so it stays fair; just do
+   not quote (b) as pure quantisation error.
 5. Invariant check: Quartz greedy with MTP == greedy without MTP (`return_tokens`), 6 chat prompts, 256 tokens.
 
 **Exit:** reference table reproduced; floors (a) and (b) recorded; MTP invariant holds on Q8_0.
@@ -109,7 +126,8 @@ This is the correctness baseline every later milestone is compared against.
 3. `tests/q4_gemv_test.cpp` + microbench: random Q4 weights; the Q4 kernel against the Q8 kernel run on the expanded
    weights must be **bit-identical** when the accumulation order is the same (all values are small integers, the
    int dot is exact). Microbench at the Qwen4 shapes (K x N: 2048x12288, 2048x4096, 4096x2048, 8192x260,
-   2048x512 per expert, LM head 2048x124160) reporting us and effective GB/s for Q8 and Q4.
+   2048x512 per expert, LM head 2048x124160; confirm each against the GGUF tensor table first, e.g. with
+   `gguf-py`'s reader, which reads only the header) reporting us and effective GB/s for Q8 and Q4.
 
 **Exit:** bit-identical vs the expanded path on all shapes; Q4 time <= 0.65x Q8 time on the large shapes (>= 1.5x
 faster per matvec); no shape slower than Q8.
@@ -154,7 +172,7 @@ Only if the M4 profile shows them worth it (the LM head is the largest single re
 - **G3 (speculative invariant):** Quartz greedy with MTP == greedy without MTP, token for token.
 - Any change to an already-passing milestone re-runs G1-G3.
 
-## 6. Report template (one per milestone, `internal/notes/quartz-q4-M<n>.md`)
+## 6. Report template (one per milestone, in this repo: `mx-llama.cpp/internal/notes/quartz-q4-M<n>.md`)
 
 ```
 Milestone / commit range / build library name
