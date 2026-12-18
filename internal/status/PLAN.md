@@ -97,15 +97,16 @@ attention mixer, MoE block) before writing kernels.
   2026-12-17: tried the sparse QSA prefill kernels at decode widths (GGML_CUDA_FA_QSA_MIN_T=1): inconclusive - the
   depth probe re-prefills 20K each request (recurrent cache not reused), so its t/s is prefill-dominated (7.9 vs 8.0);
   greedy differs, acceptance noisy. Needs a decode-only at-depth harness (one long request with many output tokens).
-- [ ] **D3. Qwen4 + DFlash2 drafter (owner go 2026-12-17).** RadixArk/Qwen4-35B-A3B-Dflash2 downloaded and converted to
-  Q8_0 (workspace models/qwen4-dflash2/; converter fixed for the Qwen4 target vocab). First pair (run/d3df.sh,
-  n-max 7 vs MTP depth 2, same BEST-SETTINGS target): DFlash2 decode 37 / 47 / 35 t/s at 2K / 9K / 18.5K and chat 53
-  vs MTP 110 / 137 / 105 and 117. Acceptance by position 0.55 / 0.26 / 0.13 / 0.06 (mean accepted length 2.03), and
-  the drafter's per-round process step costs ~30 ms (2632 calls, 80 s): the drafter path, not the target, is the
-  problem (same symptom as the 27B DFlash2 run, chat 43.7). Second pair, n-max 4: chat 75-79 vs MTP 118-119, acceptance 0.26 vs
-  0.64; greedy text differs from the MTP lane (verify widths differ; Qwen4's noise floor, see C1). Next: profile one DFlash2 round (process vs generate,
-  device placement, whether the target-feature catch-up re-runs over the whole context), and check the Qwen4 layer
-  feature collapse (hc stream mean) against the reference before judging acceptance.
+- [ ] **D3. Qwen4 + DFlash2 drafter (owner go 2026-12-17).** RadixArk/Qwen4-35B-A3B-Dflash2 converted to Q8_0 (workspace
+  models/qwen4-dflash2/; converter fixed for the Qwen4 target vocab). Quartz runs this file at chat ~225 t/s here.
+  Root cause of our poor acceptance found and fixed (2026-12-17 23:20): qwen4exp handed DFlash drafters an unweighted
+  mean of the hyper-connection streams (upstream's shape fix); Quartz taps the layer's own mixed input after PLE and the
+  attention hc mix. Now the default (LLAMA_QWEN4_DFLASH_TAP_MEAN=1 restores the mean): acceptance at position 1
+  0.55 -> 0.71, mean accepted length 2.01 -> 2.61, chat 77 -> 95-100 at depth 4.
+  Depth sweep with the fix (Qwen4 Q4_0, cards 0-3 lanes): MTP chat 116 / 2K decode 142; DFlash2 depth 2 chat 104, depth
+  4 chat 100, depth 7 chat 70 but best on repetitive text (157 vs 140). Per round at depth 4: target verify of 5 rows
+  ~20.6 ms (2x a plain step) + drafter forward ~6.4 ms. DFlash2 needs a cheaper multi-row verify (same work as E1)
+  and a faster drafter forward before it can replace MTP; MTP stays the fleet drafter.
 - [x] **D4. 27B round fusion: scoped (2026-12-17) - out of scope for this tree.** Quartz's decode is one persistent
   kernel per card that runs the whole model for the round's rows and verifies drafts on the device, synchronizing its
   blocks with a grid barrier (qwen35_cycle.hip ~2.3K lines + engine ~0.9K). That is a separate decode engine with its

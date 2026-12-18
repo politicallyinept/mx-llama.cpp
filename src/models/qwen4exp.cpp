@@ -596,7 +596,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             return ts_split(t);
         };
 
-        if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
+        // DFlash drafters read the layer's own mixed input (after PLE and the attention hyper-connection mix), as Quartz
+        // taps it for its Qwen4 DFlash2 drafter: Qwen4 DFlash2 acceptance at the first position 0.55 -> 0.71, chat +24%
+        // (2026-12-17). LLAMA_QWEN4_DFLASH_TAP_MEAN=1 restores the plain stream mean of the residual (upstream's choice).
+        static const bool tap_mixed = [] { const char * e = getenv("LLAMA_QWEN4_DFLASH_TAP_MEAN"); return !(e && atoi(e) != 0); }();
+        const bool tap_layer = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+        if (tap_layer && !tap_mixed) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -616,6 +621,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         ggml_tensor * cur = ts_layer ? ts_join(attn_mix.cur) : attn_mix.cur;
 
         ggml_build_forward_expand(gf, cur);
+
+        if (tap_layer && tap_mixed) {
+            res->t_layer_inp[il] = cur;
+            cb(res->t_layer_inp[il], "layer_inp", il);
+        }
 
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
