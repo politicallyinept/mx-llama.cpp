@@ -3497,6 +3497,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             const int64_t t0 = ggml_backend_sched_timing_now(sched);
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             sched->timing.us_graph_compute_enqueue += ggml_backend_sched_timing_dt(sched, t0);
+            if (sched->timing.enabled && split_id < 8) {
+                // E1: per split enqueue cost (backend, nodes), printed with the timing block
+                static int64_t us_split[8] = {}, n_split[8] = {};
+                us_split[split_id] += ggml_backend_sched_timing_dt(sched, t0); n_split[split_id]++;
+                if (n_split[split_id] % 256 == 0) {
+                    fprintf(stderr, "sched split %d (%s, %d nodes): enqueue %.1f us avg\n", split_id, ggml_backend_name(split_backend),
+                        split->graph.n_nodes, us_split[split_id]/256.0);
+                    us_split[split_id] = 0;
+                }
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }

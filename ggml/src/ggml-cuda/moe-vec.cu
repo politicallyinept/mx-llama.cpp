@@ -2777,12 +2777,19 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
                 };
 #define MOE_CQ8(glu) switch (coal_q8) { case 8: go(moe_coal_q8_ls<glu, 8>, 8); break; case 32: go(moe_coal_q8_ls<glu, 32>, 32); break; \
                     default: go(moe_coal_q8_ls<glu, 16>, 16); break; }
-                static const int pre_q8 = moe_vec_env("GGML_CUDA_MOE_COAL_Q8_PRE", 0); // pairs per lane: 1, 2 or 4
-                const int np = (int) (ne00 / 64) / coal_q8;
-                if (pre_q8 && np == pre_q8 && np*coal_q8*64 == ne00 && (np == 1 || np == 2 || np == 4)) {
+                // GGML_CUDA_MOE_COAL_Q8_PRE=1: the loads-first kernel; lanes per row shrink (down to 4) until every lane has a
+                // pair of blocks (the down projection of a verify batch, K 256: 4 lanes), pairs per lane 1, 2 or 4
+                static const int pre_q8 = moe_vec_env("GGML_CUDA_MOE_COAL_Q8_PRE", 0);
+                int lpr = coal_q8;
+                while (lpr > 4 && ne00/64 < lpr) {
+                    lpr /= 2;
+                }
+                const int np = (int) (ne00 / 64) / lpr;
+                if (pre_q8 && np*lpr*64 == ne00 && (np == 1 || np == 2 || np == 4)) {
 #define MOE_CQP(glu, l) switch (np) { case 1: go(moe_coal_q8_pre<glu, l, 1>, l); break; case 2: go(moe_coal_q8_pre<glu, l, 2>, l); break; \
                     default: go(moe_coal_q8_pre<glu, l, 4>, l); break; }
-#define MOE_CQPL(glu) switch (coal_q8) { case 8: MOE_CQP(glu, 8) break; case 32: MOE_CQP(glu, 32) break; default: MOE_CQP(glu, 16) break; }
+#define MOE_CQPL(glu) switch (lpr) { case 4: MOE_CQP(glu, 4) break; case 8: MOE_CQP(glu, 8) break; case 32: MOE_CQP(glu, 32) break; \
+                    default: MOE_CQP(glu, 16) break; }
                     if (up_src0) { MOE_CQPL(true) } else { MOE_CQPL(false) }
 #undef MOE_CQPL
 #undef MOE_CQP

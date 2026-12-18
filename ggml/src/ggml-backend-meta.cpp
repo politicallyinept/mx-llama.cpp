@@ -4259,7 +4259,21 @@ static std::pair<uintptr_t, uintptr_t> ggml_meta_rp_range(const ggml_tensor * t,
     return { lo, lo + ext };
 }
 
+// E1 GGML_META_T=1: host time between checkpoints of graph_compute (replayed decode tokens), every 256 calls
+static struct {
+    bool on = [] { const char * e = getenv("GGML_META_T"); return e != nullptr && atoi(e) != 0; }();
+    uint64_t t0 = 0, acc[8] = {}, n = 0;
+    void mark(int k) { if (on) { const uint64_t t = ggml_meta_prof_now(); acc[k] += t - t0; t0 = t; } }
+    void done() {
+        if (!on || ++n % 256) { return; }
+        fprintf(stderr, "[meta-t] us/call: entry->rebuild-chk %.1f | ->flags %.1f | ->tg-block %.1f | ->replay %.1f\n",
+            acc[1]/256e3, acc[2]/256e3, acc[3]/256e3, acc[4]/256e3);
+        for (auto & a : acc) { a = 0; }
+    }
+} g_meta_t;
+
 static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
+    if (g_meta_t.on) { g_meta_t.t0 = ggml_meta_prof_now(); }
     GGML_ASSERT(cgraph->grads == nullptr);
     const size_t n_backends = ggml_backend_meta_n_backends(backend);
     ggml_backend_meta_context * backend_ctx = (ggml_backend_meta_context *) backend->context;
@@ -4311,6 +4325,16 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             }
         }
     }
+    if (g_meta_t.on) {
+        static int nd = 0;
+        if (nd < 40 && (++nd % 4) == 0) {
+            ggml_backend_meta_context::tg_entry * e = backend_ctx->token_graph ? backend_ctx->tg_peek(cgraph->uid) : nullptr;
+            fprintf(stderr, "[meta-t] uid=%zu ctx_uid=%zu stc_stale=%d needs_rebuild=%d tg=%d e=%p runs=%zu n_sub=%zu covered=%zu gen=%llu/%llu\n",
+                (size_t) cgraph->uid, (size_t) backend_ctx->uid, (int) stc_stale, (int) needs_rebuild, (int) backend_ctx->token_graph,
+                (void *) e, e ? e->runs.size() : 0, e ? e->n_sub : 0, e ? e->covered : 0,
+                e ? (unsigned long long) e->gen : 0ull, (unsigned long long) ggml_scratch_gen());
+        }
+    }
     const uint64_t p2_rt0 = backend_ctx->p2 ? ggml_meta_prof_now() : 0;
 
     // uid == 0 marks a graph view from the scheduler's eval-callback path: a subrange
@@ -4338,6 +4362,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         fp_skip = ggml_meta_fp_match(backend_ctx->fp, cgraph);
     }
 
+    g_meta_t.mark(1);
     if (needs_rebuild && !fp_skip) {
         std::set<ggml_backend_buffer_t> used_buffers;
         for (int i = 0; i < cgraph->n_leafs; i++) {
@@ -5871,6 +5896,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
         }
     }
 
+    g_meta_t.mark(2);
     size_t iga = 0; // i graph aux
     size_t ina = 0; // i node aux
 
@@ -6508,6 +6534,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // host-baked arrival token that would go stale on graph replay (the
     // volatile flag compare passes immediately, racing the peer's writes).
     // Refuse token-graph capture when chunked is active.
+    g_meta_t.mark(3);
     const bool ar_chunked_active = getenv("GGML_TP_AR_CHUNKED") != nullptr &&
                                    getenv("GGML_TP_AR_CHUNKED")[0] != '0' && getenv("GGML_TP_AR_CHUNKED")[0] != '\0';
     if (backend_ctx->token_graph && cgraph->uid != 0 && !ar_chunked_active &&
@@ -6573,6 +6600,7 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
                         fprintf(stderr, "[DFLASH-PROF] tg-replay uid=%zu count=%llu\n", (size_t) cgraph->uid, dprof_n);
                     }
                 }
+                g_meta_t.mark(4); g_meta_t.done();
                 const uint64_t prof_t0 = backend_ctx->prof ? ggml_meta_prof_now() : 0;
                 uint64_t prof_seam = 0;
                 for (const auto & r : tge->runs) {

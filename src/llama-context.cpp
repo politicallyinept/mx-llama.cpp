@@ -1201,11 +1201,13 @@ void llama_context::synchronize() {
     if (g_sync_t.on && n_queued_tokens == 1) {
         const int64_t ts1 = ggml_time_us();
         if (g_sync_t.t_prev_end) {
-            g_sync_t.t_wait += ts1 - ts0; g_sync_t.t_outside += ts0 - g_sync_t.t_prev_end; g_sync_t.t_period += ts1 - g_sync_t.t_prev_end;
+            static std::vector<int64_t> vo, vw;
+            vo.push_back(ts0 - g_sync_t.t_prev_end); vw.push_back(ts1 - ts0);
             if (++g_sync_t.n % 200 == 0) {
-                fprintf(stderr, "sync timing x%lld: period %.3f ms = host outside wait %.3f + wait %.3f\n", (long long) g_sync_t.n,
-                    g_sync_t.t_period/1e3/g_sync_t.n, g_sync_t.t_outside/1e3/g_sync_t.n, g_sync_t.t_wait/1e3/g_sync_t.n);
-                g_sync_t.n = g_sync_t.t_wait = g_sync_t.t_outside = g_sync_t.t_period = 0;
+                std::sort(vo.begin(), vo.end()); std::sort(vw.begin(), vw.end());
+                fprintf(stderr, "sync timing x200 (median): host outside wait %.3f + wait %.3f ms (p10 outside %.3f)\n",
+                    vo[100]/1e3, vw[100]/1e3, vo[20]/1e3);
+                vo.clear(); vw.clear();
             }
         }
         g_sync_t.t_prev_end = ts1;
@@ -2494,6 +2496,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         g_dec_t.dump = false;
     }
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (g_dec_t.on && ubatch.n_tokens == 1) {
+        static std::vector<int64_t> vb, vc;
+        vb.push_back(dbc - dbb); vc.push_back(ggml_time_us() - dbc);
+        if (vb.size() == 200) {
+            std::sort(vb.begin(), vb.end()); std::sort(vc.begin(), vc.end());
+            fprintf(stderr, "decode timing x200 (median, n_tokens=1): build+inputs %.3f compute-submit %.3f ms\n", vb[100]/1e3, vc[100]/1e3);
+            vb.clear(); vc.clear();
+        }
+    }
     if (g_dec_t.on) {
         g_dec_t.t_comp[std::min((int)ubatch.n_tokens,4)] += ggml_time_us() - dbc;
         const int nn = ggml_graph_n_nodes(res->get_gf());

@@ -102,3 +102,19 @@ Prefill is within ~20% (not the E1 target). Flash-Next: Quartz unsupported.
   80 per token = ~0.75 ms.
 - So the remaining 9.6 -> 6.7 ms gap: ~0.5-0.7 ms host serialisation (sampling + build + submit before the device
   starts, and the second card's submit skew) and ~2.2 ms device time.
+### 2026-12-18 05:00 - host side settled, MTP round profile, verify MoE down
+- Host, clean medians (LLAMA_SYNC_TIMING / LLAMA_DEC_TIMING now print medians; the averages were inflated by the
+  prompt rebuild in each window): decode() host 0.18 ms (build+inputs 0.03, submit 0.15: the whole-token graph
+  replays, 23 us of launches), host outside the device wait 0.48 ms, wait 8.6 ms. Backend sampling (-bs): no change.
+  Traced runs exaggerate host gaps a lot (rocprofv3 intercepts every launch): the ~1 ms first-allreduce wait and the
+  2 ms verify submit seen in traces are not there untraced. GGML_META_T=1 / GGML_SCHED_TIMING per-split lines added
+  for this (diagnostic only).
+- MTP chat, new decode stack vs old (both MTP, Q4_0 drafter depth 2): chat 110-114 vs 105-107, 2K decode 134-140 vs
+  127-134. Quartz: MTP chat 230 from plain 160 (1.44x); ours 1.12x. MTP round (traced, card 2): 904 rounds, 19.0 ms
+  of kernels per round (plain step 10.8 traced): verify MoE gate/up 24 slots 45.7 us x 40, verify MoE down
+  (moe_coal_q8_ls, 16 lanes per row on K 256 = 4 pairs: 12 of 16 lanes idle) 35.2 us x 40, allreduce 13.3 us x 81,
+  3-column mat-vecs ~1.8x their 1-column cost (qkvz 34 vs 18.6 us, hc 11.5 vs 6.5), target LM head 286 us x 3 (the
+  drafter reads it twice per round).
+- GGML_CUDA_MOE_COAL_Q8_PRE now picks the lanes per row from K (down to 4: every lane gets a pair of blocks), so the
+  verify down projection runs on the loads-first kernel with 4 lanes per row. Bit-identical (deckl 0). MTP, vs the
+  previous build: 2K decode 139.0/143.9 vs 133.8/132.8 (+5%), chat 115.4/115.1 vs 113.1/113.9.
