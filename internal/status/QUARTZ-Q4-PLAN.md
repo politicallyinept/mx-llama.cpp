@@ -98,6 +98,13 @@ This is the correctness baseline every later milestone is compared against.
    shift and no shuffles, lined up with the activation int8 layout the Q8 kernels already use. Offset handling:
    prefer `dot(q, y) - 8 * sum(y)` with the activation block sums computed once per activation, over subtracting 8
    per value.
+   **Optional per-block min plane:** the format carries an optional min plane (one value per 32-value block,
+   alongside the scale), so a block decodes as `scale * q + min`. With the min plane the dot becomes
+   `scale * dot(q, y) + min * sum(y)`, using the same activation block sums. This covers Q4_1 now (its 6-layer and
+   5-layer tensors can then stay 4-bit instead of expanding to Q8) and Q4_K later: at load, Q4_K's per-256
+   super-block (fp16 `d`, `dmin`, 6-bit sub-block scales and mins) converts to one scale and one min per 32-value
+   block. Store the scale and min planes as fp32 when the source is Q4_K (`d * sc` is not exact in fp16), fp16
+   otherwise. Without a min plane the kernel path is plain Q4_0 (no extra cost).
 2. Q4 variants of the `gemv.h` entry points, templated on the plane format (Q8 code path byte-identical to before).
 3. `tests/q4_gemv_test.cpp` + microbench: random Q4 weights; the Q4 kernel against the Q8 kernel run on the expanded
    weights must be **bit-identical** when the accumulation order is the same (all values are small integers, the
