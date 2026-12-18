@@ -29,3 +29,41 @@ Prefill is within ~20% (not the E1 target). Flash-Next: Quartz unsupported.
 3. Repeat.
 
 ## Log
+### 2026-12-18 00:30 - step 1 measurements (Qwen4 Q8_0 plain decode, TP2, fleet env, cards 0,1)
+- Untraced: 95.5-96.3 t/s = 10.4 ms/token. LLAMA_DEC_TIMING: graph build + submit ~1.0 ms/token on the host,
+  overlapped with the GPU -> the step is GPU-bound (5289 graph nodes per 1-token graph).
+- Kernel trace (run/e1trace.sh, out/prof-e1, card 0, last 256 tokens; traced wall 12.6 ms/token, busy 11.0 ms):
+  | category | us/token | kernels/token |
+  |---|---|---|
+  | matvec (mul_mat_vec_q 294 x 9.4 us = 2751; moe_rowlane gate/up 80 x 16.5 = 1314; gcn_f32_mv_topk router 40 x 11.2 = 448; moe_dec8_down 40 x 10.0 = 400) | 5116 | 503 |
+  | allreduce (k_broadcast_reduce, incl. peer wait) | 1863 | 80 |
+  | small/other (bin_bcast, unary, norms, rope, set_rows, copies) | 1588 | 397 |
+  | hc (hc_post_norm_n, hc_up_mix1, dsv4_hc_pre/post) | 1192 | 159 |
+  | quantize (q8_1 of activations) | 761 | 205 |
+  | attention (+ indexer/top-k) | 271 | 30 |
+  | gdn (+ conv) | 248 | 60 |
+- Quartz: 6.7 ms/token on the same model/cards. Bandwidth floor ~1.6 GB of Q8_0 weights per card per token ~2-2.5 ms.
+- Reading: mat-vecs ~5 ms (ours ~310 GB/s effective) and ~1000 small kernels (~3.5 ms traced, maybe ~2.5 ms real)
+  are the two blocks; allreduce ~0.75 ms real (9.3 us x 80).
+- Matvec shapes per token (Q8_0, card 0): LM head 62080 rows 335 us (~400 GB/s); GDN qkvz 3072x2048 30 x 17.8 us
+  (~375 GB/s); ~130-row x K=8192 (hc down/inject) 80 x 8.9 us + 128-row 40 x 6.3 us (~130 GB/s: 2-warp blocks, one
+  row per block, the K loop serial - latency-bound); MoE gate/up moe_rowlane 80 x 16.5 us; MoE down dec8 40 x 10 us.
+- Constraint: GCN mmvq uses 2 warps for ncols 1-5 on purpose (width invariance: batched greedy verify must be
+  bit-exact vs width 1). Any geometry change must apply to all widths 1-5 of that shape together.
+- Lever list (traced-time estimates; real gains ~60-80% of these):
+  L1 hc down/inject matvecs: split K over more waves (all widths alike): ~0.5 ms
+  L2 MoE gate/up for Q8_0: fused gate+up(+GLU) and better bandwidth (moe_rowlane_glu exists for K-quants only): ~0.6 ms
+  L3 quantize_q8_1 launches (205/token): fuse into producers or let mmvq read f32: ~0.4 ms
+  L4 small elementwise kernels (397/token) and hc ops (159): fusion: ~1 ms
+  L5 allreduce (80 x ~9 us real): fewer / fused into producers: ~0.3-0.5 ms
+  Sum ~3 ms of the 3.7 ms gap to Quartz. Order: L2, L1, L3, L4, L5 (measure after each).
+### 2026-12-18 01:00 - first lever trials + the architecture question
+- GGML_CUDA_MOE_DEC_KS=8 (expert K split 4 -> 8 waves): plain decode 95-97 vs 97-98 (KS 4), chat equal: -1%, rejected.
+  Baseline for further A/Bs (run/e1ab.sh, Qwen4 Q8_0, 2 lane pairs swapped): basedec 97-98 t/s, 2K decode 94,
+  chat 95-98.
+- Quartz decode (MIT licence) is one persistent kernel per card per round: quartz/arch/qwen4/qwen4_cycle.h (5256
+  lines) plus verify_graph/wide/engine (~7000 more), compile-time Qwen4 shapes, its own weight-pointer layout (qw),
+  f16 KV and GDN state layout, and its own cross-card mailbox. Porting it = a second decode engine inside llama.cpp
+  (bypassing ggml graphs for qwen4exp decode, our KV/state mapped to its layout): weeks, an owner decision.
+  Decision for the owner (end of E1): incremental levers inside ggml (est. up to ~3 ms of the 3.7 ms gap) vs porting
+  Quartz's cycle as a qwen4exp decode path. Proceeding with the incremental levers meanwhile.
