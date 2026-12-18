@@ -68,13 +68,27 @@ the chat set's lane spread; the old 121 was at -c 8192).
 - Two lanes of two cards each ran A/B pairs in parallel, both lane orders; Flash-Next uses all four cards and ran
   alone. Lane-to-lane spread is about +-2%.
 
-## Reference targets (other MI50 engines; checked 2026-12-17)
-| model | Quartz (a12f198, measured here 2026-12-14) | llmx (mxxm-t/llmx, published; main 273be7ac 2026-12-17) | Llaminar (2026-12-15.1, published) |
+## Reference targets: other engines measured on THIS host (2026-12-17)
+Same cards, model files and client (run/uni.py: 4 prompts each at ~2K / 9K / 18.5K, 128 output tokens, then the
+6-prompt chat set, temperature 0). Qwen4-35B-A3B Q8_0 (unsloth) and Qwen3.8-27B Q8_0 on 2 cards, Flash-Next Q4_0
+(bartowski) on 4 cards. Prefill t/s 2K / 9K / 18.5K, decode t/s after the 2K prompt, chat median t/s.
+| model, mode | Quartz a12f198 | llmx main 273be7ac (host-memory sums*) | ours (fleet config) |
 |---|---|---|---|
-| 27B Q8_0, 2 cards | prefill 688 / 725 / 702, decode 120.6, chat 96.0 | - | - |
-| Qwen4-35B-A3B, 2 cards | Q8_0: prefill 2868 / 2736 / 2931, decode 227.2, chat 225.8 | Q8_0, no drafter: prefill 3139 @2K / 2736 @17K, decode 136 / 135; Q4_K_M @1.5K: prefill ~2390-2447, decode ~112-114 | - |
-| Flash-Next, 4 cards | not supported | UD-Q4_K_XL, tensor group of 4, no drafter: prefill 2208 @2K / 1771 @17K, decode 84 | UD-Q4_K_XL TP4: prefill 2471 (437 tok), decode 148.7, dynamic MTP 201.5 prose / 220.5 code |
-Ours: Qwen4 Q4_0 see the fleet section (plain decode ~105); Flash-Next Q4_0 plain decode 84.3, with MTP prefill ~1770 / chat ~101.
+| Qwen4, no drafter | 3019 / 2889 / 3090, 148.5, chat 160 | 2155 / 2011 / 1939, 116, chat 119 | 2385 / 2442 / 2356, 93, chat 97 |
+| Qwen4, MTP | 2875 / 2715 / 2921, 228, chat 230 | 2118 / 1978 / 1910, 125, chat 129 | 2245 / 2335 / 2305, 132, chat 104 |
+| Qwen4, DFlash2 drafter | 2850 / 2695 / 2846, 161, chat 225 | - | (our DFlash2 path: chat 53-79, see PLAN D3) |
+| 27B, no drafter | ~694 / 722 / 698, 49.9, chat 50.8 | 549 / 524 / 481, 45.4, chat 45.5 | 653 / 625 / 595, 38.3, chat 38.3 |
+| 27B, MTP | 693 / 734 / 705, 121, chat 96 | 546 / 521 / 478, 94, chat 70 | 641 / 602 / 571, 80, chat 63 |
+| Flash-Next, no drafter | not supported | 957 / 917 / 899, 73, chat 77 | 1896 / 1932 / 1864, 87, chat 90 |
+| Flash-Next, MTP | not supported | 944 / 908 / 889, 76, chat 94 | 1774 / 1815 / 1803, 103, chat 102 |
+| Llaminar 2026-12-15.1 | (runs by the owner's agent pending) | | |
+*llmx's own cross-card path (peer writes / peer reads) wedges cards 0-1 on this host (3 times); these runs use a
+local diagnostic patch (LLMX_HOST_WRITES_ONLY=1) that sums through pinned host memory, slower than its peer path.
+llmx's published numbers with its peer path (EPYC host, own ROCm 7 image): Qwen4 Q8_0 prefill 3139 @2K / 2736 @17K,
+decode 136; Flash-Next UD-Q4_K_XL (4 cards) prefill 2208 @2K, decode 84. Llaminar published (Flash-Next UD-Q4_K_XL,
+4 cards): prefill 2471 (437 tok), decode 148.7, dynamic MTP 201.5 / 220.5.
+Reading: decode is where we trail (Quartz 1.6x plain / 2.2x chat on Qwen4; llmx ahead of us on decode even with
+host-memory sums); prefill we beat llmx (host sums) and trail Quartz by ~20% on Qwen4 / ~10% on the 27B.
 Our gaps and their causes are tracked as open TODOs in internal/status/PLAN.md.
 
 ## Settings shared by every MTP config below ("new stack")
