@@ -6888,8 +6888,8 @@ static int ggml_cuda_try_moe_she(ggml_backend_cuda_context * cuda_ctx, ggml_cgra
 // row layout), so it may be the consumer too; a consumer with an unquantized weight (an f32 projection reading the same
 // row) is skipped instead of ending the search
 static void * ggml_cuda_q8_1_produce_impl(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i_last, const ggml_tensor * out,
-                                          const bool repacked) {
-    for (int j = i_last + 1; j < cgraph->n_nodes && j <= i_last + 8; ++j) {
+                                          const bool repacked, const int window = 8, const bool skip_unquantized = false) {
+    for (int j = i_last + 1; j < cgraph->n_nodes && j <= i_last + window; ++j) {
         const ggml_tensor * mm = cgraph->nodes[j];
         if (mm->op != GGML_OP_MUL_MAT) {
             continue;
@@ -6902,7 +6902,7 @@ static void * ggml_cuda_q8_1_produce_impl(ggml_backend_cuda_context & ctx, const
         if (root != out) {
             continue;
         }
-        if (repacked && !ggml_is_quantized(mm->src[0]->type)) {
+        if ((repacked || skip_unquantized) && !ggml_is_quantized(mm->src[0]->type)) {
             continue;
         }
         if (src1->type != GGML_TYPE_F32 || !ggml_is_contiguous(src1) || !ggml_is_quantized(mm->src[0]->type) || ggml_get_src_scale(mm, 0) ||
@@ -6925,6 +6925,17 @@ static void * ggml_cuda_q8_1_produce(ggml_backend_cuda_context & ctx, const ggml
     return enabled ? ggml_cuda_q8_1_produce_impl(ctx, cgraph, i_last, out, /*repacked =*/ false) : nullptr;
 }
 
+
+// E1/L3: hc_up_mix1 writes the q8_1 copy of its output for the next quantized matvec reading it (the router, an f32
+// projection, is passed over; the shared expert sits further down the MoE block). Opt in with GGML_CUDA_HC_MIX_Q8=1.
+static void * ggml_cuda_hc_mix_q8_produce(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i_last, const ggml_tensor * mm,
+                                          const ggml_tensor * pre) {
+    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_HC_MIX_Q8");
+    if (!enabled || !ggml_cuda_hc_up_mix1_q8_ok(mm, pre)) {
+        return nullptr;
+    }
+    return ggml_cuda_q8_1_produce_impl(ctx, cgraph, i_last, pre, /*repacked =*/ false, /*window =*/ 32, /*skip_unquantized =*/ true);
+}
 
 // one-token MoE down projection: MUL_MAT_ID(down) and the weighted reduction in one launch, see moe-dec8.cu
 // (GGML_CUDA_MOE_DEC8=1). Returns the nodes to skip.
@@ -7097,7 +7108,8 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         if (ggml_can_fuse_subgraph(cgraph, i, 5, hc1_ops, hc1_outs, 1) && cgraph->nodes[i + 3]->src[0] == cgraph->nodes[i + 2] &&
                 cgraph->nodes[i + 4]->src[1] == cgraph->nodes[i + 3] && !ggml_cuda_repack_mul_mat_should_fire(cgraph->nodes[i + 2]->src[0]) &&
                 ggml_cuda_hc_up_mix1_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4])) {
-            ggml_cuda_hc_up_mix1(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4]);
+            ggml_cuda_hc_up_mix1(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 4],
+                ggml_cuda_hc_mix_q8_produce(*cuda_ctx, cgraph, i + 4, cgraph->nodes[i + 2], cgraph->nodes[i + 4]));
             return 4;
         }
     }
@@ -7109,7 +7121,7 @@ static int ggml_cuda_try_fuse_fork(ggml_backend_cuda_context * cuda_ctx, ggml_cg
         if (n[3]->op == GGML_OP_DSV4_HC_PRE && ggml_can_fuse_subgraph(cgraph, i, 4, hcm_ops, hcm_outs, 1) && n[2]->src[0] == n[1] &&
                 n[3]->src[1] == n[2] && !ggml_cuda_repack_mul_mat_should_fire(n[1]->src[0]) &&
                 ggml_cuda_hc_up_mix1_supported(ggml_cuda_info().devices[cuda_ctx->device].cc, nullptr, n[0], n[1], n[3])) {
-            ggml_cuda_hc_up_mix1(*cuda_ctx, nullptr, n[0], n[1], n[3]);
+            ggml_cuda_hc_up_mix1(*cuda_ctx, nullptr, n[0], n[1], n[3], ggml_cuda_hc_mix_q8_produce(*cuda_ctx, cgraph, i + 3, n[1], n[3]));
             return 3;
         }
         // and the exit: SIGMOID -> SCALE -> HC_POST -> RMS_NORM -> MUL

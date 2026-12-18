@@ -47,6 +47,18 @@ static __global__ void moe_dec8_down(
     constexpr int RPW = 64/L;
     const int tid = threadIdx.x;
     const int nb  = M / QK8_0;
+    const int lane = tid % 64;
+    const int row  = blockIdx.x*(2*RPW) + (tid/64)*RPW + lane/L;
+    const int l    = lane % L;
+    const char * base = wd + (int64_t) min(row, N - 1)*sd1;
+    // E1: the first step's weight loads go out before the activation staging and its barrier
+    moe_dec8_q8_raw r0[NU];
+    if (l < nb) {
+#pragma unroll
+        for (int e = 0; e < NU; ++e) {
+            r0[e] = moe_dec8_load(base + ids[e]*sd2, l);
+        }
+    }
     // the SWIGLU output as q8_1, the same rounding as quantize_q8_1 (32 consecutive values of one expert per block)
     // PRE: quantized by a separate launch, every block copies the q8_1 blocks
     if constexpr (PRE) {
@@ -69,16 +81,12 @@ static __global__ void moe_dec8_down(
         }
     }
     __syncthreads();
-    const int lane = tid % 64;
-    const int row  = blockIdx.x*(2*RPW) + (tid/64)*RPW + lane/L;
-    const int l    = lane % L;
-    const char * base = wd + (int64_t) min(row, N - 1)*sd1;
     float acc = 0.0f;
     for (int b = l; b < nb; b += L) {
         moe_dec8_q8_raw r[NU];
 #pragma unroll
         for (int e = 0; e < NU; ++e) {
-            r[e] = moe_dec8_load(base + ids[e]*sd2, b);
+            r[e] = b == l ? r0[e] : moe_dec8_load(base + ids[e]*sd2, b);
         }
 #pragma unroll
         for (int e = 0; e < NU; ++e) {

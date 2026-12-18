@@ -1184,12 +1184,32 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+// LLAMA_SYNC_TIMING=1: per synchronize, the host wait for the device and the host time between two waits (E1: how
+// much of a decode step the device idles while the host samples and submits)
+static struct {
+    bool on = [] { const char * e = getenv("LLAMA_SYNC_TIMING"); return e && atoi(e) != 0; }();
+    int64_t t_prev_end = 0, n = 0, t_wait = 0, t_outside = 0, t_period = 0;
+} g_sync_t;
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
     }
 
+    const int64_t ts0 = g_sync_t.on ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
+    if (g_sync_t.on && n_queued_tokens == 1) {
+        const int64_t ts1 = ggml_time_us();
+        if (g_sync_t.t_prev_end) {
+            g_sync_t.t_wait += ts1 - ts0; g_sync_t.t_outside += ts0 - g_sync_t.t_prev_end; g_sync_t.t_period += ts1 - g_sync_t.t_prev_end;
+            if (++g_sync_t.n % 200 == 0) {
+                fprintf(stderr, "sync timing x%lld: period %.3f ms = host outside wait %.3f + wait %.3f\n", (long long) g_sync_t.n,
+                    g_sync_t.t_period/1e3/g_sync_t.n, g_sync_t.t_outside/1e3/g_sync_t.n, g_sync_t.t_wait/1e3/g_sync_t.n);
+                g_sync_t.n = g_sync_t.t_wait = g_sync_t.t_outside = g_sync_t.t_period = 0;
+            }
+        }
+        g_sync_t.t_prev_end = ts1;
+    }
 
     state_async_finish();
 

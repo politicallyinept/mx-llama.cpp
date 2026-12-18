@@ -82,3 +82,23 @@ Prefill is within ~20% (not the E1 target). Flash-Next: Quartz unsupported.
   0.16), WIDEK=8+COAL_Q8 mean 0.0036 (max 0.35). (run/chatkl.py measures the first token after prefill only: it
   cannot see decode kernels.)
 - Stack now ~102 t/s plain (10.4 -> 9.8 ms/token).
+### 2026-12-18 03:30 - loads-first MoE gate/up, hc_up_mix1 q8 producer, host-gap measurement
+- e1ab.sh: the greedy probe it ran needed 18K context (the lanes have 8K) and never wrote a file, so its "greedy
+  DIFFER" lines were void; it now runs run/deckl.py on both lanes and prints the decode-path KL between them.
+  BUILD_B=<dir> runs lane B on a snapshot build (build-snap: build-rccl/bin copied, RUNPATH rewritten in place).
+- GGML_CUDA_MOE_COAL_Q8_PRE=2 (moe_coal_q8_pre): every weight load of the lane is issued before the activation row
+  is staged in LDS (K = 64*NP*LPR exactly; Qwen4: LPR 16, NP 2). Bit-identical to moe_coal_q8_ls (deckl KL 0, 0/24
+  diverged). basedec 103.6-105.7 vs 101.1-102.5, 2K decode 100.0/100.9 vs 98.3/97.7, chat 104.6/105.2 vs
+  102.7/101.9: +3%. LPR 8/16/32 for moe_coal_q8_ls were equal.
+- The same reordering in moe_dec8_down and hc_up_mix1 (unconditional, bit-identical): neutral (104 vs 104).
+- GGML_CUDA_HC_MIX_Q8=1: hc_up_mix1 writes the q8_1 copy of its output (bit-equal arithmetic of quantize_q8_1) for the
+  next quantized matvec within 32 nodes (the f32 router is passed over): 40 quantize launches per token removed
+  (205 -> 165; the shared-expert input still quantizes separately), but decode unchanged (102.4 vs 102.4). Removing
+  small kernels does not pay here (as the 2026-12-11 note found for 159 kernels: 0.1 ms).
+- Where the step goes (LLAMA_SYNC_TIMING=1, new: host wait in llama_context::synchronize vs host time outside it):
+  period 9.15 ms = host outside the wait 0.64 ms + wait 8.51 ms. LLAMA_DEC_TIMING: graph build 0.30 + compute-submit
+  0.64 ms per token. Traced, the device idles ~0.7 ms between tokens and card 0 waits ~1.0 ms at the first allreduce
+  of each token for card 1 (its submit comes after card 0's). The allreduce otherwise costs 9.3 us median (p5 8.0),
+  80 per token = ~0.75 ms.
+- So the remaining 9.6 -> 6.7 ms gap: ~0.5-0.7 ms host serialisation (sampling + build + submit before the device
+  starts, and the second card's submit skew) and ~2.2 ms device time.

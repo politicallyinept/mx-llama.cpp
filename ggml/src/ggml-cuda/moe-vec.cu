@@ -1084,6 +1084,80 @@ static __global__ void moe_coal_q8_ls(
     }
 }
 
+// Variant with every weight load of the lane issued before the activation row is staged (K = 64*NP*LPR exactly): the
+// staging and the barrier then run under the weight-load latency instead of in front of it.
+static __device__ __forceinline__ float moe_q8_pair_dot_r(const int * v, const block_q8_1 * __restrict__ ys, const int p) {
+    const block_q8_1 * y0 = ys + 2*p;
+    const block_q8_1 * y1 = y0 + 1;
+    const int * q0 = (const int *) y0->qs;
+    const int * q1 = (const int *) y1->qs;
+    int s0 = 0, s1 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s0 = ggml_cuda_dp4a((int) __builtin_amdgcn_alignbyte(v[i + 1], v[i], 2), q0[i], s0);
+        s1 = ggml_cuda_dp4a(v[9 + i], q1[i], s1);
+    }
+    const float d0 = __half2float(__ushort_as_half((unsigned short) (v[0] & 0xFFFF)));
+    const float d1 = __half2float(__ushort_as_half((unsigned short) ((unsigned) v[8] >> 16)));
+    return d0*__low2float(y0->ds)*s0 + d1*__low2float(y1->ds)*s1;
+}
+
+template <bool GLU, int LPR, int NP>
+__launch_bounds__(256)
+static __global__ void moe_coal_q8_pre(
+        const char * __restrict__ vg, const char * __restrict__ vu, const block_q8_1 * __restrict__ vy, float * __restrict__ dst,
+        const int ncols_x, const int nrows_x, const int64_t sg_row, const int64_t sg_exp, const int64_t su_row, const int64_t su_exp,
+        const int64_t stride_col_y, const int n_expert_used, const int64_t s1_dst, const int64_t s2_dst, const moe_direct_t direct) {
+    extern __shared__ int4 ys_raw[];
+    block_q8_1 * ys = (block_q8_1 *) ys_raw;
+    const int slot   = blockIdx.y;
+    const int expert = direct.ids[(slot / n_expert_used)*direct.s1 + slot % n_expert_used];
+    const int sub = threadIdx.x % LPR;
+    const int row = blockIdx.x*(256/LPR) + threadIdx.x / LPR;
+    const int rr  = min(row, nrows_x - 1);
+    const int * rg = (const int *) (vg + expert*sg_exp + rr*sg_row);
+    const int * ru = (const int *) (vu + expert*su_exp + rr*su_row);
+    int wg[NP][17], wu[NP][17];
+#pragma unroll
+    for (int j = 0; j < NP; ++j) {
+#pragma unroll
+        for (int i = 0; i < 17; ++i) {
+            wg[j][i] = rg[17*(sub + j*LPR) + i];
+            if constexpr (GLU) {
+                wu[j][i] = ru[17*(sub + j*LPR) + i];
+            }
+        }
+    }
+    {
+        const int nyb = ncols_x / QK8_1;
+        const int * src = (const int *) (vy + (int64_t) (slot / direct.y_div)*stride_col_y);
+        int * d = (int *) ys;
+        for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += 256) {
+            d[i] = src[i];
+        }
+    }
+    __syncthreads();
+    float ag = 0.0f, au = 0.0f;
+#pragma unroll
+    for (int j = 0; j < NP; ++j) {
+        ag += moe_q8_pair_dot_r(wg[j], ys, sub + j*LPR);
+        if constexpr (GLU) {
+            au += moe_q8_pair_dot_r(wu[j], ys, sub + j*LPR);
+        }
+    }
+#pragma unroll
+    for (int off = LPR/2; off > 0; off >>= 1) {
+        ag += __shfl_xor(ag, off, LPR);
+        if constexpr (GLU) {
+            au += __shfl_xor(au, off, LPR);
+        }
+    }
+    if (sub == 0 && row < nrows_x) {
+        float * o = dst + (slot / n_expert_used)*s2_dst + (slot % n_expert_used)*s1_dst + row;
+        *o = GLU ? moe_glu(ag, au, direct.glu_limit) : ag;
+    }
+}
+
 // Several tokens per MoE call (MTP verify): tokens often share experts (real text, 4-token verify: ~26 distinct of 40
 // slots), and the per-slot kernels read a shared expert once per slot. Dedup: the block of a slot whose expert already
 // occurs at a lower slot exits; the first one handles every slot of that expert (one weight pass, one dot product per
@@ -2703,6 +2777,16 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
                 };
 #define MOE_CQ8(glu) switch (coal_q8) { case 8: go(moe_coal_q8_ls<glu, 8>, 8); break; case 32: go(moe_coal_q8_ls<glu, 32>, 32); break; \
                     default: go(moe_coal_q8_ls<glu, 16>, 16); break; }
+                static const int pre_q8 = moe_vec_env("GGML_CUDA_MOE_COAL_Q8_PRE", 0); // pairs per lane: 1, 2 or 4
+                const int np = (int) (ne00 / 64) / coal_q8;
+                if (pre_q8 && np == pre_q8 && np*coal_q8*64 == ne00 && (np == 1 || np == 2 || np == 4)) {
+#define MOE_CQP(glu, l) switch (np) { case 1: go(moe_coal_q8_pre<glu, l, 1>, l); break; case 2: go(moe_coal_q8_pre<glu, l, 2>, l); break; \
+                    default: go(moe_coal_q8_pre<glu, l, 4>, l); break; }
+#define MOE_CQPL(glu) switch (coal_q8) { case 8: MOE_CQP(glu, 8) break; case 32: MOE_CQP(glu, 32) break; default: MOE_CQP(glu, 16) break; }
+                    if (up_src0) { MOE_CQPL(true) } else { MOE_CQPL(false) }
+#undef MOE_CQPL
+#undef MOE_CQP
+                } else
                 if (up_src0) { MOE_CQ8(true) } else { MOE_CQ8(false) }
 #undef MOE_CQ8
                 CUDA_CHECK(cudaGetLastError());

@@ -409,7 +409,8 @@ template <ggml_type type, int K, int NT>
 __launch_bounds__(256)
 static __global__ void hc_up_mix1_f32(
         const float * __restrict__ lo, const char * __restrict__ w, const float * __restrict__ xn, float * __restrict__ dst,
-        const int E, const int64_t w_stride, const int64_t sx1, const int64_t sx2, const int64_t slo, const float s_lo, const float s_mix) {
+        const int E, const int64_t w_stride, const int64_t sx1, const int64_t sx2, const int64_t slo, const float s_lo, const float s_mix,
+        block_q8_1 * __restrict__ q8) {
     lo  += (int64_t) blockIdx.y*NT*slo;
     xn  += (int64_t) blockIdx.y*NT*sx2;
     dst += (int64_t) blockIdx.y*NT*E;
@@ -420,6 +421,23 @@ static __global__ void hc_up_mix1_f32(
     __shared__ float out[NT][4][64];
 
     const int tid = threadIdx.x;
+    // wave ih reads stream ih: one Q8_0 block per lane, so that a wave loads whole consecutive rows
+    const int ih   = tid / 64;
+    const int lane = tid % 64;
+    constexpr int nb = K/32;
+    constexpr int nr = 64/nb;          // rows per wave and iteration
+    const int r    = lane / nb;
+    const int b    = lane % nb;
+    constexpr int no = nr*HC_MIX1_IT;  // outputs per block
+    const int i_lo = blockIdx.x*no;
+    typename hc_up_traits<type>::raw raw[HC_MIX1_IT];
+    // all loads first (before the activation staging too, E1), a branch or a use in between would make them wait for
+    // each other; unused lanes load a valid block
+#pragma unroll
+    for (int it = 0; it < HC_MIX1_IT; ++it) {
+        const int i0 = min(i_lo + it*nr + min(r, nr - 1), E - 1);
+        raw[it] = hc_up_traits<type>::load(w + ((int64_t) ih*E + i0)*w_stride, b);
+    }
     for (int i = tid; i < NT*K; i += 256) {
         const float x = s_lo * lo[(i / K)*slo + i % K];
         v[i / K][i % K] = x / (1.0f + expf(-x));
@@ -440,22 +458,6 @@ static __global__ void hc_up_mix1_f32(
     }
     __syncthreads();
 
-    // wave ih reads stream ih: one Q8_0 block per lane, so that a wave loads whole consecutive rows
-    const int ih   = tid / 64;
-    const int lane = tid % 64;
-    constexpr int nb = K/32;
-    constexpr int nr = 64/nb;          // rows per wave and iteration
-    const int r    = lane / nb;
-    const int b    = lane % nb;
-    constexpr int no = nr*HC_MIX1_IT;  // outputs per block
-    const int i_lo = blockIdx.x*no;
-    typename hc_up_traits<type>::raw raw[HC_MIX1_IT];
-    // all loads first, a branch or a use in between would make them wait for each other; unused lanes load a valid block
-#pragma unroll
-    for (int it = 0; it < HC_MIX1_IT; ++it) {
-        const int i0 = min(i_lo + it*nr + min(r, nr - 1), E - 1);
-        raw[it] = hc_up_traits<type>::load(w + ((int64_t) ih*E + i0)*w_stride, b);
-    }
     int   wq[HC_MIX1_IT][8];
     float wd[HC_MIX1_IT];
 #pragma unroll
@@ -491,6 +493,30 @@ static __global__ void hc_up_mix1_f32(
         }
     }
     __syncthreads();
+    if (ih == 0 && q8 != nullptr) {
+        // q8_1 copy (host guarantees no == 32 and E % 32 == 0: this block's outputs are one q8_1 block), the
+        // arithmetic of quantize_q8_1
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const bool ok = o < no && i_lo + o < E;
+            const float y = ok ? s_mix * (out[t][0][o] + out[t][1][o] + out[t][2][o] + out[t][3][o]) : 0.0f;
+            if (ok) {
+                dst[(int64_t) t*E + i_lo + o] = y;
+            }
+            const float amax = warp_reduce_max<32>(fabsf(y));
+            const float d = amax / 127.0f;
+            const int8_t q = amax == 0.0f ? 0 : roundf(y / d);
+            const int sum = warp_reduce_sum<32>((int) q);
+            if (o < 32) {
+                block_q8_1 * b = q8 + ((int64_t) blockIdx.y*NT + t)*(E/QK8_1) + blockIdx.x;
+                b->qs[o] = q;
+                if (o == 0) {
+                    b->ds = make_half2(d, d * sum);
+                }
+            }
+        }
+        return;
+    }
     if (ih == 0 && o < no && i_lo + o < E) {
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
@@ -524,7 +550,11 @@ static auto hc_up_mix1_kernel(const int K, const int NT) {
     return K == 256 ? k256 : k320;
 }
 
-void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, const ggml_tensor * silu, const ggml_tensor * mm, ggml_tensor * pre) {
+bool ggml_cuda_hc_up_mix1_q8_ok(const ggml_tensor * mm, const ggml_tensor * pre) {
+    return 64/((int) mm->src[0]->ne[0]/32) * HC_MIX1_IT == QK8_1 && pre->ne[0] % QK8_1 == 0;
+}
+
+void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * scale, const ggml_tensor * silu, const ggml_tensor * mm, ggml_tensor * pre, void * q8) {
     const ggml_tensor * lo = scale ? scale->src[0] : silu->src[0];
     const ggml_tensor * w  = mm->src[0];
     const ggml_tensor * xn = pre->src[0];
@@ -536,7 +566,8 @@ void ggml_cuda_hc_up_mix1(ggml_backend_cuda_context & ctx, const ggml_tensor * s
     const auto kernel = w->type == GGML_TYPE_Q4_0 ? hc_up_mix1_kernel<GGML_TYPE_Q4_0>((int) w->ne[0], NT) : hc_up_mix1_kernel<GGML_TYPE_Q8_0>((int) w->ne[0], NT);
     ggml_cuda_kernel_launch(kernel, lp, (const float *) lo->data, (const char *) w->data, (const float *) xn->data,
         (float *) pre->data, E, (int64_t) w->nb[1], (int64_t) (xn->nb[1]/sizeof(float)), (int64_t) (xn->nb[2]/sizeof(float)),
-        (int64_t) (lo->nb[1]/sizeof(float)), scale ? ggml_get_op_params_f32(scale, 0) : 1.0f, ggml_get_op_params_f32(pre, 0));
+        (int64_t) (lo->nb[1]/sizeof(float)), scale ? ggml_get_op_params_f32(scale, 0) : 1.0f, ggml_get_op_params_f32(pre, 0),
+        ggml_cuda_hc_up_mix1_q8_ok(mm, pre) ? (block_q8_1 *) q8 : nullptr);
 }
 
 // ---- decode: hc_down (Q8_0 or Q4_0, many rows) and hc_inject (F32, 4 rows) on the same vector in one launch (gfx906) ----
