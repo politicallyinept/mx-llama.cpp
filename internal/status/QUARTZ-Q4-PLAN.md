@@ -115,8 +115,8 @@ This is the correctness baseline every later milestone is compared against.
 faster per matvec); no shape slower than Q8.
 
 ### M3. Plain decode on Q4 planes (`QZ_QWEN4_MTP=0`)
-Per-tensor format flag in the engine's weight table. Q4_0 tensors use Q4 planes; Q4_1 / Q5_0 / Q6_K / Q8_0 stay on Q8
-planes (from M1). Format branches must be uniform per tensor (decided once per phase, never per lane or inside the
+Per-tensor format flag in the engine's weight table. Q4_0 tensors use Q4 planes, Q4_1 tensors Q4 planes with the min
+plane; Q5_0 / Q6_K / Q8_0 stay on Q8 planes (from M1). Format branches must be uniform per tensor (decided once per phase, never per lane or inside the
 inner K loop). Wire every weight read of `qwen4_cycle.h`.
 
 **Exit:** greedy output bit-identical to M1 on the 6 chat prompts and the 24 KL prompts (if M2 was bit-identical);
