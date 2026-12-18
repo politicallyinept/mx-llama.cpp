@@ -1198,16 +1198,29 @@ void llama_context::synchronize() {
 
     const int64_t ts0 = g_sync_t.on ? ggml_time_us() : 0;
     ggml_backend_sched_synchronize(sched.get());
-    if (g_sync_t.on && n_queued_tokens == 1) {
+    if (g_sync_t.on && n_queued_tokens >= 1 && n_queued_tokens <= 8) {
+        // bucketed by the tokens of the synchronized batch (1: plain step or draft step, 2-8: verify), medians
         const int64_t ts1 = ggml_time_us();
         if (g_sync_t.t_prev_end) {
-            static std::vector<int64_t> vo, vw;
-            vo.push_back(ts0 - g_sync_t.t_prev_end); vw.push_back(ts1 - ts0);
-            if (++g_sync_t.n % 200 == 0) {
-                std::sort(vo.begin(), vo.end()); std::sort(vw.begin(), vw.end());
-                fprintf(stderr, "sync timing x200 (median): host outside wait %.3f + wait %.3f ms (p10 outside %.3f)\n",
-                    vo[100]/1e3, vw[100]/1e3, vo[20]/1e3);
-                vo.clear(); vw.clear();
+            static std::vector<int64_t> vo[9], vw[9];
+            static std::vector<int64_t> vt[9][9];
+            static int k_prev = 0;
+            const int k = (int) n_queued_tokens;
+            // host time between two waits by the batch-size transition (previous batch -> this one)
+            vt[k_prev][k].push_back(ts0 - g_sync_t.t_prev_end);
+            if (vt[k_prev][k].size() == 200) {
+                std::sort(vt[k_prev][k].begin(), vt[k_prev][k].end());
+                fprintf(stderr, "sync timing x200 (median): host time between a %d-token and a %d-token wait %.3f ms\n", k_prev, k,
+                    vt[k_prev][k][100]/1e3);
+                vt[k_prev][k].clear();
+            }
+            k_prev = k;
+            vo[k].push_back(ts0 - g_sync_t.t_prev_end); vw[k].push_back(ts1 - ts0);
+            if (vo[k].size() == 200) {
+                std::sort(vo[k].begin(), vo[k].end()); std::sort(vw[k].begin(), vw[k].end());
+                fprintf(stderr, "sync timing x200 (median, %d-token batches): host outside wait %.3f + wait %.3f ms (p10 outside %.3f)\n",
+                    k, vo[k][100]/1e3, vw[k][100]/1e3, vo[k][20]/1e3);
+                vo[k].clear(); vw[k].clear();
             }
         }
         g_sync_t.t_prev_end = ts1;

@@ -148,3 +148,14 @@ plain step against our ~2x.
 Decision (owner): (a) stop E1 at the incremental stack above; (b) port Quartz's qwen4 cycle (MIT) as a qwen4exp decode
 engine inside llama.cpp (weeks: its weight layout, f16 KV + GDN state mapping, mailbox AR on peer writes only, MTP
 verify path); (c) a middle road: a persistent fused "half-layer" kernel for the hc chain + MoE block only.
+### 2026-12-18 08:00 - MTP round, untraced (chat, Q4_0 drafter depth 2, E1 additions)
+- Acceptance 0.665 (~2.33 tokens per round); the Q8_0 drafter (mtp-Qwen4-35B-A3B-Q8_0.gguf, older weights) accepts
+  0.60 and is slower (MTP 2K 128-132 vs 144-147): the fleet's Q4_0 newweights drafter stays.
+- LLAMA_SERVER_TIMING / LLAMA_SPEC_TIMING / LLAMA_SYNC_TIMING (now bucketed by batch size and by the transition between
+  two waits, medians): per round ~18.5 ms = verify decode+sync 15.0 ms (device wait 14.0, i.e. 1.63x a plain step)
+  + drafter 2.05 ms (catch-up 0.41, 2 x (submit 0.23 + device 0.68 + sample 0.12)) + accept 0.6 + other 0.6. Host
+  time between waits: verify -> catch-up 0.36, catch-up -> draft 0.99, draft -> draft 0.33, draft -> verify 1.03 ms.
+- Quartz's whole round is ~10 ms (230 t/s at a similar acceptance), less than our verify's device time alone. The
+  host trimming left (~2 ms per round: target sampling over 3 x 248K logits on the CPU, the drafter round trips) is
+  worth <= 10%; the verify itself is the same structural cost as the plain step (MoE 24 slots, 3-column mat-vecs,
+  ~1400 kernels).

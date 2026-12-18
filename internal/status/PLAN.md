@@ -31,6 +31,10 @@ Priorities now: (1) decode structure (E1 below), (2) prefill GEMM (P4), (3) draf
 redesigns (sparse decode, Flash-Next 3-head layout).
 
 ### E1. Decode engine: fewer, fatter kernels per step (new, owner go 2026-12-17)
+**Status 2026-12-18: incremental levers done, owner decision pending** (internal/notes/E1-decode-structure-20261218.md,
+"E1 status"): Qwen4 Q8_0 plain decode 95-98 -> 102-105, MTP 2K 127-134 -> 141-150, MTP chat 104-107 -> 114-116 with
+GGML_CUDA_MMVQ_WIDEK=8 GGML_CUDA_MOE_COAL_Q8=16 GGML_CUDA_MOE_COAL_Q8_PRE=1 GGML_CUDA_MMVQ_Q8W=1 (in BEST-SETTINGS).
+Parity (148.5 plain / 230 MTP chat) needs the Quartz-style persistent decode engine: options (a)/(b)/(c) in the note.
 Target: Qwen4 TP2 plain decode ~105 -> 150+ t/s. Budget from the 2026-12-11 measurements (decode-latency notes):
 a dependent step costs ~1.65 us whether it is a graph-replayed kernel or a persistent-kernel grid barrier, so ~1400
 steps per token are a ~2.3 ms floor of a ~9.5 ms token (Quartz runs Qwen4 at ~6.25 ms); tiny kernels largely overlap
