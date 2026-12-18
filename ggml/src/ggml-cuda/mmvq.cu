@@ -652,6 +652,23 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
 // by construction (the T=1/prefill byte gates are the proof). Threaded as a kernel
 // template parameter so host grid math and kernel geometry recompute identically
 // (the constexpr-geometry env-gate trap).
+static int mmvq_widek_nw() {
+    static const int v = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_WIDEK");
+        const int r = e ? atoi(e) : 0;
+        if (r == 4 || r == 8) {
+            GGML_LOG_WARN("[MMVQ-WIDEK] GCN wide-K geometry: %d warps\n", r);
+            return r;
+        }
+        return 0;
+    }();
+    return v;
+}
+static int mmvq_widek_env_int(const char * name, int def) {
+    const char * e = getenv(name);
+    return e ? atoi(e) : def;
+}
+
 static int mmvq_gcn_rpb1() {
     static const int v = [] {
         const char * e = getenv("GGML_CUDA_MMVQ_GCN_RPB1");
@@ -759,8 +776,16 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
-template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int gcn_rpb1 = 0>
-__launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
+// E1/L1 wide-K: GCN, few rows x long K (hc down/inject, ~130 x 8192) is latency-bound at 2 warps. gcn_nw > 0 sets
+// nwarps for every width 1-5 of such a shape alike (the decision depends on the matrix shape only), so batched greedy
+// verify stays bit-exact vs width 1. GGML_CUDA_MMVQ_WIDEK=<4|8> (default 0 = off).
+static constexpr __host__ __device__ int mmvq_nwarps_eff(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id,
+        bool small_k, bool halve_iters, int gcn_nw) {
+    return (gcn_nw > 0 && table_id == MMVQ_PARAMETERS_GCN && !small_k) ? gcn_nw : calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+}
+
+template <ggml_type type, int ncols_dst, bool has_fusion, bool small_k = false, bool halve_iters = false, int gcn_rpb1 = 0, int gcn_nw = 0>
+__launch_bounds__(mmvq_nwarps_eff(type, ncols_dst, get_device_table_id(), small_k, halve_iters, gcn_nw)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -777,7 +802,7 @@ static __global__ void mul_mat_vec_q(
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
     constexpr mmvq_parameter_table_id table_id = get_device_table_id();
-    constexpr int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+    constexpr int nwarps = mmvq_nwarps_eff(type, ncols_dst, table_id, small_k, halve_iters, gcn_nw);
     constexpr int rows_per_cuda_block =
         (gcn_rpb1 > 0 && table_id == MMVQ_PARAMETERS_GCN && ncols_dst == 1 && !small_k)
             ? gcn_rpb1
@@ -1181,8 +1206,8 @@ template<ggml_type type>
 static std::pair<dim3, dim3> calc_launch_params(
         const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
         const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false,
-        const int gcn_rpb1 = 0) {
-    const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
+        const int gcn_rpb1 = 0, const int gcn_nw = 0) {
+    const int nwarps = mmvq_nwarps_eff(type, ncols_dst, table_id, small_k, halve_iters, gcn_nw);
     int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
     if (gcn_rpb1 > 0 && table_id == MMVQ_PARAMETERS_GCN && ncols_dst == 1 && !small_k) {
         rpb = gcn_rpb1;
@@ -1193,7 +1218,7 @@ static std::pair<dim3, dim3> calc_launch_params(
     return {block_nums, block_dims};
 }
 
-template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, int gcn_rpb1 = 0>
+template<ggml_type type, int c_ncols_dst, bool small_k = false, bool halve_iters = false, int gcn_rpb1 = 0, int gcn_nw = 0>
 static void mul_mat_vec_q_switch_fusion(
         const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
@@ -1208,7 +1233,7 @@ static void mul_mat_vec_q_switch_fusion(
     if constexpr (c_ncols_dst == 1) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, gcn_rpb1>, launch_params,
+            ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, true, small_k, halve_iters, gcn_rpb1, gcn_nw>, launch_params,
                  vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1219,7 +1244,7 @@ static void mul_mat_vec_q_switch_fusion(
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
 
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, gcn_rpb1>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, false, small_k, halve_iters, gcn_rpb1, gcn_nw>, launch_params,
         vx, vy, ids, fusion, dst, ncols_x, nchannels_y, stride_row_x, stride_col_y, stride_col_dst,
         channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
         sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
@@ -1358,9 +1383,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
         return;
     }
 
+    static const int widek_env     = mmvq_widek_nw();
+    static const int widek_maxrows = mmvq_widek_env_int("GGML_CUDA_MMVQ_WIDEK_MAXROWS", 512);
+    static const int widek_mink    = mmvq_widek_env_int("GGML_CUDA_MMVQ_WIDEK_MINK", 4096);
+    // shape-only decision (never ncols_dst), so widths 1-5 of one matrix share the geometry
+    const bool widek = widek_env > 0 && table_id == MMVQ_PARAMETERS_GCN && !has_ids && nrows_x <= widek_maxrows &&
+                       ncols_x >= widek_mink && ncols_dst <= 5;
+
     // gfx906, Q8_0 at 2-4 columns (dense MTP verify): the LDS-staged kernel in mmvq-q8nc.cu, when it takes the shape
     if constexpr (type == GGML_TYPE_Q8_0) {
-        if (!has_ids && nchannels_dst == 1 && nsamples_dst == 1 && ncols_dst >= 2 && ncols_dst <= 4 &&
+        if (!widek && !has_ids && nchannels_dst == 1 && nsamples_dst == 1 && ncols_dst >= 2 && ncols_dst <= 4 &&
                 !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up &&
                 fusion.out_scale == 1.0f &&
                 ggml_cuda_mmvq_q8nc(vx, vy, dst, fusion.gate, fusion.glu_op, ncols_x, nrows_x, ncols_dst, stride_row_x,
@@ -1375,9 +1407,10 @@ static void mul_mat_vec_q_switch_ncols_dst(
             static constexpr int c_ncols_dst = 1;
 
             // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
-            const auto launch = [&](auto small_k_tag, auto halve_iters_tag, auto gcn_rpb1_tag) {
+            const auto launch = [&](auto small_k_tag, auto halve_iters_tag, auto gcn_rpb1_tag, auto gcn_nw_tag) {
                 constexpr bool c_small_k = decltype(small_k_tag)::value;
                 constexpr int  c_gcn_rpb1 = decltype(gcn_rpb1_tag)::value;
+                constexpr int  c_gcn_nw = decltype(gcn_nw_tag)::value;
                 // Types the table does not promote would compile a second, identical kernel.
                 constexpr bool c_promoted =
                     calc_nwarps(type, c_ncols_dst, MMVQ_PARAMETERS_GB10, false, true) !=
@@ -1386,8 +1419,8 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
 
                 const std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst + (fusion.shared_up != nullptr),
-                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters, c_gcn_rpb1);
-                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters, c_gcn_rpb1>(
+                                                                              nsamples_dst, warp_size, table_id, c_small_k, c_halve_iters, c_gcn_rpb1, c_gcn_nw);
+                mul_mat_vec_q_switch_fusion<type, c_ncols_dst, c_small_k, c_halve_iters, c_gcn_rpb1, c_gcn_nw>(
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
@@ -1395,18 +1428,35 @@ static void mul_mat_vec_q_switch_ncols_dst(
             };
 
             static const int gcn_rpb1_env = mmvq_gcn_rpb1();
-            if (should_use_small_k(c_ncols_dst)) {
-                launch(std::true_type{},  std::false_type{}, std::integral_constant<int, 0>{});
+            using I0 = std::integral_constant<int, 0>;
+            if (widek && widek_env == 8) {
+                launch(std::false_type{}, std::false_type{}, I0{}, std::integral_constant<int, 8>{});
+            } else if (widek) {
+                launch(std::false_type{}, std::false_type{}, I0{}, std::integral_constant<int, 4>{});
+            } else if (should_use_small_k(c_ncols_dst)) {
+                launch(std::true_type{},  std::false_type{}, I0{}, I0{});
             } else if (should_halve_iters()) {
-                launch(std::false_type{}, std::true_type{},  std::integral_constant<int, 0>{});
+                launch(std::false_type{}, std::true_type{},  I0{}, I0{});
             } else if (gcn_rpb1_env == 2) {
-                launch(std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{});
+                launch(std::false_type{}, std::false_type{}, std::integral_constant<int, 2>{}, I0{});
             } else {
-                launch(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
+                launch(std::false_type{}, std::false_type{}, I0{}, I0{});
             }
         } break;
         case 2: {
             constexpr int c_ncols_dst = 2;
+            if (widek) {
+                const auto launch_w = [&](auto nw_tag) {
+                    constexpr int c_nw = decltype(nw_tag)::value;
+                    std::pair<dim3, dim3> wd = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, 0, c_nw);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 0, c_nw>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         wd.first, wd.second, 0, ids_stride, stream);
+                };
+                if (widek_env == 8) { launch_w(std::integral_constant<int, 8>{}); } else { launch_w(std::integral_constant<int, 4>{}); }
+                break;
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1415,6 +1465,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 3: {
             constexpr int c_ncols_dst = 3;
+            if (widek) {
+                const auto launch_w = [&](auto nw_tag) {
+                    constexpr int c_nw = decltype(nw_tag)::value;
+                    std::pair<dim3, dim3> wd = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, 0, c_nw);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 0, c_nw>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         wd.first, wd.second, 0, ids_stride, stream);
+                };
+                if (widek_env == 8) { launch_w(std::integral_constant<int, 8>{}); } else { launch_w(std::integral_constant<int, 4>{}); }
+                break;
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1423,6 +1485,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 4: {
             constexpr int c_ncols_dst = 4;
+            if (widek) {
+                const auto launch_w = [&](auto nw_tag) {
+                    constexpr int c_nw = decltype(nw_tag)::value;
+                    std::pair<dim3, dim3> wd = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, 0, c_nw);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 0, c_nw>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         wd.first, wd.second, 0, ids_stride, stream);
+                };
+                if (widek_env == 8) { launch_w(std::integral_constant<int, 8>{}); } else { launch_w(std::integral_constant<int, 4>{}); }
+                break;
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
@@ -1431,6 +1505,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
         } break;
         case 5: {
             constexpr int c_ncols_dst = 5;
+            if (widek) {
+                const auto launch_w = [&](auto nw_tag) {
+                    constexpr int c_nw = decltype(nw_tag)::value;
+                    std::pair<dim3, dim3> wd = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id, false, false, 0, c_nw);
+                    mul_mat_vec_q_switch_fusion<type, c_ncols_dst, false, false, 0, c_nw>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
+                         channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
+                         sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
+                         wd.first, wd.second, 0, ids_stride, stream);
+                };
+                if (widek_env == 8) { launch_w(std::integral_constant<int, 8>{}); } else { launch_w(std::integral_constant<int, 4>{}); }
+                break;
+            }
             std::pair<dim3, dim3> dims = calc_launch_params<type>(c_ncols_dst, nrows_x, nchannels_dst, nsamples_dst, warp_size, table_id);
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,

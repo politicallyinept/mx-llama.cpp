@@ -67,3 +67,18 @@ Prefill is within ~20% (not the E1 target). Flash-Next: Quartz unsupported.
   (bypassing ggml graphs for qwen4exp decode, our KV/state mapped to its layout): weeks, an owner decision.
   Decision for the owner (end of E1): incremental levers inside ggml (est. up to ~3 ms of the 3.7 ms gap) vs porting
   Quartz's cycle as a qwen4exp decode path. Proceeding with the incremental levers meanwhile.
+### 2026-12-18 02:00 - L1 wide-K mmvq + L2 Q8_0 fused MoE gate/up (both kept, env-gated)
+- L1 GGML_CUDA_MMVQ_WIDEK=8 (mmvq.cu): GCN, rows <= 512 (GGML_CUDA_MMVQ_WIDEK_MAXROWS) and K >= 4096
+  (GGML_CUDA_MMVQ_WIDEK_MINK), no ids: 8 warps split K for every width 1-5 of that shape (the decision reads the
+  matrix shape only; the q8nc LDS kernel is skipped for such shapes). Width probe (taskABC widthinv, copied to
+  run/ub/winv): Q8_0 8192x260, 8192x256, 4096x512, 2048x256 at widths 2-5 vs 1 BIT-EXACT with WIDEK 0/4/8.
+  A/B (run/e1ab.sh, 2 swapped pairs): basedec 96.5-99.0 vs 96.4-97.3, 2K decode 95.0/95.3 vs 93.7/93.5, chat
+  97.5/99.0 vs 97.1/97.5: +1-1.5%.
+- L2 GGML_CUDA_MOE_COAL_Q8=16 (moe-vec.cu moe_coal_q8_ls): Q8_0 decode gate+up+SwiGLU in one launch, 16 lanes per
+  row on pairs of Q8_0 blocks (68 B, 4-byte loads), activation row in LDS; 128 blocks instead of 2 x 32. On top of
+  WIDEK=8: basedec 101.0-102.4 vs 98.2-99.4, 2K decode 98.7/97.9 vs 95.4/95.3, chat 102.0/102.3 vs 98.9/99.3: +3-3.5%.
+- Decode-path quality (new run/deckl.py via run/e1kl.sh: 24 prompts x 96 greedy tokens, top-20 KL over positions
+  with identical context): base vs base on the other card pair 0.000000 (bit-identical), WIDEK=8 mean 0.0028 (max
+  0.16), WIDEK=8+COAL_Q8 mean 0.0036 (max 0.35). (run/chatkl.py measures the first token after prefill only: it
+  cannot see decode kernels.)
+- Stack now ~102 t/s plain (10.4 -> 9.8 ms/token).

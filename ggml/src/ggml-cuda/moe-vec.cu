@@ -1009,6 +1009,81 @@ static __global__ void moe_coal_kq_ls(
     }
 }
 
+// E1/L2: Q8_0 decode gate/up (+SwiGLU) in one launch. The row-lane path ran gate and up as two launches of
+// 4 x n_slots blocks (Qwen4 TP2: 256 rows x K 2048 per expert, 32 blocks on 60 CUs, ~270 GB/s each). Here LPR lanes
+// share a row, a lane takes pairs of Q8_0 blocks (68 bytes, 4-byte aligned when the row is), the slot's activation
+// row sits in LDS, and gate and up rows of the same output row are read by the same lanes.
+static __device__ __forceinline__ float moe_q8_pair_dot(const char * __restrict__ row, const block_q8_1 * __restrict__ ys, const int p) {
+    const int * w = (const int *) (row + 68*p);
+    int v[17];
+#pragma unroll
+    for (int i = 0; i < 17; ++i) {
+        v[i] = w[i];
+    }
+    const block_q8_1 * y0 = ys + 2*p;
+    const block_q8_1 * y1 = y0 + 1;
+    const int * q0 = (const int *) y0->qs;
+    const int * q1 = (const int *) y1->qs;
+    int s0 = 0, s1 = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int a = (int) (((unsigned) v[i] >> 16) | ((unsigned) v[i + 1] << 16)); // bytes 2+4i .. 5+4i
+        s0 = ggml_cuda_dp4a(a, q0[i], s0);
+        s1 = ggml_cuda_dp4a(v[9 + i], q1[i], s1);
+    }
+    const half2 dd = *reinterpret_cast<const half2 *>(&v[0]);  // low half: d of block 0
+    const half2 de = *reinterpret_cast<const half2 *>(&v[8]);  // high half: d of block 1 (bytes 34-35)
+    const float d0 = __low2float(dd), d1 = __high2float(de);
+    return d0*__low2float(y0->ds)*s0 + d1*__low2float(y1->ds)*s1;
+}
+
+template <bool GLU, int LPR>
+__launch_bounds__(256)
+static __global__ void moe_coal_q8_ls(
+        const char * __restrict__ vg, const char * __restrict__ vu, const block_q8_1 * __restrict__ vy, float * __restrict__ dst,
+        const int ncols_x, const int nrows_x, const int64_t sg_row, const int64_t sg_exp, const int64_t su_row, const int64_t su_exp,
+        const int64_t stride_col_y, const int n_expert_used, const int64_t s1_dst, const int64_t s2_dst, const moe_direct_t direct) {
+    extern __shared__ int4 ys_raw[];
+    block_q8_1 * ys = (block_q8_1 *) ys_raw;
+    const int slot   = blockIdx.y;
+    const int expert = direct.ids[(slot / n_expert_used)*direct.s1 + slot % n_expert_used];
+    const int nyb = ncols_x / QK8_1;
+    {
+        const int * src = (const int *) (vy + (int64_t) (slot / direct.y_div)*stride_col_y);
+        int * d = (int *) ys;
+        for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += 256) {
+            d[i] = src[i];
+        }
+    }
+    __syncthreads();
+    const int sub = threadIdx.x % LPR;
+    const int row = blockIdx.x*(256/LPR) + threadIdx.x / LPR;
+    if (row >= nrows_x) {
+        return;
+    }
+    const char * rg = vg + expert*sg_exp + row*sg_row;
+    const char * ru = GLU ? vu + expert*su_exp + row*su_row : nullptr;
+    const int npair = ncols_x / 64;
+    float ag = 0.0f, au = 0.0f;
+    for (int p = sub; p < npair; p += LPR) {
+        ag += moe_q8_pair_dot(rg, ys, p);
+        if constexpr (GLU) {
+            au += moe_q8_pair_dot(ru, ys, p);
+        }
+    }
+#pragma unroll
+    for (int off = LPR/2; off > 0; off >>= 1) {
+        ag += __shfl_xor(ag, off, LPR);
+        if constexpr (GLU) {
+            au += __shfl_xor(au, off, LPR);
+        }
+    }
+    if (sub == 0) {
+        float * o = dst + (slot / n_expert_used)*s2_dst + (slot % n_expert_used)*s1_dst + row;
+        *o = GLU ? moe_glu(ag, au, direct.glu_limit) : ag;
+    }
+}
+
 // Several tokens per MoE call (MTP verify): tokens often share experts (real text, 4-token verify: ~26 distinct of 40
 // slots), and the per-slot kernels read a shared expert once per slot. Dedup: the block of a slot whose expert already
 // occurs at a lower slot exits; the first one handles every slot of that expert (one weight pass, one dot product per
@@ -2612,6 +2687,24 @@ void ggml_cuda_moe_vec(ggml_backend_cuda_context & ctx, const ggml_tensor * src0
                     case 16: go(moe_coal_q51<16>, moe_coal_q51_dd<16>, 16); break;
                     default: go(moe_coal_q51<8>, moe_coal_q51_dd<8>, 8);   break;
                 }
+                CUDA_CHECK(cudaGetLastError());
+                return;
+            }
+            static const int coal_q8 = moe_vec_env("GGML_CUDA_MOE_COAL_Q8", 0); // lanes per row (8/16/32), 0 = off
+            if (coal_q8 && src0->type == GGML_TYPE_Q8_0 && (!up_src0 || up_src0->type == GGML_TYPE_Q8_0) &&
+                    src0->nb[1] % 4 == 0 && src0->nb[2] % 4 == 0 && (!up_src0 || (up_src0->nb[1] % 4 == 0 && up_src0->nb[2] % 4 == 0)) &&
+                    ne00 % 64 == 0) {
+                const ggml_tensor * u = up_src0 ? up_src0 : src0;
+                const size_t shm = (ne00 / QK8_1)*sizeof(block_q8_1);
+                auto go = [&](auto kern, int l) {
+                    kern<<<dim3((ne01 + 256/l - 1)/(256/l), n_slots), 256, shm, stream>>>((const char *) src0->data, (const char *) u->data,
+                        yd.get(), (float *) dst->data, (int) ne00, (int) ne01, src0->nb[1], src0->nb[2], u->nb[1], u->nb[2], s_col,
+                        (int) n_used, s1, s2, dr);
+                };
+#define MOE_CQ8(glu) switch (coal_q8) { case 8: go(moe_coal_q8_ls<glu, 8>, 8); break; case 32: go(moe_coal_q8_ls<glu, 32>, 32); break; \
+                    default: go(moe_coal_q8_ls<glu, 16>, 16); break; }
+                if (up_src0) { MOE_CQ8(true) } else { MOE_CQ8(false) }
+#undef MOE_CQ8
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
