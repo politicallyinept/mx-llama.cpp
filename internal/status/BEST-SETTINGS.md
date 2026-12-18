@@ -36,7 +36,17 @@ Measured on exactly this config (run/fleetcfg.sh, build at 1f7f0901f, two lane p
   be passed explicitly (the production bundle sets 1 and a preset cannot override it).
 
 ### Qwen4-35B-A3B Q8_0, 2 cards (unsloth 2-file GGUF; same Q4_0 drafter)
-Same env and args as Q4_0 **minus** `GGML_CUDA_REPACK_Q4_0=0 GGML_CUDA_MOE_CANONICAL=1`. f16 KV, QSA and EH_2D were
+Same env and args as Q4_0 **minus** `GGML_CUDA_REPACK_Q4_0=0 GGML_CUDA_MOE_CANONICAL=1`.
+
+**E1 decode additions (2026-12-18, Q8_0 only, build at or after the E1 commits of 2026-12-18):**
+```
+GGML_CUDA_MMVQ_WIDEK=8 GGML_CUDA_MOE_COAL_Q8=16 GGML_CUDA_MOE_COAL_Q8_PRE=1 GGML_CUDA_MMVQ_Q8W=1
+```
+Measured at -c 8192 lanes (run/e1ab.sh, two lane pairs, fleet env otherwise): plain decode 94-98 -> 102-105 t/s, MTP
+2K decode 127-134 -> 141-150, MTP chat 105-107 -> 114-116. Decode-path KL vs the fleet path 0.003-0.004 mean (the
+reduction-order floor of these changes); widths 1-5 bit-exact for batched verify (widthinv probe). Not measured on
+the Q4_0 file (its MoE runs other kernels; WIDEK would also move its hc mat-vecs). Details:
+internal/notes/E1-decode-structure-20261218.md. f16 KV, QSA and EH_2D were
 measured on Q8_0 (2026-12-16/17); the router route, strided conv and prompt tail run the same graph and kernels but
 were measured on Q4_0 only.
 

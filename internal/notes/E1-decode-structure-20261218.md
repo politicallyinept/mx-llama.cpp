@@ -118,3 +118,33 @@ Prefill is within ~20% (not the E1 target). Flash-Next: Quartz unsupported.
 - GGML_CUDA_MOE_COAL_Q8_PRE now picks the lanes per row from K (down to 4: every lane gets a pair of blocks), so the
   verify down projection runs on the loads-first kernel with 4 lanes per row. Bit-identical (deckl 0). MTP, vs the
   previous build: 2K decode 139.0/143.9 vs 133.8/132.8 (+5%), chat 115.4/115.1 vs 113.1/113.9.
+### 2026-12-18 06:30 - dense multi-column kernel (mostly refuted), router f16, where E1 stands
+- GGML_CUDA_MMVQ_Q8W=1 (mmvq-q8w.cu): Q8_0 mat-vec for widths 1-5 with one arithmetic (pairs of blocks, loads-first,
+  activations of all columns in LDS); widths bit-exact (widthinv: 2048x6144, 8192x260, 2048x2048, 4096x2048,
+  2048x124160). Isolated (run/ub/winv/mvbench.cpp, one MI50, us per mat-vec, mmvq vs q8w): 2048x6144 18.3/21.0 (W1)
+  25.0/28.1 (W3); 8192x260 6.5/8.7, 12.0/13.5; 2048x2048 8.5/9.8; 4096x2048 13.7/17.3; LM head 2048x124160 384/352
+  (W1) 509/435 (W3). Untraced, mmvq at 3 columns costs 1.3-1.4x its 1-column time, not the 1.8x the trace showed.
+  So q8w takes only >= 32768 rows (the LM head) by default.
+- GGML_CUDA_ROUTER_F16=1: plain decode unchanged, decode KL 0.005 mean / 0.78 max (expert picks move): not used.
+- With MTP, WIDEK + COAL_Q8 + PRE + Q8W + ROUTER_F16 vs WIDEK + COAL_Q8 + PRE: 2K decode 147.0/149.5 vs 143.1/141.2,
+  chat 116.0/114.6 vs 115.7/110.4. Plain: equal (102-103 both).
+
+## E1 status (2026-12-18) and the decision for the owner
+| Qwen4-35B-A3B Q8_0, 2 cards | start of E1 | now (E1 additions) | Quartz |
+|---|---|---|---|
+| plain decode (basedec) | 95-98 | 102-105 | - |
+| plain decode @2K (uni) | 93-94 | 98-101 | 148.5 |
+| chat, no drafter | 95-98 | 103-104 | 160 |
+| MTP 2K decode | 127-134 | 141-150 | 228 |
+| MTP chat | 104-107 | 114-116 | 230 |
+Where a plain token goes now (untraced): host outside the device wait 0.48 ms (server loop, sampling, 0.18 ms of
+graph replay host work), device ~8.6 ms over ~1366 kernels: mat-vecs near their bandwidth for the large shapes
+(qkvz 730 GB/s, LM head 700-770), the rest latency-bound mid-size kernels (hc chain ~22 us per half-layer, router
+10.6 us, MoE 20-26 us, allreduce 9.3 us x 80) and ~700 small kernels. Each further incremental lever measured here
+is worth 0-3%; removing small kernels outright is worth ~0 (HC_MIX_Q8: 40 launches, no change). The 2.9 ms plain /
+~2x MTP gap to Quartz is the cost of running a token as ~1400 dependent ggml kernels; Quartz runs it as one
+persistent kernel per card per round with fused phases and peer-write mailboxes, and its MTP verify costs ~1.5x a
+plain step against our ~2x.
+Decision (owner): (a) stop E1 at the incremental stack above; (b) port Quartz's qwen4 cycle (MIT) as a qwen4exp decode
+engine inside llama.cpp (weeks: its weight layout, f16 KV + GDN state mapping, mailbox AR on peer writes only, MTP
+verify path); (c) a middle road: a persistent fused "half-layer" kernel for the hc chain + MoE block only.

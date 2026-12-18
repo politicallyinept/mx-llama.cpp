@@ -1,5 +1,6 @@
 #include "mmvq.cuh"
 #include "mmvq-q8nc.cuh"
+#include "mmvq-q8w.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
@@ -1389,6 +1390,18 @@ static void mul_mat_vec_q_switch_ncols_dst(
     // shape-only decision (never ncols_dst), so widths 1-5 of one matrix share the geometry
     const bool widek = widek_env > 0 && table_id == MMVQ_PARAMETERS_GCN && !has_ids && nrows_x <= widek_maxrows &&
                        ncols_x >= widek_mink && ncols_dst <= 5;
+
+    // E1: gfx906, Q8_0 at 1-5 columns, one arithmetic for every width (mmvq-q8w.cu, GGML_CUDA_MMVQ_Q8W=1). A shape it
+    // takes runs on it at every width, so nothing that differs by width may refuse it here: bias / per-tensor scales /
+    // shared experts never occur at widths 2-5 (no fusion there) and are refused by the shape test when present
+    if constexpr (type == GGML_TYPE_Q8_0) {
+        if (!has_ids && nchannels_dst == 1 && nsamples_dst == 1 && ncols_dst <= 5 &&
+                !fusion.x_bias && !fusion.gate_bias && !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up &&
+                ggml_cuda_mmvq_q8w(vx, vy, dst, fusion.gate, fusion.glu_op, fusion.out_scale, ncols_x, nrows_x, ncols_dst,
+                                   stride_row_x, stride_col_y, stride_col_dst, stream)) {
+            return;
+        }
+    }
 
     // gfx906, Q8_0 at 2-4 columns (dense MTP verify): the LDS-staged kernel in mmvq-q8nc.cu, when it takes the shape
     if constexpr (type == GGML_TYPE_Q8_0) {
